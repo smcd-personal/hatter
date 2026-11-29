@@ -16,14 +16,25 @@ claude="$work/claude"
 panes="$hd/.local/state/hatter/panes"
 mkdir -p "$work/bin" "$work/remote" "$work/cfg/hatter" "$panes" "$claude/projects/-srv-a" "$claude/projects/-srv-b"
 
-# Two tmux windows are open: dev-a:1 and dev-a:2. dev-a:3 has closed.
+# Two tmux windows are open: dev-a:1 and dev-a:2. dev-a:3 has closed. A third,
+# @13, is snoozed: it sits in the snooze box (#347). Once woken (the stub
+# hat-snooze leaves a file), display-message finds it back at index 6.
 cat > "$work/remote/tmux" <<'EOF'
 #!/usr/bin/env bash
 # hatter runs tmux as `tmux -u` (#109); the stub takes it as given.
 if [ "$1" = -u ]; then shift; fi
-[ "$1" = list-windows ] || { echo "stub tmux: unexpected: $*" >&2; exit 1; }
-printf 'dev-a\t1\t@11\ndev-a\t2\t@12\n'
+case "$1" in
+    list-windows) printf 'dev-a\t1\t@11\ndev-a\t2\t@12\nhatter-snooze\t1\t@13\n' ;;
+    display-message) echo 6 ;;
+    *) echo "stub tmux: unexpected: $*" >&2; exit 1 ;;
+esac
 EOF
+mkdir -p "$hd/.local/bin"
+cat > "$hd/.local/bin/hat-snooze" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$work/snooze-calls"
+EOF
+chmod +x "$hd/.local/bin/hat-snooze"
 cat > "$work/bin/ssh" <<EOF
 #!/usr/bin/env bash
 # `ssh -G` only reads the ssh config (the Cloudflare Access check); no connect.
@@ -73,6 +84,15 @@ pane two 2 work s2
 t3="$claude/projects/-srv-b/s3.jsonl"
 jq -nc '{type: "user", cwd: "/srv/b", message: {content: "the parser again"}}' >> "$t3"
 pane three 3 old s3
+
+# s5: snoozed. Its registry entry is in the snooze box, and its snooze record
+# says it came from dev-a:5 and wakes in a day.
+t5="$claude/projects/-srv-a/s5.jsonl"
+title "$t5" "Lullaby notes"
+say "$t5" user "write the lullaby"
+jq -n --argjson u "$(( $(date +%s) + 90000 ))" \
+    '{session: "hatter-snooze", window: 1, name: "nap", cwd: "/srv/a", kind: "claude", session_id: "s5",
+      snooze: {from: "dev-a", index: 5, until: $u}}' > "$panes/five.json"
 
 # s4: closed long ago, outside --all's window.
 t4="$claude/projects/-srv-b/s4.jsonl"
@@ -316,6 +336,39 @@ out=$(PTY_WAIT_FOR="open which" PTY_DELAY=0.2 pty_find $'\033' --no-go parser)
 case "$out" in *"$on"*) fail "highlight: escapes with NO_COLOR set:
 $out" ;; esac
 case "$(find_ parser)" in *"$on"*) fail "highlight: escapes when not a terminal" ;; esac
+
+# --- a snoozed tab: listed where it came from, marked, woken when picked (#347)
+out=$(find_ lullaby) || fail "find lullaby: $out"
+grep -q 'dev-a:5 (nap)  snoozed, wakes in 1d ' <<<"$out" || fail "snoozed: not listed under its origin with its wake time:
+$out"
+grep -q 'hatter-snooze' <<<"$out" && fail "snoozed: listed in the snooze box:
+$out"
+grep -q 'snoozed' <<<"$(find_ billing)" && fail "a live tab was marked snoozed"
+# The title is struck through with colour on, and only the snoozed one's.
+st=$'\033[9m' st_off=$'\033[29m'
+out=$(PTY_NO_COLOR= PTY_WAIT_FOR="open which" PTY_DELAY=0.2 pty_find $'\033' --no-go lullaby)
+case "$out" in *"${st}"*"Lullaby${off} notes${st_off}"*) ;; *) fail "snoozed: title not struck through:
+$out" ;; esac
+out=$(PTY_NO_COLOR= PTY_WAIT_FOR="open which" PTY_DELAY=0.2 pty_find $'\033' --no-go billing)
+case "$out" in *"$st"*) fail "a live tab's title was struck through:
+$out" ;; esac
+# Picking it wakes it by window id, then goes to it in its own workspace, at
+# the index it is back at (no cmux, no terminal: the attach says where).
+rm -f "$work/snooze-calls"
+out=$(PATH="$work/bin:$nocmux" XDG_CONFIG_HOME="$work/cfg" NO_COLOR=1 \
+    "$root/bin/hatter" find --go lullaby </dev/null 2>&1) && fail "find --go lullaby with no terminal succeeded: $out"
+grep -qx 'unsnooze @13' "$work/snooze-calls" 2>/dev/null || fail "snoozed pick: did not wake @13:
+$(cat "$work/snooze-calls" 2>/dev/null)
+$out"
+grep -q "Woke 'nap': it is back in 'dev-a'" <<<"$out" || fail "snoozed pick: did not say it woke:
+$out"
+grep -q "attach needs a terminal - 'dev-a'" <<<"$out" || fail "snoozed pick: did not go to dev-a:
+$out"
+# A live pick wakes nothing.
+rm -f "$work/snooze-calls"
+PATH="$work/bin:$nocmux" XDG_CONFIG_HOME="$work/cfg" NO_COLOR=1 \
+    "$root/bin/hatter" find --go billing </dev/null >/dev/null 2>&1 || true
+[ ! -e "$work/snooze-calls" ] || fail "a live pick called hat-snooze: $(cat "$work/snooze-calls")"
 
 # --- --go takes the best match without asking: s2 (title match), attached ----
 # No cmux on the PATH, so it attaches (and, with no terminal, says so).

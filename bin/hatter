@@ -8040,12 +8040,16 @@ $(printf '%s\n' "$list" | sed 's/^/    /')"
 #
 # Prints one line per match, fields separated by \037 (a tab would let read
 # collapse the empty fields of a closed session):
-#   score state mtime session window window_id session_id cwd window_name title snippet
+#   score state mtime session window window_id session_id cwd window_name title snippet snoozed
 # A closed session's session, window and window_name are where it last ran,
 # from the registry's history (empty when it has none); window_id is empty.
 # score is 2 when every term is in the title, prompt or window name, 1 when
 # some are only in the conversation, 0 when only in a closed session's older
-# history. A line "@@hatter-err <why>" means the hat could not be searched,
+# history. A snoozed tab (hat-snooze, #347) sits in the snooze box, which cmux
+# never shows, so it is reported where its snooze record says it came from:
+# session and window are that workspace and index, and snoozed is its wake
+# time in epoch seconds ("?" when it has no record). snoozed is empty for every
+# other session. A line "@@hatter-err <why>" means the hat could not be searched,
 # and "@@hatter-ok" ends every run that got going, so a hat that printed
 # neither was not reached.
 # read, not $(cat <<...): bash 3.2 misparses a case inside a command
@@ -8152,7 +8156,7 @@ score() {
         }'
 }
 
-# One session: <state> <session> <window> <window_id> <sid> <cwd> <name> <file>
+# One session: <state> <session> <window> <window_id> <sid> <cwd> <name> <file> [<snoozed>]
 emit() {
     local title prompt text r
     title=$(last_of "$8" custom-title customTitle)
@@ -8161,10 +8165,10 @@ emit() {
     text=$(convo "$8")
     r=$(score "$title $prompt $7" "$text" "$([ "$1" = closed ] && echo 1 || echo 0)")
     [ -n "$r" ] || return 0
-    printf '%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\n' \
+    printf '%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\n' \
         "${r%%	*}" "$1" "$(mtime_of "$8")" "$2" "$3" "$4" "$5" \
         "$(printf '%s' "$6" | clean)" "$(printf '%s' "$7" | clean)" \
-        "${title:-$prompt}" "${r#*	}"
+        "${title:-$prompt}" "${r#*	}" "${9:-}"
 }
 
 transcript() {
@@ -8180,8 +8184,9 @@ if [ -n "$windows" ] && [ -d "$PANES" ]; then
     for p in "$PANES"/*.json; do
         [ -f "$p" ] || continue
         # \037-joined, not @tsv, which would escape a backslash in a name.
-        IFS=$'\037' read -r kind s w sid cwd name ewid esrv <<EOF
-$(jq -j '[.kind // "", .session // "", (.window // "" | tostring), .session_id // "", .cwd // "", .name // "", .window_id // "", .server // ""] | join("\u001f")' "$p" 2>/dev/null)
+        IFS=$'\037' read -r kind s w sid cwd name ewid esrv zfrom zidx zuntil <<EOF
+$(jq -j '[.kind // "", .session // "", (.window // "" | tostring), .session_id // "", .cwd // "", .name // "", .window_id // "", .server // "",
+          (.snooze.from? // ""), (.snooze.index? // "" | tostring), (.snooze.until? // "" | tostring)] | join("\u001f")' "$p" 2>/dev/null)
 EOF
         [ "${kind:-}" = claude ] && [ -n "${sid:-}" ] || continue
         # Recorded on this server: its window by id, where it is now. From
@@ -8202,7 +8207,15 @@ $line
 EOF
         t=$(transcript "$sid") || continue
         live_ids="$live_ids $sid "
-        emit live "$s" "$w" "$wid" "$sid" "$cwd" "$name" "$t"
+        z=""
+        if [ "$s" = hatter-snooze ]; then
+            z="?"
+            if [ -n "${zfrom:-}" ]; then
+                s="$zfrom" w="${zidx:-}" z="${zuntil:-}"
+                case "$z" in ''|*[!0-9]*) z="?" ;; esac
+            fi
+        fi
+        emit live "$s" "$w" "$wid" "$sid" "$cwd" "$name" "$t" "$z"
     done
 fi
 
@@ -8382,11 +8395,19 @@ find_resume_pick() {
     IFS=$'\037' read -r window wid <<<"$out"
     info "Resuming it in '$session', tab $window"
 
+    find_show_tab "$hat" "$dest" "$session" "$window" "$wid"
+}
+
+# find_show_tab <hat> <dest> <session> <window index> <window id>: go to a tab
+# that has just arrived in <session> (a resumed session, a woken snooze). With
+# no cmux, attach to it. Under cmux, open the workspace if cmux does not show
+# it, wait for the mirror to map the tab, then focus it.
+find_show_tab() {
+    local hat="$1" dest="$2" session="$3" window="$4" wid="$5" win i
     if ! have_cmux; then
         attach_session "$hat" "$session" "$window"
     fi
     # A workspace cmux does not show yet is mirrored, and recorded, by new.
-    local win
     win=$(find_hat_window "$hat")
     if [[ -z "$win" || -z "$(workspace_ref_by_title "$session" "$win")" ]]; then
         "$0" new "$session" --hat "$hat" </dev/tty || warn "could not bring '$session' into cmux: hatter new $session --focus"
@@ -8401,6 +8422,19 @@ find_resume_pick() {
     find_focus "$hat" "$dest" "$session" "$wid" && return 0
     warn "cmux does not show '$session' yet - open it with: hatter new $session --focus"
     return 0
+}
+
+# find_wake_go <hat> <dest> <session> <window id> <tab name>: a snoozed tab was
+# picked (#347). Wake it (hat-snooze puts it back in <session>, reopening that
+# if it had closed), then go to it where it now is.
+find_wake_go() {
+    local hat="$1" dest="$2" session="$3" wid="$4" name="$5" rc=0 idx
+    snooze_sh "$dest" unsnooze "$(sq "$wid")" >/dev/null || rc=$?
+    [[ "$rc" != 3 ]] || die "hat '$hat' has no hat-snooze yet: run  hatter provision $hat"
+    [[ "$rc" == 0 ]] || die "could not wake '${name:-$wid}' on $hat (see: hatter snoozed $hat)"
+    info "Woke '${name:-$wid}': it is back in '$session'"
+    idx=$(remote_sh "$dest" "tmux display-message -p -t $(sq "$wid") '#{window_index}'" 2>/dev/null | tail -n 1 | tr -d '\r ') || idx=""
+    find_show_tab "$hat" "$dest" "$session" "$idx" "$wid"
 }
 
 # find_autojump_seconds: how long find waits before its auto-jump (#294).
@@ -8510,7 +8544,7 @@ cmd_find() {
     wait_all ${pids[@]+"${pids[@]}"}
 
     # Each match, prefixed with the hat it belongs to and its destination's index.
-    local line score state mtime session window wid sid cwd name title snip owner h
+    local line score state mtime session window wid sid cwd name title snip snz owner h
     for ((i = 0; i < ${#dests[@]}; i++)); do
         if ! grep -qx '@@hatter-ok' "$tmp/$i"; then
             warn "could not reach ${hats_of[$i]# } (${dests[$i]}): $(ssh_why "$(cat "$tmp/$i.err")") - not searched"
@@ -8521,7 +8555,7 @@ cmd_find() {
                 "@@hatter-err "*) warn "${hats_of[$i]# }: ${line#@@hatter-err }"; continue ;;
                 ""|@@hatter-ok) continue ;;
             esac
-            IFS=$'\037' read -r score state mtime session window wid sid cwd name title snip <<<"$line"
+            IFS=$'\037' read -r score state mtime session window wid sid cwd name title snip snz <<<"$line"
             # A session belongs to the hat that records it or whose prefix it
             # carries; otherwise to the first hat on that account.
             owner=""
@@ -8552,19 +8586,26 @@ cmd_find() {
     # The terms are highlighted in the names, title and snippet (#331): each
     # piece on its own, after truncation, so no term matches inside an escape.
     local -a rows=()
-    local k=0 di where hl hname
+    local k=0 di where hl hname st st_off
     hl=$(printf '%s\037' "${terms[@]}")
     while IFS= read -r line; do
         rows+=("$line"); k=$((k + 1))
-        IFS=$'\037' read -r owner di score state mtime session window wid sid cwd name title snip <<<"$line"
+        IFS=$'\037' read -r owner di score state mtime session window wid sid cwd name title snip snz <<<"$line"
         hname="${name:+ ($(find_hl "$name" "$hl"))}"
-        if [[ "$state" == live ]]; then
+        st="" st_off=""
+        if [[ -n "$snz" ]]; then
+            # Snoozed (#347): under the workspace it came from, struck through,
+            # and said in words for NO_COLOR and screen readers.
+            st="$C_ST" st_off="$C_ST_OFF"
+            where="$(find_hl "$session" "$hl"):${window:-?}$hname  ${C_B}snoozed${C_R}"
+            [[ ! "$snz" =~ ^[0-9]+$ ]] || where+=", wakes $(in_words $((snz - $(date +%s))))"
+        elif [[ "$state" == live ]]; then
             where="$(find_hl "$session" "$hl"):$window$hname"
         else
             where="${C_DIM}closed${C_R}${session:+  last in $(find_hl "$session" "$hl")$hname}  $(find_hl "$(edit_short_path "$cwd" 2>/dev/null || printf '%s' "$cwd")" "$hl")"
         fi
         printf '  %2d) %s%s%s  %s  %s%s ago%s\n' "$k" "$C_B" "$owner" "$C_R" "$where" "$C_DIM" "$(find_age "$mtime")" "$C_R"
-        printf '      %s\n' "$(find_hl "$(edit_trunc "${title:-(untitled)}" 100)" "$hl")"
+        printf '      %s%s%s\n' "$st" "$(find_hl "$(edit_trunc "${title:-(untitled)}" 100)" "$hl")" "$st_off"
         [[ -z "$snip" ]] || printf '      %s%s%s\n' "$C_DIM" "$(find_hl "$(edit_trunc "$snip" 100)" "$hl")" "$C_R"
     done < "$tmp/sorted"
     rm -rf "$tmp"
@@ -8580,9 +8621,14 @@ cmd_find() {
         # One running match: go there, unless a key is hit in the wait
         # (prefs.find_autojump_seconds). --no-go or prefs.find_autojump "off"
         # skip this and ask, as for several matches (#294).
-        IFS=$'\037' read -r owner di score state mtime session window wid sid cwd name title snip <<<"${rows[0]}"
-        if find_autojump_wait "$session:$window${name:+ ($name)}" "$(find_autojump_seconds)"; then
+        IFS=$'\037' read -r owner di score state mtime session window wid sid cwd name title snip snz <<<"${rows[0]}"
+        if find_autojump_wait "$session:$window${name:+ ($name)}${snz:+, snoozed: it wakes}" "$(find_autojump_seconds)"; then
             dest="${dests[$di]}"
+            if [[ -n "$snz" ]]; then
+                find_wake_go "$owner" "$dest" "$session" "$wid" "$name" && \
+                    printf '  %sJumped to %s at %s%s\n' "$C_DIM" "$session" "$(date +%H:%M:%S)" "$C_R"
+                return 0
+            fi
             if have_cmux; then
                 if find_focus "$owner" "$dest" "$session" "$wid"; then
                     printf '  %sJumped to %s:%s at %s%s\n' "$C_DIM" "$session" "$window" "$(date +%H:%M:%S)" "$C_R"
@@ -8605,11 +8651,15 @@ cmd_find() {
         echo "  pick a number from 1 to $n" >&2
     done
     fi
-    IFS=$'\037' read -r owner di score state mtime session window wid sid cwd name title snip <<<"${rows[$((pick - 1))]}"
+    IFS=$'\037' read -r owner di score state mtime session window wid sid cwd name title snip snz <<<"${rows[$((pick - 1))]}"
     dest="${dests[$di]}"
 
     if [[ "$state" != live ]]; then
         find_resume_pick "$owner" "$dest" "$sid" "$cwd" "$session" "$name"
+        return 0
+    fi
+    if [[ -n "$snz" ]]; then
+        find_wake_go "$owner" "$dest" "$session" "$wid" "$name"
         return 0
     fi
     if have_cmux; then
@@ -15025,13 +15075,15 @@ colour_setup() {
         # A found search term (find, #331): reverse video, ended without a
         # full reset so the bold or dim around it carries on.
         C_HL=$'\033[7m'; C_HL_OFF=$'\033[27m'
+        # A snoozed tab's title in find (#347): struck through, ended the same way.
+        C_ST=$'\033[9m'; C_ST_OFF=$'\033[29m'
         C_CY=$'\033[36m'; C_GR=$'\033[32m'; C_YL=$'\033[33m'; C_RD=$'\033[31m'
         # Red against green is the pair colour blindness most often hides, so
         # the safe palette shows good as blue. Red, yellow and blue stay apart
         # under all three common forms, and the terminal theme sets the shade.
         if colorblind_safe; then C_GR=$'\033[34m'; fi
     else
-        C_DIM=""; C_RULE=""; C_B=""; C_R=""; C_SEL=""; C_HL=""; C_HL_OFF=""
+        C_DIM=""; C_RULE=""; C_B=""; C_R=""; C_SEL=""; C_HL=""; C_HL_OFF=""; C_ST=""; C_ST_OFF=""
         C_CY=""; C_GR=""; C_YL=""; C_RD=""
     fi
     glyph_setup
@@ -17223,6 +17275,12 @@ single match is then listed and asked about like several.
 
 Running sessions are the ones in a hat's pane registry (see provision) whose
 tmux window is still open.
+
+A snoozed tab (see snooze) is listed under the workspace and tab it came from,
+marked "snoozed" with when it wakes, and with its title struck through when
+colour is on. Picking it, by number, --go or the auto-jump, wakes it first
+(as unsnooze does) and then goes to it there, opening that workspace in cmux
+if it is not showing.
 USAGE
     ;;
     login) cat <<'USAGE'
