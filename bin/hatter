@@ -2144,9 +2144,10 @@ cmux_group_to_top() {
 # that remade groups one at a time turned the window's order around, and the
 # next sync saved that (#330). Groups the config does not know stay put, and
 # an unpinned group goes no higher than below the pinned ones, as cmux keeps
-# them.
+# them. Workspaces in no group are then put back around it (#349):
+# cmux_loose_place.
 cmux_group_place() {
-    local key="$1" ref="$2" win="$3" hat groups names want at
+    local key="$1" ref="$2" win="$3" hat groups names want at wsl
     group_managed "$key" && { cmux_group_to_top "$ref" "$win"; return 0; }
     hat=$(cfg --arg g "$key" '.groups[$g].hat // empty')
     [[ -n "$hat" ]] || return 0
@@ -2171,9 +2172,86 @@ cmux_group_place() {
         | (if $place == null or $mine then $place
            elif $place < $pins then $pins else $place end) as $want
         | "\($at) \($want)"' <<<"$groups" 2>/dev/null) || return 0
-    [[ "$want" != null && "$at" != null && "$at" != "$want" ]] || return 0
-    cmux_group_move "$ref" "$want" \
-        || warn "could not put group '$(group_display "$key")' in its saved place"
+    # The sidebar as it was before the move, to put loose workspaces back by.
+    wsl=$(cmux_json workspace list --window "$win" 2>/dev/null) || wsl=""
+    if [[ "$want" != null && "$at" != null && "$at" != "$want" ]]; then
+        cmux_group_move "$ref" "$want" || {
+            warn "could not put group '$(group_display "$key")' in its saved place"
+            return 0
+        }
+    fi
+    [[ -n "$wsl" ]] && cmux_loose_place "$ref" "$win" "$names" "$(group_display "$key")" "$groups" "$wsl"
+    return 0
+}
+
+# Top-level sidebar rows of a window, in order, from its `workspace list`
+# ($w) and `workspace-group list` ($g): a group is one row, {g: id}, a
+# workspace in no group is {w: id}. A jq term, with $w and $g bound.
+SIDEBAR_ROWS='(
+    ([$g.groups[]? | .id as $gid | .member_workspace_ids[]? | {key: ., value: $gid}]
+     | from_entries) as $in
+    | reduce ($w.workspaces[]? | .id) as $id ([];
+        ($in[$id] // null) as $gid
+        | if $gid == null then . + [{w: $id}]
+          elif (last // {}) == {g: $gid} then .
+          else . + [{g: $gid}] end))'
+
+# cmux_loose_place <group ref> <window> <saved names json> <name> <groups
+# json> <workspace list json>: a group cmux has just made lands at the top of
+# the sidebar, above any workspace in no group, and moving a group only trades
+# group slots: loose workspaces keep their rows. So a remade group passed a
+# loose workspace that was above it, and nothing put it back (#349). The two
+# lists are the window before the group was moved. Without the new group,
+# they are the sidebar as it was; the group goes in it by the saved order,
+# as in cmux_group_place, and each loose workspace is then put right after
+# the row it should follow. Done top-down, each move keeps the ones before.
+# A group with no saved neighbour in the window, or pinned, leaves them be:
+# nothing says where it was among them.
+cmux_loose_place() {
+    local ref="$1" win="$2" names="$3" me="$4" groups="$5" wsl="$6" plan id after cur
+    plan=$(jq -rn --argjson g "$groups" --argjson w "$wsl" --argjson c "$names" \
+                  --arg r "$ref" --arg me "$me" "$SIDEBAR_ROWS"'
+        as $rows
+        | ([$g.groups[]? | {key: .id, value: .name}] | from_entries) as $name
+        # The last workspace of each group in sidebar order, not member order.
+        | ([$g.groups[]? | .id as $gid | (.member_workspace_ids // []) as $m
+            | {key: $gid, value: ([$w.workspaces[]?.id | select(. as $x | $m | index($x))] | last // "")}]
+           | from_entries) as $tail
+        | ([$g.groups[]? | select(.is_pinned // false) | .id]) as $pinned
+        | [$rows[] | select(. != {g: $r})] as $base
+        | ($c | index($me)) as $ci
+        | def at($n): ($base | map(if .g then $name[.g] else null end) | index($n));
+          ([$c[:$ci][]? | at(.) | select(. != null)] | last) as $before
+        | ([$c[$ci + 1:][]? | at(.) | select(. != null)] | first) as $after
+        | ([$base | to_entries[] | select(.value.g as $x | $pinned | index($x)) | .key] | last) as $lastpin
+        | (if $ci == null or ($pinned | index($r)) then null
+           elif $before != null then $before + 1
+           elif $after != null then $after
+           else null end) as $t
+        | (if $t != null and $lastpin != null and $t <= $lastpin then $lastpin + 1 else $t end) as $t
+        | if $t == null or ([$base[] | select(.w)] | length) == 0 then empty else
+            ($base[:$t] + [{g: $r}] + $base[$t:]) as $want
+            | range(0; $want | length) as $i
+            | $want[$i] | select(.w) | .w as $id
+            # The workspace to follow: the last one of the row before it, or
+            # none for the top row.
+            | (if $i == 0 then "" else $want[$i - 1]
+               | if .w then .w else $tail[.g] end end) as $prev
+            | "\($id)\t\($prev)"
+          end' 2>/dev/null) || return 0
+    [[ -n "$plan" ]] || return 0
+    while IFS=$'\t' read -r id after; do
+        cur=$(cmux_json workspace list --window "$win" 2>/dev/null </dev/null) || return 0
+        cur=$(jq -r --arg id "$id" '[.workspaces[]?.id] as $l
+            | ($l | index($id)) as $i
+            | if $i == null then "gone" elif $i == 0 then "" else $l[$i - 1] end' <<<"$cur") || return 0
+        [[ "$cur" == gone || "$cur" == "$after" ]] && continue
+        if [[ -n "$after" ]]; then
+            cmux_change reorder-workspace --workspace "$id" --after "$after" --window "$win" >/dev/null 2>&1 </dev/null
+        else
+            cmux_change reorder-workspace --workspace "$id" --index 0 --window "$win" >/dev/null 2>&1 </dev/null
+        fi || { warn "could not put a workspace in no group back in its place"; return 0; }
+    done <<<"$plan"
     return 0
 }
 
@@ -17612,7 +17690,10 @@ cmux puts a group it makes at the top of the window. So when hatter makes a
 group again (a reattach, `hatter new`, restore, or sync putting a loose
 workspace back), it moves it to its saved place among the hat's groups that
 are in the window. A group cmux no longer shows keeps its place in the saved
-order until then. The same goes one level down: cmux adds a workspace to a
+order until then. Workspaces in no group are not in the config, but the new
+group passes them on its way up and moving a group leaves them where they
+are, so each goes back next to what it was next to before. The same goes one
+level down: cmux adds a workspace to a
 group right below the group's header, so a workspace hatter puts back into its
 group moves to its saved place among the group's workspaces, and a session
 cmux no longer shows keeps its place in the group's saved order.
