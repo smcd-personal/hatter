@@ -155,5 +155,17 @@ expect "a group remade with the loose workspace last: A B C L" \
 expect "...and the loose workspace is not reordered" \
     "$(yes_if not grep -q "reorder-workspace" "$d/log")"
 
+# Two loose workspaces on top, one after the other, both stay above.
+setup two 'L M B:b'
+ensure A
+expect "two loose workspaces on top stay on top, in order: L M A B" \
+    "$(yes_if [ "$(rows)" = "L M A B" ])"
+
+# A group the config does not know keeps its row, and the loose one too.
+setup foreign 'Z:z L B:b'
+ensure A
+expect "a group the config does not know and a loose workspace keep their places: Z L A B" \
+    "$(yes_if [ "$(rows)" = "Z L A B" ])"
+
 [ "$fails" -eq 0 ] || { echo "$fails failed"; exit 1; }
 echo "all passed"

@@ -2175,8 +2175,10 @@ cmux_group_place() {
     # The sidebar as it was before the move, to put loose workspaces back by.
     wsl=$(cmux_json workspace list --window "$win" 2>/dev/null) || wsl=""
     if [[ "$want" != null && "$at" != null && "$at" != "$want" ]]; then
-        cmux_group_move "$ref" "$want" \
-            || warn "could not put group '$(group_display "$key")' in its saved place"
+        cmux_group_move "$ref" "$want" || {
+            warn "could not put group '$(group_display "$key")' in its saved place"
+            return 0
+        }
     fi
     [[ -n "$wsl" ]] && cmux_loose_place "$ref" "$win" "$names" "$(group_display "$key")" "$groups" "$wsl"
     return 0
@@ -2203,14 +2205,18 @@ SIDEBAR_ROWS='(
 # they are the sidebar as it was; the group goes in it by the saved order,
 # as in cmux_group_place, and each loose workspace is then put right after
 # the row it should follow. Done top-down, each move keeps the ones before.
-# A group with no saved neighbour in the window, or pinned, leaves them be.
+# A group with no saved neighbour in the window, or pinned, leaves them be:
+# nothing says where it was among them.
 cmux_loose_place() {
     local ref="$1" win="$2" names="$3" me="$4" groups="$5" wsl="$6" plan id after cur
     plan=$(jq -rn --argjson g "$groups" --argjson w "$wsl" --argjson c "$names" \
                   --arg r "$ref" --arg me "$me" "$SIDEBAR_ROWS"'
         as $rows
         | ([$g.groups[]? | {key: .id, value: .name}] | from_entries) as $name
-        | ([$g.groups[]? | {key: .id, value: (.member_workspace_ids // [])}] | from_entries) as $mem
+        # The last workspace of each group in sidebar order, not member order.
+        | ([$g.groups[]? | .id as $gid | (.member_workspace_ids // []) as $m
+            | {key: $gid, value: ([$w.workspaces[]?.id | select(. as $x | $m | index($x))] | last // "")}]
+           | from_entries) as $tail
         | ([$g.groups[]? | select(.is_pinned // false) | .id]) as $pinned
         | [$rows[] | select(. != {g: $r})] as $base
         | ($c | index($me)) as $ci
@@ -2230,20 +2236,20 @@ cmux_loose_place() {
             # The workspace to follow: the last one of the row before it, or
             # none for the top row.
             | (if $i == 0 then "" else $want[$i - 1]
-               | if .w then .w else ($mem[.g] | last // "") end end) as $prev
+               | if .w then .w else $tail[.g] end end) as $prev
             | "\($id)\t\($prev)"
           end' 2>/dev/null) || return 0
     [[ -n "$plan" ]] || return 0
     while IFS=$'\t' read -r id after; do
-        cur=$(cmux_json workspace list --window "$win" 2>/dev/null) || return 0
+        cur=$(cmux_json workspace list --window "$win" 2>/dev/null </dev/null) || return 0
         cur=$(jq -r --arg id "$id" '[.workspaces[]?.id] as $l
             | ($l | index($id)) as $i
             | if $i == null then "gone" elif $i == 0 then "" else $l[$i - 1] end' <<<"$cur") || return 0
         [[ "$cur" == gone || "$cur" == "$after" ]] && continue
         if [[ -n "$after" ]]; then
-            cmux_change reorder-workspace --workspace "$id" --after "$after" --window "$win" >/dev/null 2>&1
+            cmux_change reorder-workspace --workspace "$id" --after "$after" --window "$win" >/dev/null 2>&1 </dev/null
         else
-            cmux_change reorder-workspace --workspace "$id" --index 0 --window "$win" >/dev/null 2>&1
+            cmux_change reorder-workspace --workspace "$id" --index 0 --window "$win" >/dev/null 2>&1 </dev/null
         fi || { warn "could not put a workspace in no group back in its place"; return 0; }
     done <<<"$plan"
     return 0
