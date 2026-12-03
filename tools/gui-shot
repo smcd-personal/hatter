@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Screenshots of the desktop app's page, with no app and no window (#365).
+
+The page (gui/ui) talks to the app only through window.__TAURI__, so it is
+drawn here by headless Chrome (or Edge) with a stand-in for that object,
+gui/shot/stub.js, which answers from the example fixtures. Nothing appears on
+screen and focus never moves. The native parts (title bar, menus, tray) are
+not drawn, and macOS draws the real app with WebKit, not Chromium, so fonts
+and form controls differ a little: docs/gui.md says what needs the real app.
+
+    tools/gui-shot --out DIR [--only NAME ...] [--scheme light|dark|both]
+                   [--scale N] [--browser PATH]
+
+Writes DIR/<name>-<scheme>.png for each shot in SHOTS and prints each path.
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+UI = os.path.join(ROOT, "gui", "ui")
+STUB = os.path.join(ROOT, "gui", "shot", "stub.js")
+FIXTURES = os.path.join(ROOT, "gui", "src-tauri", "tests", "fixtures")
+
+# name: (page, query, width, height). The main window's size is the app's
+# (tauri.conf.json); the Settings window's is lib.rs's.
+SHOTS = {
+    "hats": ("index.html", "", 900, 640),
+    "hats-open": ("index.html", "open=all", 900, 640),
+    "hats-filter": ("index.html", "open=all&filters=needs", 900, 640),
+    "creds": ("index.html", "view=creds", 900, 640),
+    "settings-dialog": ("index.html", "dialog=settings", 900, 640),
+    "settings-window": ("settings.html", "", 560, 600),
+}
+
+# Blink's preferred colour scheme: 0 is dark, 1 is light.
+SCHEMES = {"light": 1, "dark": 0}
+
+BROWSERS = [
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    "google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge",
+]
+
+
+def find_browser(given):
+    for b in ([given] if given else BROWSERS):
+        path = b if os.path.isabs(b) else shutil.which(b)
+        if path and os.path.exists(path):
+            return path
+    sys.exit("gui-shot: no Chrome, Edge or Chromium found; give one with --browser")
+
+
+def build_page(dest):
+    """gui/ui with the stub and the fixtures loaded before the page's own
+    scripts. The fixtures go in as a script, since a page opened from a file
+    can't fetch them."""
+    shutil.copytree(UI, dest)
+    fixtures = {}
+    for key, name in (("state", "state.json"), ("creds", "creds-list.json"),
+                      ("creds_status", "creds-status.json")):
+        with open(os.path.join(FIXTURES, name), encoding="utf-8") as f:
+            fixtures[key] = json.load(f)
+    with open(os.path.join(dest, "shot-fixtures.js"), "w", encoding="utf-8") as f:
+        f.write("window.__SHOT_FIXTURES__ = " + json.dumps(fixtures) + ";\n")
+    shutil.copy(STUB, os.path.join(dest, "shot-stub.js"))
+    tags = '<script src="shot-fixtures.js"></script>\n  <script src="shot-stub.js"></script>\n  '
+    for page in ("index.html", "settings.html"):
+        p = os.path.join(dest, page)
+        with open(p, encoding="utf-8") as f:
+            html = f.read()
+        at = html.find("<script")
+        if at < 0:
+            sys.exit("gui-shot: %s has no <script> to put the stub before" % page)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(html[:at] + tags + html[at:])
+
+
+def shoot(browser, page_dir, profile, name, scheme, scale, out):
+    page, query, w, h = SHOTS[name]
+    url = "file://" + os.path.join(page_dir, page).replace(os.sep, "/")
+    if query:
+        url += "?" + query
+    png = os.path.join(out, "%s-%s.png" % (name, scheme))
+    cmd = [
+        browser, "--headless=new", "--disable-gpu", "--hide-scrollbars",
+        "--no-first-run", "--no-default-browser-check", "--user-data-dir=" + profile,
+        "--allow-file-access-from-files",
+        "--blink-settings=preferredColorScheme=%d" % SCHEMES[scheme],
+        "--force-device-scale-factor=%s" % scale,
+        "--window-size=%d,%d" % (w, h),
+        # Long enough for the page's first read and the stub's clicks; the
+        # stub answers at once, so nothing waits on real time.
+        "--virtual-time-budget=3000",
+        "--screenshot=" + png, url,
+    ]
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+    if r.returncode != 0 or not os.path.exists(png):
+        sys.stderr.write(r.stderr.decode("utf-8", "replace")[-2000:])
+        sys.exit("gui-shot: %s (%s) failed" % (name, scheme))
+    return png
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--out", required=True, help="directory for the PNGs")
+    ap.add_argument("--only", nargs="+", choices=sorted(SHOTS), help="just these shots")
+    ap.add_argument("--scheme", choices=["light", "dark", "both"], default="both")
+    ap.add_argument("--scale", default="2", help="device pixels per CSS pixel (default 2)")
+    ap.add_argument("--browser", help="path to Chrome, Edge or Chromium")
+    a = ap.parse_args()
+    browser = find_browser(a.browser)
+    os.makedirs(a.out, exist_ok=True)
+    out = os.path.abspath(a.out)
+    schemes = ["light", "dark"] if a.scheme == "both" else [a.scheme]
+    tmp = tempfile.mkdtemp(prefix="gui-shot-")
+    try:
+        page_dir = os.path.join(tmp, "ui")
+        build_page(page_dir)
+        for name in (a.only or list(SHOTS)):
+            for scheme in schemes:
+                # A fresh profile each time: nothing carries from one shot to the next.
+                profile = tempfile.mkdtemp(prefix="profile-", dir=tmp)
+                print(shoot(browser, page_dir, profile, name, scheme, a.scale, out))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

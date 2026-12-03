@@ -20,6 +20,7 @@ cargo test                            # the Rust tests
 node ../tests/page.test.js            # the page: tree, order, filters, keys, refresh
 node ../tests/settings.test.js        # the settings form
 node ../tests/creds.test.js           # the Credentials tab
+node ../tests/stub.test.js            # the screenshot stub answers every command
 ```
 
 The app runs the `hatter` on your machine. It looks on `PATH`, then in
@@ -131,6 +132,27 @@ They are kept as JSON in `settings.json` in the app's config directory
 id>` on Windows). A file that can't be read, or holds a setting the app does
 not know, is ignored: the app starts with the defaults and says why in the
 settings and under the filters. Saving from the app writes a good file again.
+
+## Screenshots
+
+`tools/gui-shot --out DIR` draws the page with headless Chrome (or Edge, or
+Chromium; `--browser PATH` picks one) and writes a light and a dark PNG of each
+of these to `DIR`: hats closed, hats open, a filter on, the Credentials tab,
+the settings dialog and the Settings window. `--only NAME` takes just some,
+`--scheme light` or `dark` just one look. No window opens and focus never
+moves, so it can run while someone works at the machine.
+
+It needs no app: `gui/shot/stub.js` stands in for it, answering each command
+from the example fixtures in `gui/src-tauri/tests/fixtures`, and the URL picks
+what to show (`?open=all`, `?filters=needs`, `?view=creds`,
+`?dialog=settings`). CI runs it on macOS and keeps the shots as the
+`gui-shots` artifact. The pictures in this doc are its light shots.
+
+The shots are Chromium's drawing, which is what Windows uses (WebView2).
+macOS draws the app with WebKit, so its fonts and form controls differ a
+little. What only the real app shows still needs it: the title bar and window
+buttons, the menus, the tray, the About panel, and anything that crosses into
+Rust (a command, an event, a permission).
 
 ## The logo
 
