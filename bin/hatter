@@ -4936,10 +4936,13 @@ do_auto() {
     esac
 }
 
-# Every hibernated session, from the registry's history.
+# Every hibernated session, from the registry's history. One grep picks the
+# records that can be hibernated, so jq does not start once for each of the
+# thousands of closed tabs history keeps (#357).
 rows() {
     local f
-    for f in "$PANES"/closed/*.json; do
+    find "$PANES/closed" -maxdepth 1 -name '*.json' -exec grep -l -F '"hibernate"' {} + 2>/dev/null \
+        | sort | while IFS= read -r f; do
         [ -e "$f" ] || continue
         jq -r 'select((.hibernate // null) | type == "object")
             | [.session_id, .hibernate.from, .hibernate.name, .hibernate.index,
@@ -8950,9 +8953,12 @@ HT=$(printf '\t')
     $1 == "S" { s[++k] = $2 }
     END { for (i = 1; i <= k; i++) printf "@@hatter-sess %s\037%d\037%d\n", s[i], n[s[i]], m[s[i]] }'
 
-# Hibernated sessions: no tab, but still the hat's.
-for f in "$PANES"/closed/*.json; do
-    [ -e "$f" ] || continue
+# Hibernated sessions: no tab, but still the hat's. closed/ holds every tab
+# closed in HISTORY_DAYS, thousands on a busy server, so one grep picks the
+# few that can be hibernated and jq reads only those (#357).
+hib=$(find "$PANES/closed" -maxdepth 1 -name '*.json' -exec grep -l -F '"hibernate"' {} + 2>/dev/null | sort) || true
+while IFS= read -r f; do
+    [ -n "$f" ] && [ -e "$f" ] || continue
     IFS="$US" read -r sid from name idx cwd since <<EOF
 $(jq -r 'select((.hibernate // null) | type == "object")
     | [.session_id, .hibernate.from, .hibernate.name, .hibernate.index, (.hibernate.cwd // .cwd), .hibernate.since]
@@ -8967,7 +8973,9 @@ EOF
     printf 'asleep\037%s\037%s\037\037%s\037\037\037\037\037%s\037%s\037%s\037%s\037%s\037%s\0370\037\037%s\037%s\037\037%s\n' \
         "$from" "$idx" "$name" "$sid" "${m:-}" "${rm:-}" "${ctx:-}" "$first" "${last:-}" "$cwd" \
         "$(printf '%s' "${prompt:-}" | cut -c1-300)" "${since:-}"
-done
+done <<EOF
+$hib
+EOF
 HATPS
 
 # How long a tab may sit at "waiting" before ps calls it idle, and how

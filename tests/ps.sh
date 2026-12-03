@@ -279,4 +279,29 @@ w=$(env -u COLUMNS PATH="$work/bin:$nocmux" XDG_CONFIG_HOME="$work/cfg" NO_COLOR
     "$root/bin/hatter" ps --all </dev/null 2>/dev/null | widest)
 [ "$w" -le 100 ] && [ "$w" -gt 80 ] || fail "no tty, no COLUMNS: widest line is $w, want 81-100"
 
+# --- a long history (#357) -------------------------------------------------------
+# closed/ keeps every tab closed in the last 90 days. Hibernated sessions are
+# found without starting jq once per record: only records that mention
+# "hibernate" are read, and a malformed one costs nothing but itself.
+for n in $(seq 1 200); do
+    printf '{"session_id": "old%s", "cwd": "/srv/a"}\n' "$n" > "$panes/closed/old$n.json"
+done
+printf '{"session_id": "bad", "hibernate": ' > "$panes/closed/bad.json"
+realjq=$(command -v jq)
+cat > "$work/remote/jq" <<EOF
+#!/usr/bin/env bash
+for a in "\$@"; do case "\$a" in */closed/*) echo x >> "$work/jq-closed" ;; esac; done
+exec "$realjq" "\$@"
+EOF
+chmod +x "$work/remote/jq"
+: > "$work/jq-closed"
+out=$(ps_ dev --json) || fail "ps --json with a long history: $out"
+want zz status asleep
+[ "$(jq '[.[] | select(.status == "asleep")] | length' <<<"$out")" = 1 ] \
+    || fail "a long history: want one asleep row: $out"
+reads=$(wc -l < "$work/jq-closed" | tr -d ' ')
+[ "$reads" -le 2 ] || fail "a long history: jq read $reads closed records, want at most 2 (s7 and bad)"
+rm -f "$work/remote/jq" "$panes/closed/bad.json"
+for n in $(seq 1 200); do rm -f "$panes/closed/old$n.json"; done
+
 echo "ok: ps"
