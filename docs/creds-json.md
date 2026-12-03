@@ -9,7 +9,12 @@ hatter creds status --json        # what each hat holds, asking every hat at onc
 hatter creds status --json dev    # one hat
 ```
 
-Neither document holds a token or any part of one. They carry what the text
+Neither document holds a token or any part of one. `list --json` reads
+usage the way `hatter creds` does: it may start a short `codex app-server`
+for each Codex login not out on a hat, and caches the answer for two
+minutes.
+
+They carry what the text
 commands print: who a login is, how much of its usage is left, and whether a
 hat's copy is still good.
 
@@ -74,15 +79,15 @@ that, ask `creds status --json`.
 ```
 
 Every enabled hat is asked at once over ssh. A hat that takes the connection
-and then hangs is given `HATTER_SERVER_TIMEOUT` seconds (30 unless set), as
-`hatter state --json` gives it, so the whole run takes about as long as the
-slowest hat.
+and then hangs is given `HATTER_SERVER_TIMEOUT` seconds (30 unless set, and
+never more than 60 here), so the whole run takes about as long as the slowest
+hat. Naming a disabled hat is an error.
 
 | Field | Type | Meaning |
 |---|---|---|
 | `name`, `ssh` | string, string or null | The hat and its ssh destination |
 | `reachable` | boolean | The hat answered |
-| `why` | string or null | Why not: what ssh said (`connection refused`, ...), `no answer in 30s`, `no ssh destination` |
+| `why` | string or null | Why not: what ssh said (`connection refused`, ...), `no answer in 30s`, `no ssh destination`, or `probe failed` when asking the hat went wrong on this side |
 | `claude`, `codex` | object or null | The [token state](#token-state) of each. Null when not reachable |
 
 ### Token state
@@ -98,7 +103,7 @@ slowest hat.
 |---|---|
 | `ok` | A good token |
 | `stale` | The access token has expired, and the agent will trade its refresh token for a new one on its next run. Nothing to do |
-| `dead` | Expired with no refresh token. Push it again |
+| `dead` | Claude: expired with no refresh token. Codex: no refresh token at all, since a Codex login can't renew without one even before it expires. Push it again |
 | `none` | No login on the hat |
 | `api_key` | An API key, not a login |
 | `unreadable` | A credentials file hat-creds could not make sense of |

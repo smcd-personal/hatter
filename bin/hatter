@@ -15388,6 +15388,11 @@ creds_list_row() {
 # tab). The schema is docs/creds-json.md. Neither prints a token or any part
 # of one: only what the text commands print.
 CREDS_SCHEMA=1
+# Each hat's cap for status --json: PS_CAP, but never over a minute, so the
+# desktop app (which gives the whole run 90 seconds) always hears from every
+# hat, even when HATTER_SERVER_TIMEOUT is set high.
+CREDS_CAP=$PS_CAP
+[[ "$CREDS_CAP" -le 60 ]] || CREDS_CAP=60
 
 # creds_list_json: every login on this machine, best first per agent, and the
 # login each hat was last given.
@@ -15414,7 +15419,7 @@ creds_list_json() {
             if $r == "-" or $r == "" then {state: "none", left: null, resets_in: null}
             elif $r == "?" then {state: "unknown", left: null, resets_in: null}
             elif $r == "h" then {state: "on_hat", left: null, resets_in: null}
-            else ($r | tonumber) as $n
+            else ($r | tonumber | [., 0] | max | [., 100] | min) as $n
                  | {state: ($n | level), left: $n,
                     resets_in: ($e | tonumber? // -1 | if . < 0 then null else . end)} end;
         def holders($a; $e; $o):
@@ -15450,13 +15455,13 @@ creds_status_one() {
         return 0
     fi
     errf=$(mktemp "${TMPDIR:-/tmp}/hatter-creds.XXXXXX")
-    out=$(wall_cap "$PS_CAP" ssh -n "${SSH_OPTS[@]}" -o BatchMode=yes -o ConnectTimeout=8 "$dest" \
+    out=$(wall_cap "$CREDS_CAP" ssh -n "${SSH_OPTS[@]}" -o BatchMode=yes -o ConnectTimeout=8 "$dest" \
         "$(posix_sh 'python3 "$HOME/.local/bin/hat-creds" status; echo @@codex; python3 "$HOME/.local/bin/hat-creds" status --agent codex 2>/dev/null')" \
         2>"$errf") || rc=$?
     local err; err=$(cat "$errf"); rm -f "$errf"
     if [[ "$rc" == 255 || "$rc" == 142 ]]; then
         local why
-        if [[ "$rc" == 142 ]]; then why="no answer in ${PS_CAP}s"; else why=$(ssh_why "$err"); fi
+        if [[ "$rc" == 142 ]]; then why="no answer in ${CREDS_CAP}s"; else why=$(ssh_why "$err"); fi
         jq -nc --arg n "$hat" --arg d "$dest" --arg w "$why" \
             '{name: $n, ssh: $d, reachable: false, why: $w, claude: null, codex: null}'
         return 0
@@ -15488,20 +15493,32 @@ creds_status_one() {
 }
 
 # creds_status_json [hat]: every hat asked at once, as state --json asks them.
+# A probe that died without an answer (its file is empty) still gets a row,
+# so no hat drops out of the document unseen.
 creds_status_json() {
-    local want="${1:-}" tmp hat i=0
+    local want="${1:-}" tmp hat i=0 out rc=0 f
+    local -a names=()
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/hatter-creds.XXXXXX")
     while IFS= read -r hat; do
         [[ -z "$hat" ]] && continue
         [[ -n "$want" && "$hat" != "$want" ]] && continue
+        names+=("$hat")
         creds_status_one "$hat" > "$tmp/$(printf '%04d' "$i")" &
         i=$((i + 1))
     done < <(hat_names)
     wait
-    if [[ $i -gt 0 ]]; then cat "$tmp"/*; fi \
+    for ((i = 0; i < ${#names[@]}; i++)); do
+        f="$tmp/$(printf '%04d' "$i")"
+        jq -e . "$f" >/dev/null 2>&1 && continue
+        jq -nc --arg n "${names[$i]}" \
+            '{name: $n, ssh: null, reachable: false, why: "probe failed", claude: null, codex: null}' > "$f"
+    done
+    out=$(if [[ ${#names[@]} -gt 0 ]]; then cat "$tmp"/*; fi \
         | jq -s --argjson schema "$CREDS_SCHEMA" --argjson now "$(date +%s)" \
-            '{schema: $schema, generated: $now, hats: .}'
-    rm -rf "$tmp"
+            '{schema: $schema, generated: $now, hats: .}') || rc=$?
+    rm -rf "${tmp:?}"
+    [[ "$rc" == 0 ]] || return "$rc"
+    printf '%s\n' "$out"
 }
 
 cmd_creds() {
@@ -15632,14 +15649,17 @@ cmd_creds() {
             ;;
         status)
             local hat js cjs
+            # status --json [hat], or status <hat> --json.
+            local jhat=""
+            if [[ "${1:-}" == --json ]]; then jhat="${2:-}"; set -- --json
+            elif [[ "${2:-}" == --json ]]; then jhat="$1"; set -- --json; fi
             if [[ "${1:-}" == --json ]]; then
-                shift
-                [[ -z "${1:-}" ]] || hat_exists "$(hat_key "$1")" || die "unknown hat: $1"
-                creds_status_json "${1:+$(hat_key "$1")}"; return 0
-            fi
-            if [[ "${2:-}" == --json ]]; then
-                hat_exists "$(hat_key "$1")" || die "unknown hat: $1"
-                creds_status_json "$(hat_key "$1")"; return 0
+                if [[ -n "$jhat" ]]; then
+                    jhat=$(hat_key "$jhat")
+                    hat_exists "$jhat" || die "unknown hat: $jhat"
+                    hat_disabled "$jhat" && die "hat '$jhat' is disabled. Turn it back on with: hatter hat enable $jhat"
+                fi
+                creds_status_json "$jhat"; return 0
             fi
             local want="${1:-}"
             while IFS= read -r hat; do

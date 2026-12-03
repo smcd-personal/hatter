@@ -38,7 +38,9 @@ window.HatterCreds = (function () {
 
   function pill([mark, word, cls]) {
     const p = el("span", "pill " + cls);
-    p.append(el("span", "mark", mark), el("span", null, word));
+    const m = el("span", "mark", mark);
+    m.setAttribute("aria-hidden", "true");
+    p.append(m, el("span", null, word));
     return p;
   }
 
@@ -75,7 +77,8 @@ window.HatterCreds = (function () {
 
   function loginRow(l) {
     const tr = el("tr");
-    const td = el("td");
+    const td = el("th");
+    td.setAttribute("scope", "row");
     const who = el("div", "login");
     td.append(who);
     who.append(el("span", "letter", l.letter));
@@ -116,7 +119,8 @@ window.HatterCreds = (function () {
   let status = null;    // the last creds status --json, or null until asked
   let checking = false;
   let listing = false;
-  let msg = "";
+  let listMsg = "";     // a failure to read the logins
+  let statusMsg = "";   // a failure to check the hats
 
   function tokenCell(hatStatus, agent) {
     const td = el("td");
@@ -135,7 +139,8 @@ window.HatterCreds = (function () {
 
   function hatRow(h) {
     const tr = el("tr");
-    const name = el("td");
+    const name = el("th");
+    name.setAttribute("scope", "row");
     const n = el("div", "login-name");
     n.append(el("span", "email", h.name));
     if (h.ssh) n.append(el("span", "muted mono", h.ssh));
@@ -155,7 +160,7 @@ window.HatterCreds = (function () {
 
   function render() {
     const parts = [];
-    if (msg) parts.push(el("p", "note warn", msg));
+    [listMsg, statusMsg].filter(Boolean).forEach(m => parts.push(el("p", "note warn", m)));
     if (!list) {
       parts.push(el("p", "note", listing ? "Reading the logins…" : "No logins read yet."));
       host.replaceChildren(...parts);
@@ -196,9 +201,9 @@ window.HatterCreds = (function () {
     render();
     try {
       list = await invoke("creds");
-      msg = "";
+      listMsg = "";
     } catch (e) {
-      msg = "Could not read the logins: " + e;
+      listMsg = "Could not read the logins: " + e;
     }
     listing = false;
     render();
@@ -210,9 +215,9 @@ window.HatterCreds = (function () {
     render();
     try {
       status = await invoke("creds_status");
-      if (!msg.startsWith("Could not read the logins")) msg = "";
+      statusMsg = "";
     } catch (e) {
-      msg = "Could not check the hats: " + e;
+      statusMsg = "Could not check the hats: " + e;
     }
     checking = false;
     render();

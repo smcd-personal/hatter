@@ -120,6 +120,22 @@ test("a failure to read is said, and a later read clears it", async () => {
   assert.ok(!t.host.textContent.includes("Could not read"));
 });
 
+test("a failure to read the logins and one to check the hats both stay", async () => {
+  const t = await load();
+  t.api.show();
+  t.fail("creds_status", "timed out"); await t.settle();
+  t.answer("creds", LIST); await t.settle();
+  assert.match(t.host.textContent, /Could not check the hats: timed out/, "the logins' good read kept the hats' error");
+});
+
+test("status marks are hidden from screen readers; the words carry it", async () => {
+  const t = await load();
+  t.api.show();
+  t.answer("creds", LIST); t.answer("creds_status", STATUS); await t.settle();
+  const marks = [...t.host.querySelectorAll("span")].filter(s => s.className === "mark");
+  assert.ok(marks.length > 0 && marks.every(m => m.getAttribute("aria-hidden") === "true"));
+});
+
 (async () => {
   for (const [name, f] of tests) {
     try { await f(); console.log("ok   " + name); }

@@ -71,6 +71,10 @@ case " $* " in
     echo '{"kind": "oauth", "email": "pat@example.com", "expiresInSeconds": -5, "expired": true, "hasRefreshToken": true}'
     echo '@@codex'
     echo '{"agent": "codex", "kind": "none"}' ;;
+  *" u@norefresh.example.com "*)
+    echo '{"kind": "none"}'
+    echo '@@codex'
+    echo '{"agent": "codex", "kind": "chatgpt", "email": "kim@example.com", "expiresInSeconds": 600, "expired": false, "hasRefreshToken": false}' ;;
   *" u@bare.example.com "*) : ;;
   *" u@down.example.com "*) echo "ssh: connect to host down.example.com port 22: Connection refused" >&2; exit 255 ;;
   *" u@hang.example.com "*) exec sleep 30 ;;
@@ -92,6 +96,7 @@ cat > "$work/home/.config/hatter/config.json" <<'EOF'
           "down":  {"ssh": "u@down.example.com"},
           "hang":  {"ssh": "u@hang.example.com"},
           "nossh": {},
+          "norefresh": {"ssh": "u@norefresh.example.com"},
           "off":   {"ssh": "u@off.example.com", "disabled": true}},
  "groups": {}}
 EOF
@@ -130,9 +135,9 @@ expect "a Codex login out on a hat is not read here, and names its home" \
     "$(yes_if [ "$(q "$kim | \"\(.slot) \(.windows.seven_day.state) \(.health) \(.hats | join(\",\"))\"")" = "kim on_hat unknown dev" ])"
 expect "hats: enabled ones only, in config order, with what each was given" \
     "$(yes_if [ "$(q '[.hats[] | "\(.name):\(.claude.email // "-"):\(.codex.home // "-")"] | join(" ")')" = \
-        "dev:pat@example.com:kim ops:tess@example.com:- stale:pat@example.com:- bare:-:- down:-:- hang:-:- nossh:-:-" ])"
+        "dev:pat@example.com:kim ops:tess@example.com:- stale:pat@example.com:- bare:-:- down:-:- hang:-:- nossh:-:- norefresh:-:-" ])"
 expect "no token, or any part of one, in list --json" \
-    "$(yes_if bash -c '! grep -q -e SECRET -e "h\." -e refresh_token -e access_token <<<"$1"' _ "$list")"
+    "$(yes_if bash -c '! grep -q -e SECRET -e "h\.ey" -e refresh_token -e access_token <<<"$1"' _ "$list")"
 
 # --- creds status --json -------------------------------------------------------
 start=$(date +%s)
@@ -141,7 +146,7 @@ took=$(( $(date +%s) - start ))
 s() { jq -r "$1" <<<"$status"; }
 h() { s ".hats[] | select(.name == \"$1\") | $2"; }
 expect "status --json lists the enabled hats in config order" \
-    "$(yes_if [ "$(s '[.hats[].name] | join(" ")')" = "dev ops stale bare down hang nossh" ])"
+    "$(yes_if [ "$(s '[.hats[].name] | join(" ")')" = "dev ops stale bare down hang nossh norefresh" ])"
 expect "a good Claude login: ok, with its email and seconds left" \
     "$(yes_if [ "$(h dev '.claude | "\(.state) \(.email) \(.expires_in)"')" = "ok pat@example.com 3000" ])"
 expect "a good Codex login: ok" "$(yes_if [ "$(h dev '.codex.state')" = ok ])"
@@ -149,6 +154,8 @@ expect "expired with no refresh token: dead" "$(yes_if [ "$(h ops '.claude.state
 expect "a hat-creds from before Codex: old, not its Claude answer" "$(yes_if [ "$(h ops '.codex.state')" = old ])"
 expect "expired with a refresh token: stale" "$(yes_if [ "$(h stale '.claude.state')" = stale ])"
 expect "no Codex login: none" "$(yes_if [ "$(h stale '.codex.state')" = none ])"
+expect "a Codex login with no refresh token is dead even before it expires" \
+    "$(yes_if [ "$(h norefresh '"\(.codex.state) \(.claude.state)"')" = "dead none" ])"
 expect "no answer from hat-creds: no_answer" "$(yes_if [ "$(h bare '.claude.state')" = no_answer ])"
 expect "a refused connection: unreachable, with why" \
     "$(yes_if [ "$(h down '"\(.reachable) \(.why) \(.claude)"')" = "false connection refused null" ])"
@@ -164,6 +171,10 @@ expect "status <hat> --json works the same way round" \
     "$(yes_if [ "$(hatter creds status dev --json | jq -r '[.hats[].name] | join(" ")')" = dev ])"
 if hatter creds status --json nosuch >/dev/null 2>&1; then r=n; else r=y; fi
 expect "status --json of an unknown hat fails" "$r"
+if out=$(hatter creds status --json off 2>&1); then r=n; else r=$(yes_if bash -c '[[ "$1" == *disabled* ]]' _ "$out"); fi
+expect "status --json of a disabled hat fails, saying so" "$r"
+expect "a hat name in another case is the same hat" \
+    "$(yes_if [ "$(hatter creds status --json DEV | jq -r '[.hats[].name] | join(" ")')" = dev ])"
 # The text forms are unchanged by the flag's existence.
 expect "creds status without --json is still text" "$(yes_if bash -c '[[ "$1" != "{"* ]]' _ "$(hatter creds status dev 2>&1)")"
 

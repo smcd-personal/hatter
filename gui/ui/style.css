@@ -258,9 +258,10 @@ select { padding: 3px 6px; border: 1px solid var(--line-2); border-radius: var(-
 .creds-table { width: 100%; border-collapse: collapse; }
 .creds-table th { text-align: left; font-size: var(--fs-xs); font-weight: 600; text-transform: uppercase;
                   letter-spacing: 0.06em; color: var(--muted); padding: 8px var(--sp-4) 6px; }
-.creds-table td { padding: 8px var(--sp-4); border-top: 1px solid var(--line); vertical-align: middle; }
+.creds-table td, .creds-table tbody th { padding: 8px var(--sp-4); border-top: 1px solid var(--line); vertical-align: middle;
+                                        text-align: left; font-weight: inherit; }
 .creds-table td > * + * { margin-left: 6px; }
-.creds-table tr:hover td { background: var(--hover); }
+.creds-table tbody tr:hover > * { background: var(--hover); }
 .login { display: flex; align-items: center; gap: var(--sp-3); }
 .letter { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 6px;
           background: var(--accent-bg); color: var(--accent); font-family: var(--mono); font-weight: 600;

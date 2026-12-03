@@ -131,7 +131,9 @@ function isOpen(hat, count) {
 
 function statusPill(s, words, cls) {
   const p = el("span", "pill " + cls);
-  p.append(el("span", "mark", s), el("span", null, words));
+  const m = el("span", "mark", s);
+  m.setAttribute("aria-hidden", "true");
+  p.append(m, el("span", null, words));
   return p;
 }
 
