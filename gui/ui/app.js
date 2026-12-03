@@ -137,6 +137,27 @@ function statusPill(s, words, cls) {
   return p;
 }
 
+// The "⋯" button on a hat, group, workspace or tab: its actions, from
+// actions.js, in a dialog. What each button acts on is kept here, by the
+// button's data-act, and rebuilt with the tree.
+const targets = new Map();
+let nextTarget = 0;
+function moreButton(what, choices) {
+  const b = el("button", "more icon-button");
+  b.type = "button";
+  b.dataset.act = String(++nextTarget);
+  b.setAttribute("aria-label", "Actions for " + what);
+  b.title = "Actions";
+  const dots = el("span", "dots", "⋯");
+  dots.setAttribute("aria-hidden", "true");
+  b.append(dots);
+  targets.set(b.dataset.act, [what, choices]);
+  return b;
+}
+const acts = () => window.HatterActions;
+// Acting on a hat's tree needs its server: not for a saved layout.
+const canAct = hat => hat.live && hat.reachable && acts();
+
 function tabRow(hat, ws, tab) {
   const li = el("li", "tab");
   const a = tab.agent;
@@ -169,6 +190,7 @@ function tabRow(hat, ws, tab) {
   if (a && a.ctx !== "-") bits.push(a.ctx + " ctx");
   if (a && a.idle !== "-") bits.push("idle " + a.idle);
   li.append(el("span", "meta", bits.join(" · ")));
+  if (canAct(hat)) li.append(moreButton((tab.title || "untitled tab") + " in " + ws.name, () => acts().forTab(hat, ws, tab)));
   if (a && a.last_prompt && a.last_prompt !== "-") li.append(el("div", "prompt", a.last_prompt));
   return li;
 }
@@ -185,6 +207,7 @@ function workspaceBlock(hat, ws, on) {
     if (ws.clients) facts.push(ws.clients + (ws.clients === 1 ? " client" : " clients"));
     head.append(el("span", "meta", facts.join(" · ")));
   }
+  if (canAct(hat)) head.append(moreButton("workspace " + ws.name, () => acts().forWorkspace(hat, ws)));
   li.append(head);
   const ul = el("ul", "tabs");
   tabs.forEach(t => ul.append(tabRow(hat, ws, t)));
@@ -193,12 +216,15 @@ function workspaceBlock(hat, ws, on) {
   return li;
 }
 
-function groupBlock(hat, name, workspaces, color, on) {
+function groupBlock(hat, group, name, workspaces, color, on) {
   const items = workspaces.map(w => workspaceBlock(hat, w, on)).filter(Boolean);
   if (!items.length) return null;
   const sec = el("section", "group");
   if (color) sec.style.setProperty("--group-color", color);
-  sec.append(el("h3", null, name));
+  const h3 = el("h3", "group-head");
+  h3.append(el("span", null, name));
+  if (group && canAct(hat)) h3.append(moreButton("group " + name, () => acts().forGroup(hat, group)));
+  sec.append(h3);
   const ul = el("ul", "workspaces");
   items.forEach(i => ul.append(i));
   sec.append(ul);
@@ -239,6 +265,7 @@ function hatBlock(hat, on, open, now) {
   const last = activity(hat);
   toggle.append(el("span", "ago", last === null ? "no activity" : "active " + ago(Math.max(0, now - last))));
   head.append(toggle);
+  if (acts()) head.append(moreButton("hat " + hat.name, () => acts().forHat(hat)));
   sec.append(head);
   if (!open) return sec;
   const body = el("div", "hat-body");
@@ -246,8 +273,8 @@ function hatBlock(hat, on, open, now) {
     body.append(el("p", "note warn",
       "Showing the saved layout" + (hat.why ? " (" + hat.why + ")" : "") + ". It may be out of date."));
   }
-  const blocks = hat.groups.map(g => groupBlock(hat, g.name, g.workspaces, g.color, on))
-    .concat([groupBlock(hat, "Not in a group", hat.ungrouped, null, on)])
+  const blocks = hat.groups.map(g => groupBlock(hat, g, g.name, g.workspaces, g.color, on))
+    .concat([groupBlock(hat, null, "Not in a group", hat.ungrouped, null, on)])
     .filter(Boolean);
   if (!blocks.length) body.append(el("p", "note", on.size ? "No tabs match the filters." : "No workspaces."));
   blocks.forEach(b => body.append(b));
@@ -300,6 +327,7 @@ const navs = () => [...tree.querySelectorAll("button.nav")];
 
 function render() {
   if (!doc) return;
+  targets.clear();
   const before = navs();
   const active = document.activeElement;
   const at = before.indexOf(active);
@@ -356,6 +384,12 @@ tree.addEventListener("keydown", e => {
 });
 
 tree.addEventListener("click", async e => {
+  const m = e.target.closest && e.target.closest("button.more");
+  if (m) {
+    const t = targets.get(m.dataset.act);
+    if (t) acts().open("Actions for " + t[0], t[1](), refreshView, m);
+    return;
+  }
   const h = e.target.closest && e.target.closest("button.hat-toggle");
   if (h) {
     toggleHat(h.dataset.hat, h.getAttribute("aria-expanded") !== "true");

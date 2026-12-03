@@ -16,6 +16,7 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, Theme, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
+pub mod actions;
 pub mod settings;
 use settings::Settings;
 
@@ -92,15 +93,15 @@ pub fn find_hatter(override_bin: Option<OsString>, path: &OsString) -> Result<Pa
         })
 }
 
-/// Run `hatter <args>` and return its stdout. A run that takes longer than
-/// `timeout` is killed and reported; a non-zero exit is reported with the
-/// start of its stderr.
-pub fn run_hatter(
+/// Run `hatter <args>` with no stdin, and return how it ended with its
+/// stdout and stderr. A run that takes longer than `timeout` is killed and
+/// reported.
+fn capture(
     bin: &Path,
     path: &OsString,
     args: &[&str],
     timeout: Duration,
-) -> Result<Vec<u8>, String> {
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), String> {
     let what = format!("hatter {}", args.join(" "));
     let mut child = Command::new(bin)
         .args(args)
@@ -142,6 +143,20 @@ pub fn run_hatter(
     };
     let stdout = out_reader.join().unwrap_or_default();
     let stderr = err_reader.join().unwrap_or_default();
+    Ok((status, stdout, stderr))
+}
+
+/// Run `hatter <args>` and return its stdout. A run that takes longer than
+/// `timeout` is killed and reported; a non-zero exit is reported with the
+/// start of its stderr.
+pub fn run_hatter(
+    bin: &Path,
+    path: &OsString,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let what = format!("hatter {}", args.join(" "));
+    let (status, stdout, stderr) = capture(bin, path, args, timeout)?;
     if !status.success() {
         let code = status
             .code()
@@ -160,6 +175,55 @@ pub fn run_hatter(
         });
     }
     Ok(stdout)
+}
+
+/// What an action shows the person: no more than this much of each stream.
+const ACTION_OUTPUT_MAX: usize = 20_000;
+
+fn clip(b: &[u8]) -> String {
+    let s = String::from_utf8_lossy(b);
+    // The end is what matters most: where it stopped and why.
+    let n = s.chars().count();
+    if n > ACTION_OUTPUT_MAX {
+        "…".to_string() + &s.chars().skip(n - ACTION_OUTPUT_MAX).collect::<String>()
+    } else {
+        s.into_owned()
+    }
+}
+
+/// The command line an action would run, as the page shows it: each
+/// argument quoted when it has a space or a quote in it.
+pub fn shown(argv: &[String]) -> String {
+    let mut out = vec!["hatter".to_string()];
+    for a in argv {
+        if a.chars().any(|c| c.is_whitespace() || "'\"\\$`".contains(c)) {
+            out.push(format!("'{}'", a.replace('\'', "'\\''")));
+        } else {
+            out.push(a.clone());
+        }
+    }
+    out.join(" ")
+}
+
+/// Run one action (actions.rs) and report it whole, a failure included:
+/// the command, its exit code (null when stopped by a signal), stdout and
+/// stderr. Only a refused action or a run that could not start is an Err.
+pub fn act(
+    bin: &Path,
+    path: &OsString,
+    name: &str,
+    args: &serde_json::Map<String, Value>,
+) -> Result<Value, String> {
+    let argv = actions::plan(name, args)?;
+    let timeout = actions::find(name).expect("plan found it").timeout;
+    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let (status, stdout, stderr) = capture(bin, path, &refs, timeout)?;
+    Ok(json!({
+        "command": shown(&argv),
+        "code": status.code(),
+        "stdout": clip(&stdout),
+        "stderr": clip(&stderr),
+    }))
 }
 
 /// Run `hatter <args>`, which prints one JSON document, and return it if its
@@ -292,6 +356,23 @@ async fn goto(hat: String, window: String) -> Result<(), String> {
     })
     .await
     .map_err(|e| format!("the goto task failed: {e}"))?
+}
+
+/// The command an action would run, to show before running it.
+#[tauri::command]
+fn plan_action(action: String, args: serde_json::Map<String, Value>) -> Result<String, String> {
+    actions::plan(&action, &args).map(|argv| shown(&argv))
+}
+
+/// Run an action from the page's fixed list, never a command it sends.
+#[tauri::command]
+async fn run_action(action: String, args: serde_json::Map<String, Value>) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (bin, path) = locate()?;
+        act(&bin, &path, &action, &args)
+    })
+    .await
+    .map_err(|e| format!("the action task failed: {e}"))?
 }
 
 /// The settings in force, and where they are kept.
@@ -435,7 +516,9 @@ pub fn run() {
             get_settings,
             set_settings,
             creds,
-            creds_status
+            creds_status,
+            plan_action,
+            run_action
         ])
         .setup(|app| {
             let file = app.path().app_config_dir()?.join("settings.json");
@@ -620,6 +703,66 @@ mod tests {
             r#"[ "$*" = "ps dev --window @13 --go" ] || { echo "args: $*" >&2; exit 9; }"#,
         );
         run_goto(&bin, &path, "dev", "@13", T).unwrap();
+    }
+
+    fn obj(v: Value) -> serde_json::Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn an_action_runs_its_command_and_reports_it_whole() {
+        let (bin, path) = fake_hatter(
+            "act-ok",
+            r#"for a in "$@"; do printf '[%s]' "$a"; done; echo; echo warned >&2"#,
+        );
+        let r = act(&bin, &path, "tab.snooze",
+            &obj(json!({"session": "dev-atlas", "tab": "notes", "when": "tomorrow 9am", "hat": "dev"}))).unwrap();
+        assert_eq!(r["stdout"], "[snooze][dev-atlas][notes][tomorrow 9am][--hat][dev]\n");
+        assert_eq!(r["stderr"], "warned\n");
+        assert_eq!(r["code"], 0);
+        assert_eq!(r["command"], "hatter snooze dev-atlas notes 'tomorrow 9am' --hat dev");
+    }
+
+    #[test]
+    fn a_failing_action_is_reported_with_its_code_not_as_an_error() {
+        let (bin, path) = fake_hatter("act-fail", "echo 'no such session' >&2; exit 3");
+        let r = act(&bin, &path, "workspace.repair", &obj(json!({"session": "s", "hat": "dev"}))).unwrap();
+        assert_eq!(r["code"], 3);
+        assert_eq!(r["stderr"], "no such session\n");
+    }
+
+    #[test]
+    fn a_refused_action_never_runs_hatter() {
+        let ran = std::env::temp_dir().join(format!("hatter-gui-test-{}-act-ran", std::process::id()));
+        let (bin, path) = fake_hatter("act-refused", &format!("echo > '{}'", ran.display()));
+        let _ = std::fs::remove_file(&ran);
+        for (name, args) in [
+            ("no.such", json!({})),
+            ("tab.pin", json!({"session": "--help", "tab": "0", "hat": "dev"})),
+            ("workspace.remove", json!({"session": "s", "hat": "dev"})),
+        ] {
+            assert!(act(&bin, &path, name, &obj(args)).is_err(), "{name}");
+        }
+        assert!(!ran.exists(), "hatter ran for a refused action");
+        act(&bin, &path, "sync", &obj(json!({}))).unwrap();
+        assert!(ran.exists(), "the fake does mark a run");
+    }
+
+    #[test]
+    fn long_output_keeps_its_end() {
+        let (bin, path) = fake_hatter("act-long", "i=0; while [ $i -lt 3000 ]; do echo line$i; i=$((i+1)); done; echo last");
+        let r = act(&bin, &path, "sync", &obj(json!({}))).unwrap();
+        let out = r["stdout"].as_str().unwrap();
+        assert!(out.starts_with('…') && out.ends_with("last\n"), "{}", &out[..40]);
+        assert_eq!(out.chars().count(), ACTION_OUTPUT_MAX + 1);
+    }
+
+    #[test]
+    fn shown_quotes_only_what_needs_it() {
+        let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(shown(&v(&["tab", "pin", "s", "0"])), "hatter tab pin s 0");
+        assert_eq!(shown(&v(&["group", "add", "My Project"])), "hatter group add 'My Project'");
+        assert_eq!(shown(&v(&["tab", "it's"])), "hatter tab 'it'\\''s'");
     }
 
     #[test]

@@ -155,6 +155,21 @@ window.HatterCreds = (function () {
     codex.append(el("div", null, h.codex ? h.codex.email + (h.codex.home ? " (" + h.codex.home + ")" : "") : "nothing pushed"));
     tr.append(codex);
     tr.append(tokenCell(st, "codex"));
+    // Push or clear a login on this hat: actions.js, in its dialog.
+    const act = el("td");
+    if (window.HatterActions) {
+      const b = el("button", "more icon-button");
+      b.type = "button";
+      b.setAttribute("aria-label", "Actions for the logins on " + h.name);
+      b.title = "Actions";
+      const dots = el("span", "dots", "⋯");
+      dots.setAttribute("aria-hidden", "true");
+      b.append(dots);
+      b.addEventListener("click", () => window.HatterActions.open("Logins on " + h.name,
+        window.HatterActions.forCredsHat(h, list.logins), refresh, b));
+      act.append(b);
+    }
+    tr.append(act);
     return tr;
   }
 
@@ -189,7 +204,7 @@ window.HatterCreds = (function () {
     if (status) hh.append(el("span", "muted", "checked " + new Date(status.generated * 1000).toLocaleTimeString()));
     hh.append(check);
     hats.append(hh);
-    hats.append(table(["Hat", "Claude login", "Claude token", "Codex login", "Codex token"],
+    hats.append(table(["Hat", "Claude login", "Claude token", "Codex login", "Codex token", ""],
       list.hats.map(hatRow), "Hats and their logins"));
     parts.push(logins, hats);
     host.replaceChildren(...parts);

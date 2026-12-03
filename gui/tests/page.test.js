@@ -17,7 +17,7 @@ const DEFAULTS = { refresh_seconds: 5, theme: "system", sort: "activity", expand
 // Load app.js with stub Tauri calls. get_settings answers at once with
 // `settings` (over the defaults; most tests open every hat); state and goto
 // wait for the test to answer them.
-async function load(settings = { expand: "all" }) {
+async function load(settings = { expand: "all" }, win = {}) {
   const calls = [];
   const pending = [];
   const timers = new Map();
@@ -41,6 +41,7 @@ async function load(settings = { expand: "all" }) {
     setTimeout(f, ms) { const id = nextId++; timers.set(id, { f, ms }); return id; },
     clearTimeout(id) { timers.delete(id); },
   };
+  Object.assign(ctx.window, win);
   vm.runInNewContext(src, ctx);
   const settle = () => new Promise(r => setImmediate(r));
   await settle();
@@ -414,6 +415,51 @@ test("Left and Right move between the two tabs", async () => {
   hats.listeners.keydown({ key: "ArrowRight", preventDefault() {} });
   assert.strictEqual(t.document.activeElement, t.document.getElementById("tab-creds"));
   assert.strictEqual(hats.tabIndex, -1);
+});
+
+// --- actions (#215) -------------------------------------------------------------
+test("each live hat, group, workspace and running tab gets an actions button; a stale hat only its own", async () => {
+  const opened = [];
+  const A = {
+    forHat: h => [{ k: "hat", n: h.name }],
+    forGroup: (h, g) => [{ k: "group", n: g.name }],
+    forWorkspace: (h, w) => [{ k: "ws", n: w.name }],
+    forTab: (h, w, t) => [{ k: "tab", n: t.title }],
+    open: (heading, choices, done, from) => opened.push({ heading, choices, done, from }),
+  };
+  const t = await load({ expand: "all" }, { HatterActions: A });
+  t.answer(fixture); await t.settle();
+  const mores = t.tree.all().filter(e => e.tagName === "BUTTON" && e.classList.contains("more"));
+  const labels = mores.map(b => b.getAttribute("aria-label"));
+  // build is unreachable: its own button, nothing inside it.
+  assert(labels.includes("Actions for hat build"));
+  assert(labels.includes("Actions for hat dev"));
+  const build = fixture.hats.find(h => h.name === "build");
+  const buildNames = [].concat(...build.groups.map(g => g.workspaces.map(w => w.name)), build.ungrouped.map(w => w.name));
+  assert(!labels.some(l => buildNames.some(n => l.endsWith(" " + n))), "nothing inside the stale hat");
+  const dev = fixture.hats.find(h => h.name === "dev");
+  // An empty group isn't drawn, so it has no button.
+  dev.groups.filter(g => g.workspaces.length).forEach(g => assert(labels.includes("Actions for group " + g.name), g.name));
+  assert(!labels.includes("Actions for group Not in a group"), "the ungrouped list is no group");
+  const ws = dev.groups.find(g => g.workspaces.length).workspaces[0];
+  assert(labels.includes("Actions for workspace " + ws.name));
+  const tab = ws.tabs.find(x => x.title);
+  const b = mores.find(m => m.getAttribute("aria-label") === "Actions for " + tab.title + " in " + ws.name);
+  assert(b, "the tab has one");
+  t.tree.listeners.click({ target: b });
+  assert.strictEqual(opened.length, 1);
+  assert.strictEqual(opened[0].heading, "Actions for " + tab.title + " in " + ws.name);
+  assert.strictEqual(opened[0].choices[0].n, tab.title);
+  assert.strictEqual(opened[0].from, b, "focus goes back to the button");
+  assert.strictEqual(t.states(), 1);
+  opened[0].done();
+  assert.strictEqual(t.states(), 2, "a finished action refreshes the tree");
+});
+
+test("without actions.js the tree has no actions buttons", async () => {
+  const t = await load();
+  t.answer(fixture); await t.settle();
+  assert(!t.tree.all().some(e => e.tagName === "BUTTON" && e.classList.contains("more")));
 });
 
 (async () => {

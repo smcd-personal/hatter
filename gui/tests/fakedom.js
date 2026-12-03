@@ -45,6 +45,8 @@ class El {
         if (!on && has) set(names().filter(n => n !== c));
         return on;
       },
+      add: c => { if (!names().includes(c)) set(names().concat(c)); },
+      remove: c => set(names().filter(n => n !== c)),
     };
   }
   set textContent(v) { this._text = String(v); this.children = []; }
