@@ -15381,10 +15381,136 @@ creds_list_row() {
     fi
 }
 
+# ------------------------------------------------------------ creds --json
+#
+# hatter creds list --json and hatter creds status --json (#363): the logins
+# and each hat's token state, for programs (the desktop app's Credentials
+# tab). The schema is docs/creds-json.md. Neither prints a token or any part
+# of one: only what the text commands print.
+CREDS_SCHEMA=1
+
+# creds_list_json: every login on this machine, best first per agent, and the
+# login each hat was last given.
+creds_list_json() {
+    local rows hats
+    rows=$(creds_all_rows)
+    hats=$(cfg -c --argjson names "$(hat_names | jq -R . | jq -sc 'map(select(length > 0))')" '
+        [$names[] as $n | (.hats[$n] // {}) as $h
+         | {name: $n, ssh: ($h.ssh // null),
+            claude: (if ($h.credential // "") == "" then null
+                     else {email: $h.credential, org: ($h.credential_org // null),
+                           pushed_at: ($h.credential_pushed_at // null)} end),
+            codex: (if ($h.codex_credential // "") == "" then null
+                    else {email: $h.codex_credential, home: ($h.codex_credential_home // null),
+                          workspace: ($h.codex_credential_workspace // null),
+                          pushed_at: ($h.codex_credential_pushed_at // null)} end)}]')
+    jq -n --arg rows "$rows" --argjson hats "$hats" --argjson schema "$CREDS_SCHEMA" \
+        --argjson now "$(date +%s)" --argjson cswap "$(have_cswap && echo true || echo false)" '
+        # One usage window, from the row'"'"'s remaining percent and seconds to reset.
+        # "-" is a window the plan does not have; "?" a reading that failed;
+        # "h" a Codex login out on a hat, which is not read from here.
+        def level: if . <= 0 then "spent" elif . < 50 then "low" else "ok" end;
+        def win($r; $e):
+            if $r == "-" or $r == "" then {state: "none", left: null, resets_in: null}
+            elif $r == "?" then {state: "unknown", left: null, resets_in: null}
+            elif $r == "h" then {state: "on_hat", left: null, resets_in: null}
+            else ($r | tonumber) as $n
+                 | {state: ($n | level), left: $n,
+                    resets_in: ($e | tonumber? // -1 | if . < 0 then null else . end)} end;
+        def holders($a; $e; $o):
+            [$hats[] | select(if $a == "codex"
+                              then .codex != null and .codex.email == $e
+                                   and ($o == "" or (.codex.workspace // "") == "" or .codex.workspace == $o)
+                              else .claude != null and .claude.email == $e
+                                   and ($o == "" or (.claude.org // "") == "" or .claude.org == $o) end)
+             | .name];
+        {schema: $schema, generated: $now, cswap: $cswap,
+         logins: [$rows | split("\n")[] | select(length > 0) | split("\u001f")
+           | select(.[3] != "")
+           | {agent: .[0], letter: .[1], slot: .[2], email: .[3], org: (if .[4] == "" then null else .[4] end),
+              role: (if .[5] == "" then null else .[5] end), label: (if .[6] == "" then null else .[6] end),
+              windows: {five_hour: win(.[7]; .[9]), seven_day: win(.[8]; .[10])},
+              active: ((.[11] // "") | split(",") | index("active") != null),
+              best: ((.[11] // "") | split(",") | index("best") != null)}
+           | .health = ([.windows[] | .left | numbers] | if length == 0 then "unknown" else min | level end)
+           | .hats = holders(.agent; .email; .org // "")],
+         hats: $hats}'
+}
+
+# creds_status_one <hat>: one hat'"'"'s answer as a JSON object, for
+# creds_status_json. The probe is capped: a server that takes the connection
+# and then hangs counts as not answering.
+creds_status_one() {
+    local hat="$1" dest js cjs out errf rc=0
+    dest=$(cfg --arg l "$hat" '.hats[$l].ssh // empty')
+    if [[ -z "$dest" ]] || ! ssh_dest_ok "$dest"; then
+        jq -nc --arg n "$hat" --arg d "$dest" '{name: $n, ssh: (if $d == "" then null else $d end),
+            reachable: false, why: (if $d == "" then "no ssh destination" else "ssh destination starts with -" end),
+            claude: null, codex: null}'
+        return 0
+    fi
+    errf=$(mktemp "${TMPDIR:-/tmp}/hatter-creds.XXXXXX")
+    out=$(wall_cap "$PS_CAP" ssh -n "${SSH_OPTS[@]}" -o BatchMode=yes -o ConnectTimeout=8 "$dest" \
+        "$(posix_sh 'python3 "$HOME/.local/bin/hat-creds" status; echo @@codex; python3 "$HOME/.local/bin/hat-creds" status --agent codex 2>/dev/null')" \
+        2>"$errf") || rc=$?
+    local err; err=$(cat "$errf"); rm -f "$errf"
+    if [[ "$rc" == 255 || "$rc" == 142 ]]; then
+        local why
+        if [[ "$rc" == 142 ]]; then why="no answer in ${PS_CAP}s"; else why=$(ssh_why "$err"); fi
+        jq -nc --arg n "$hat" --arg d "$dest" --arg w "$why" \
+            '{name: $n, ssh: $d, reachable: false, why: $w, claude: null, codex: null}'
+        return 0
+    fi
+    js=$(printf '%s\n' "$out" | sed '/^@@codex$/,$d')
+    cjs=$(printf '%s\n' "$out" | sed -n '/^@@codex$/,$p' | sed 1d)
+    jq -nc --arg n "$hat" --arg d "$dest" --arg js "$js" --arg cjs "$cjs" '
+        def j: try fromjson catch null;
+        def common: {email: (.email // null), expires_in: (.expiresInSeconds // null)};
+        ($js | j) as $c | ($cjs | j) as $x
+        | {name: $n, ssh: $d, reachable: true, why: null,
+           claude: (if ($c | type) != "object" then {state: "no_answer", email: null, expires_in: null}
+                    else ($c | common) + {organization: ($c.organizationName // null),
+                         state: (if $c.kind == "none" then "none"
+                                 elif $c.kind == "api_key" then "api_key"
+                                 elif $c.kind != "oauth" then "unreadable"
+                                 elif $c.expired == true and ($c.hasRefreshToken | not) then "dead"
+                                 elif $c.expired == true then "stale"
+                                 else "ok" end)} end),
+           # A hat-creds older than Codex support answers --agent codex with its
+           # Claude status: only a reply that says it is about Codex is one.
+           codex: (if ($x | type) != "object" or $x.agent != "codex" then {state: "old", email: null, expires_in: null}
+                   else ($x | common) + {state: (if $x.kind == "none" then "none"
+                                 elif $x.kind == "api_key" then "api_key"
+                                 elif $x.kind != "chatgpt" then "unreadable"
+                                 elif ($x.hasRefreshToken | not) then "dead"
+                                 elif $x.expired == true then "stale"
+                                 else "ok" end)} end)}'
+}
+
+# creds_status_json [hat]: every hat asked at once, as state --json asks them.
+creds_status_json() {
+    local want="${1:-}" tmp hat i=0
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/hatter-creds.XXXXXX")
+    while IFS= read -r hat; do
+        [[ -z "$hat" ]] && continue
+        [[ -n "$want" && "$hat" != "$want" ]] && continue
+        creds_status_one "$hat" > "$tmp/$(printf '%04d' "$i")" &
+        i=$((i + 1))
+    done < <(hat_names)
+    wait
+    if [[ $i -gt 0 ]]; then cat "$tmp"/*; fi \
+        | jq -s --argjson schema "$CREDS_SCHEMA" --argjson now "$(date +%s)" \
+            '{schema: $schema, generated: $now, hats: .}'
+    rm -rf "$tmp"
+}
+
 cmd_creds() {
     local sub="${1:-list}"; [[ $# -gt 0 ]] && shift || true
+    # `hatter creds --json` is `hatter creds list --json`.
+    if [[ "$sub" == --json ]]; then sub=list; set -- --json; fi
     case "$sub" in
         list|ls|"")
+            if [[ "${1:-}" == --json ]]; then creds_list_json; return 0; fi
             colour_setup
             local agent letter slot email org role label r5 r7 e5 e7 active seen="" shown
             local rows cols longest=5 marks=""
@@ -15506,6 +15632,15 @@ cmd_creds() {
             ;;
         status)
             local hat js cjs
+            if [[ "${1:-}" == --json ]]; then
+                shift
+                [[ -z "${1:-}" ]] || hat_exists "$(hat_key "$1")" || die "unknown hat: $1"
+                creds_status_json "${1:+$(hat_key "$1")}"; return 0
+            fi
+            if [[ "${2:-}" == --json ]]; then
+                hat_exists "$(hat_key "$1")" || die "unknown hat: $1"
+                creds_status_json "$(hat_key "$1")"; return 0
+            fi
             local want="${1:-}"
             while IFS= read -r hat; do
                 [[ -z "$hat" ]] && continue
@@ -17154,10 +17289,12 @@ lands 0600 on the server.
   $CODEX_HOME).
 
   list                   Logins (lettered) and the hats each one is on
+  list --json            The same, as JSON for programs (docs/creds-json.md)
   push                   Push the best Claude login to every hat
   push <sel> <hat>...    Push a login to one or more hats
   push <sel> --all       ...to every hat (Claude only)
   status [hat]           Ask each hat which logins it is holding
+  status --json [hat]    The same, every hat at once, as JSON
   clear <hat> [agent]    Remove a login from a hat: claude (the default),
                          codex or all
 
