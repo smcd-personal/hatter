@@ -72,7 +72,8 @@ case " $* " in
     echo '@@codex'
     echo '{"agent": "codex", "kind": "none"}' ;;
   *" u@norefresh.example.com "*)
-    echo '{"kind": "none"}'
+    # A credentials file holding only MCP sign-ins: no Claude login.
+    echo '{"kind": "unknown", "email": "pat@example.com"}'
     echo '@@codex'
     echo '{"agent": "codex", "kind": "chatgpt", "email": "kim@example.com", "expiresInSeconds": 600, "expired": false, "hasRefreshToken": false}' ;;
   *" u@bare.example.com "*) : ;;
@@ -154,6 +155,8 @@ expect "expired with no refresh token: dead" "$(yes_if [ "$(h ops '.claude.state
 expect "a hat-creds from before Codex: old, not its Claude answer" "$(yes_if [ "$(h ops '.codex.state')" = old ])"
 expect "expired with a refresh token: stale" "$(yes_if [ "$(h stale '.claude.state')" = stale ])"
 expect "no Codex login: none" "$(yes_if [ "$(h stale '.codex.state')" = none ])"
+expect "a credentials file with no Claude login in it is none, in text too" \
+    "$(yes_if bash -c '[[ "$1" == *"no Claude login in"* && "$1" != *"token ok"* ]]' _ "$(hatter creds status norefresh 2>&1)")"
 expect "a Codex login with no refresh token is dead even before it expires" \
     "$(yes_if [ "$(h norefresh '"\(.codex.state) \(.claude.state)"')" = "dead none" ])"
 expect "no answer from hat-creds: no_answer" "$(yes_if [ "$(h bare '.claude.state')" = no_answer ])"

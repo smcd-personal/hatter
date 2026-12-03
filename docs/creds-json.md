@@ -104,7 +104,7 @@ hat. Naming a disabled hat is an error.
 | `ok` | A good token |
 | `stale` | The access token has expired, and the agent will trade its refresh token for a new one on its next run. Nothing to do |
 | `dead` | Claude: expired with no refresh token. Codex: no refresh token at all, since a Codex login can't renew without one even before it expires. Push it again |
-| `none` | No login on the hat |
+| `none` | No login on the hat, or a credentials file with no Claude login in it (only MCP sign-ins, say) |
 | `api_key` | An API key, not a login |
 | `unreadable` | A credentials file hat-creds could not make sense of |
 | `no_answer` | hat-creds did not answer: run `hatter provision <hat>` |
