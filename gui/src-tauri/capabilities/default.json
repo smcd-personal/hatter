@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The main window gets the app's own commands and nothing from Tauri's core.",
-  "windows": ["main"],
-  "permissions": []
+  "description": "The app's windows get its own commands, and may listen for its events (settings changed, refresh asked for). Nothing else from Tauri's core.",
+  "windows": ["main", "settings"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
 }
