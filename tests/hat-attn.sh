@@ -290,6 +290,11 @@ STUB
     out=$(ups '/snooze blue'); settle
     [[ "$(reason "$out")" == "hat-snooze: cannot read 'blue'" ]] || fail "failing hat-snooze: '$out'"
     rm -f "$work/hs-fail" "$hslog"
+    # One that dies silently is named as failing, not as fine.
+    cp "$hs" "$work/hs-real"; printf '#!/bin/sh\nexit 3\n' > "$hs"
+    out=$(ups '/snooze 4h'); settle
+    [[ "$(reason "$out")" == "hat-snooze failed (exit 3) and said nothing" ]] || fail "silent failing hat-snooze: '$out'"
+    cp "$work/hs-real" "$hs"
 
     # Everything else goes to the model, and opens a turn as before.
     for p in 'go' 'please /snooze 4h' $'/snooze 4h\nthen fix the test' '/snoozer 4h' \
