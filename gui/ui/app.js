@@ -223,7 +223,7 @@ function groupBlock(hat, group, name, workspaces, color, on) {
   if (color) sec.style.setProperty("--group-color", color);
   const h3 = el("h3", "group-head");
   h3.append(el("span", null, name));
-  if (group && canAct(hat)) h3.append(moreButton("group " + name, () => acts().forGroup(hat, group)));
+  if (group && group.name !== "Unassigned" && canAct(hat)) h3.append(moreButton("group " + name, () => acts().forGroup(hat, group)));
   sec.append(h3);
   const ul = el("ul", "workspaces");
   items.forEach(i => ul.append(i));

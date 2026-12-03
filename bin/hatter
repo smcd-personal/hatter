@@ -1685,6 +1685,15 @@ cmux_snapshot_drop() {
 }
 
 # wait_all <pid>...: wait for these background jobs, and only these. A bare
+# from_tty <command...>: run it reading the terminal when there is one, so a
+# question it asks reaches the person even when hatter's own stdin is a pipe.
+# With no terminal at all (the desktop app, a timer) it runs on hatter's own
+# stdin: a bare `</dev/tty` there fails before the command starts, and the
+# work it was to do is skipped (#215). tests/no-tty.sh checks both.
+from_tty() {
+    if { : </dev/tty; } 2>/dev/null; then "$@" </dev/tty; else "$@"; fi
+}
+
 # `wait` waits for every job the shell has. The watcher keeps its cmux event
 # stream running as one, and that never ends, so a bare `wait` anywhere the
 # watcher's own shell reaches hangs it for good (#269). tests/wait-all.sh
@@ -7155,7 +7164,7 @@ cmd_wake() {
     # A workspace made again is not in cmux yet: new mirrors and records it.
     win=$(find_hat_window "$hat")
     if [[ "$made" == 1 || -z "$win" || -z "$(workspace_ref_by_title "$session" "$win")" ]]; then
-        "$0" new "$session" --hat "$hat" </dev/tty || warn "could not bring '$session' into cmux: hatter new $session --focus"
+        from_tty "$0" new "$session" --hat "$hat" || warn "could not bring '$session' into cmux: hatter new $session --focus"
     fi
     return 0
 }
@@ -8864,7 +8873,7 @@ find_show_tab() {
     # A workspace cmux does not show yet is mirrored, and recorded, by new.
     win=$(find_hat_window "$hat")
     if [[ -z "$win" || -z "$(workspace_ref_by_title "$session" "$win")" ]]; then
-        "$0" new "$session" --hat "$hat" </dev/tty || warn "could not bring '$session' into cmux: hatter new $session --focus"
+        from_tty "$0" new "$session" --hat "$hat" || warn "could not bring '$session' into cmux: hatter new $session --focus"
     fi
     # The new tab takes a moment to show up in the mirror: wait for cmux to map
     # its window before going to it, or only the workspace would be selected.

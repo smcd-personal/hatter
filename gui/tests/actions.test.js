@@ -100,7 +100,7 @@ test("Remove names the session and hat, and confirms with the session", () => {
   const ws = allWs(dev)[0];
   const rm = A.forWorkspace(dev, ws).find(c => c.action === "workspace.remove");
   assert(rm.warn.includes(ws.name) && rm.warn.includes("dev"), rm.warn);
-  assert.strictEqual(rm.confirm, "session");
+  same(rm.confirm, ["session"]);
   assert.strictEqual(rm.go, "Remove " + ws.name);
 });
 
@@ -108,7 +108,11 @@ test("Move to group offers the hat's groups; a hat with none has no Move", () =>
   const { A } = load();
   const ws = allWs(dev)[0];
   const mv = A.forWorkspace(dev, ws).find(c => c.action === "workspace.move");
-  same(mv.fields[0].options.map(o => o[0]), dev.groups.map(g => g.name));
+  // Never to Unassigned, which hatter won't move a workspace into.
+  same(mv.fields[0].options.map(o => o[0]), dev.groups.map(g => g.name).filter(n => n !== "Unassigned"));
+  assert.notStrictEqual(mv.fields[0].value, "Unassigned");
+  const onlyUnassigned = Object.assign({}, dev, { groups: [{ name: "Unassigned", workspaces: [] }] });
+  assert(!A.forWorkspace(onlyUnassigned, ws).some(c => c.action === "workspace.move"));
   const bare = Object.assign({}, dev, { groups: [] });
   assert(!A.forWorkspace(bare, ws).some(c => c.action === "workspace.move"));
 });
@@ -120,16 +124,16 @@ test("a creds hat offers a push of each login, and a clear only for what it hold
   const both = A.forCredsHat({ name: "dev", claude: { email: "pat@example.com" }, codex: { email: "kim@example.com" } }, logins);
   same(labels(both), ["Push a login…", "Clear the Claude login…", "Clear the Codex login…"]);
   same(both[0].fields[0].options.map(o => o[0]), ["a", "b"]);
-  assert.strictEqual(both[1].confirm, "hat");
+  same(both[1].confirm, ["hat", "agent"]);
   same(both[2].args, { hat: "dev", agent: "codex" });
   const none = A.forCredsHat({ name: "ops", claude: null, codex: null }, []);
   same(none, []);
 });
 
-test("a group can be renamed, but not hatter's own Unassigned", () => {
+test("a group offers a new workspace and a rename; hatter's own Unassigned offers nothing", () => {
   const { A } = load();
-  same(labels(A.forGroup(dev, { name: "Web app" })), ["New workspace…", "Rename group…", "Restore this group"]);
-  same(labels(A.forGroup(dev, { name: "Unassigned" })), ["New workspace…", "Restore this group"]);
+  same(labels(A.forGroup(dev, { name: "Web app" })), ["New workspace…", "Rename group…"]);
+  same(A.forGroup(dev, { name: "Unassigned" }), []);
 });
 
 // --- the dialog ----------------------------------------------------------------------
@@ -187,9 +191,37 @@ test("removing sends confirm as the session, from the button that names it", asy
   t.press("Remove…");
   await t.settle();
   assert(t.body.textContent.includes("Ends the tmux session " + ws.name));
+  // The preview asks without confirm; only the run carries it.
+  same(t.calls.at(-1), ["plan_action", { action: "workspace.remove", args: { session: ws.name, hat: "dev" } }]);
   t.press("Remove " + ws.name);
   same(t.calls.at(-1), ["run_action",
     { action: "workspace.remove", args: { session: ws.name, hat: "dev", confirm: ws.name } }]);
+});
+
+test("clearing a login confirms its hat and agent", async () => {
+  const t = load();
+  const cs = t.A.forCredsHat({ name: "dev", claude: { email: "pat@example.com" }, codex: null }, []);
+  t.A.open("x", cs);
+  t.press("Clear the Claude login…");
+  await t.settle();
+  t.press("Clear it from dev");
+  same(t.calls.at(-1), ["run_action", { action: "creds.clear", args: { hat: "dev", agent: "claude", confirm: "dev claude" } }]);
+});
+
+test("a run that ends after its dialog closed doesn't draw over the next one, and still refreshes", async () => {
+  const t = load();
+  let done = 0;
+  t.A.open("first", [{ label: "Sync every hat", action: "sync", args: {} }], () => { done++; });
+  t.press("Sync every hat");
+  await t.settle();
+  t.press("Sync every hat");
+  t.dialog.close();
+  assert.strictEqual(done, 1, "closing during a run refreshes: the run may change the tree");
+  t.A.open("second", [{ label: "Pin", action: "tab.pin", args: {} }]);
+  t.pending.shift().res({ command: "hatter sync", code: 0, stdout: "synced", stderr: "" });
+  await t.settle();
+  assert(!t.body.textContent.includes("synced"), "the old run's result is not drawn");
+  assert(t.buttons().some(b => b.textContent === "Pin"), "the second dialog still shows");
 });
 
 test("a command the app refuses can't be run, and says why", async () => {
@@ -212,6 +244,7 @@ test("an action the app won't start says so and can go back", async () => {
   await t.settle();
   assert(t.body.textContent.includes("Not run: hatter was not found"));
   assert.strictEqual(t.buttons().find(b => b.textContent === "Back").disabled, false);
+  assert.strictEqual(t.buttons().find(b => b.textContent === "Sync every hat").disabled, false, "it can be tried again");
 });
 
 (async () => {

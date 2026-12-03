@@ -14,6 +14,10 @@ window.HatterActions = (function () {
   let onDone = () => {};
   let ran = false;
   let opener = null;
+  // Each open, and each screen in it, is a new generation: an answer for an
+  // older one (a run still going when the dialog was closed and another
+  // opened) is not drawn over what shows now.
+  let gen = 0;
 
   function el(tag, cls, text) {
     const e = document.createElement(tag);
@@ -32,8 +36,10 @@ window.HatterActions = (function () {
   // --- what each thing offers --------------------------------------------------
   // A choice: { label, action, args (fixed), fields (asked), about }, and for
   // one that removes something, warn (what goes), go (the button, naming it)
-  // and confirm (the hole the app wants repeated, actions.rs).
+  // and confirm (the holes the app wants repeated on the run, actions.rs).
   // A field: { hole, label, value, options: [[value, words]], hint, optional }.
+
+  const UNASSIGNED = "Unassigned";
 
   const ORDER = { hole: "order", label: "Workspace order", value: "current",
     options: [["current", "keep the order cmux shows"], ["stored", "put back the saved order"]],
@@ -43,7 +49,7 @@ window.HatterActions = (function () {
     const h = { hat: hat.name };
     return [
       { label: "Restore", action: "hat.restore", args: h, fields: [ORDER],
-        about: "Recreates missing sessions and tabs, reopens the window and re-mirrors." },
+        about: "Recreates this hat's missing sessions and tabs, reopens its window and re-mirrors." },
       { label: "New group…", action: "group.new", args: h,
         fields: [{ hole: "group", label: "Group name" }] },
       { label: "Log in to Access", action: "hat.login", args: h,
@@ -53,21 +59,23 @@ window.HatterActions = (function () {
     ];
   }
 
+  // hatter keeps each hat's Unassigned group itself: nothing is made in it,
+  // moved to it or renamed, so it offers nothing.
+  const managed = name => name === UNASSIGNED;
+
   function forGroup(hat, group) {
-    const g = { group: group.name };
+    if (managed(group.name)) return [];
     return [
       { label: "New workspace…", action: "workspace.new", args: { group: group.name, hat: hat.name },
         fields: [{ hole: "name", label: "Workspace name" }] },
-      // hatter keeps each hat's Unassigned itself, and won't rename it.
-      group.name === "Unassigned" ? null : { label: "Rename group…", action: "group.rename", args: g,
+      { label: "Rename group…", action: "group.rename", args: { group: group.name },
         fields: [{ hole: "name", label: "New name", value: group.name }] },
-      { label: "Restore this group", action: "group.restore", args: g, fields: [ORDER] },
-    ].filter(Boolean);
+    ];
   }
 
   function forWorkspace(hat, ws) {
     const w = { session: ws.name, hat: hat.name };
-    const groups = hat.groups.map(g => [g.name, g.name]);
+    const groups = hat.groups.filter(g => !managed(g.name)).map(g => [g.name, g.name]);
     return [
       { label: "New tab…", action: "tab.new", args: w,
         fields: [{ hole: "name", label: "Tab name", optional: true, hint: "Leave empty for an unnamed tab." }] },
@@ -80,7 +88,7 @@ window.HatterActions = (function () {
       { label: "Remove…", action: "workspace.remove", args: w,
         warn: "Ends the tmux session " + ws.name + " on " + hat.name +
           " and drops it from the config. Whatever runs in its tabs is killed.",
-        go: "Remove " + ws.name, confirm: "session" },
+        go: "Remove " + ws.name, confirm: ["session"] },
     ].filter(Boolean);
   }
 
@@ -127,7 +135,7 @@ window.HatterActions = (function () {
         out.push({ label: "Clear the " + words + " login…", action: "creds.clear", args: { hat: hat.name, agent },
           warn: "Removes the " + words + " login (" + hat[agent].email + ") from " + hat.name +
             ". Its agents there stop working until a login is pushed again.",
-          go: "Clear it from " + hat.name, confirm: "hat" });
+          go: "Clear it from " + hat.name, confirm: ["hat", "agent"] });
       }
     }
     return out;
@@ -135,6 +143,7 @@ window.HatterActions = (function () {
 
   // --- the dialog -------------------------------------------------------------------
   function show(heading, parts) {
+    gen++;
     title.textContent = heading;
     body.replaceChildren(...parts);
   }
@@ -204,34 +213,36 @@ window.HatterActions = (function () {
     parts.push(row);
     show(heading + ": " + choice.label.replace(/…$/, ""), parts);
 
+    const screen = gen;
     // The command, from the app, as the values change; Run only while the
     // app would run it.
     let seq = 0;
     async function preview() {
       const mine = ++seq;
       try {
-        const line = await invoke("plan_action", { action: choice.action, args: withConfirm() });
-        if (mine !== seq) return;
+        const line = await invoke("plan_action", { action: choice.action, args: args(choice, inputs) });
+        if (mine !== seq || screen !== gen) return;
         cmd.textContent = line;
         cmd.classList.remove("refused");
         go.disabled = false;
       } catch (e) {
-        if (mine !== seq) return;
+        if (mine !== seq || screen !== gen) return;
         cmd.textContent = String(e);
         cmd.classList.add("refused");
         go.disabled = true;
       }
     }
-    // The button that names what goes is the confirmation.
+    // The run, from the button that names what goes, is the confirmation.
     function withConfirm() {
       const a = args(choice, inputs);
-      if (choice.confirm) a.confirm = a[choice.confirm];
+      if (choice.confirm) a.confirm = choice.confirm.map(h => a[h]).join(" ");
       return a;
     }
     inputs.forEach(([, i]) => i.addEventListener("input", preview));
     inputs.forEach(([, i]) => i.addEventListener("change", preview));
     preview();
-    if (inputs.length && inputs[0][1].focus) inputs[0][1].focus();
+    const first = inputs.length ? inputs[0][1] : go;
+    if (first.focus) first.focus();
 
     async function run() {
       go.disabled = true;
@@ -240,16 +251,21 @@ window.HatterActions = (function () {
       const status = el("p", "note", "Running…");
       status.setAttribute("role", "status");
       body.append(status);
+      // From here the tree may change, whatever comes back, or when.
+      ran = true;
       let r;
       try {
         r = await invoke("run_action", { action: choice.action, args: withConfirm() });
       } catch (e) {
+        if (screen !== gen) return;
         status.textContent = "Not run: " + e;
         status.className = "note warn";
         back.disabled = false;
+        go.disabled = false;
+        inputs.forEach(([, i]) => { i.disabled = false; });
         return;
       }
-      ran = true;
+      if (screen !== gen) return;
       result(heading, choices, choice, r);
     }
   }
@@ -280,6 +296,7 @@ window.HatterActions = (function () {
   // However the dialog closes (Close, Esc): refresh what an action changed,
   // and give focus back to the button that opened it.
   dialog.addEventListener("close", () => {
+    gen++;
     if (ran) onDone();
     ran = false;
     if (opener && opener.focus) opener.focus();

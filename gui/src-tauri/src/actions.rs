@@ -16,9 +16,11 @@ pub struct Action {
     /// The command after `hatter`. `{x}` is a value the page must give,
     /// `{x?}` one it may leave out, which drops the hole.
     pub argv: &'static str,
-    /// For an action that removes something: the hole whose value the page
-    /// must send again as `confirm`, so it can only run after the person has
-    /// been shown exactly what goes.
+    /// For an action that removes something: the holes whose values, joined
+    /// by spaces, the page must send again as `confirm` ("dev claude"). The
+    /// preview needs no confirm; the run does, and the page adds it only from
+    /// the button that names what goes, so a removal can't start from any
+    /// other path in the page by mistake.
     pub confirm: Option<&'static str>,
     pub timeout: Duration,
 }
@@ -43,11 +45,10 @@ pub const ACTIONS: &[Action] = &[
     a("tab.wake", "wake {session} {tab} --hat {hat}", None, 120),
     a("group.new", "group add {group} --hat {hat}", None, 60),
     a("group.rename", "group rename {group} {name}", None, 60),
-    a("group.restore", "restore {group} --order {order}", None, 600),
     a("hat.restore", "restore {hat} --order {order}", None, 600),
     a("hat.login", "login {hat}", None, 300),
     a("creds.push", "creds push {sel} {hat}", None, 120),
-    a("creds.clear", "creds clear {hat} {agent}", Some("hat"), 120),
+    a("creds.clear", "creds clear {hat} {agent}", Some("hat agent"), 120),
     a("sync", "sync", None, 300),
 ];
 
@@ -91,11 +92,20 @@ fn holes(argv: &str) -> Vec<(&str, bool)> {
         .collect()
 }
 
-/// The `hatter` arguments for `name` with `args`, or why not. Every value
-/// must be a string for a hole the action has; a hole that isn't optional
-/// must be filled; `confirm`, for an action that removes something, must
-/// repeat its value.
+/// The `hatter` arguments for `name` with `args`, to run, or why not. Every
+/// value must be a string for a hole the action has; a hole that isn't
+/// optional must be filled; `confirm`, for an action that removes something,
+/// must repeat what goes.
 pub fn plan(name: &str, args: &Map<String, Value>) -> Result<Vec<String>, String> {
+    build(name, args, true)
+}
+
+/// The same, to show before running: `confirm` is not asked for yet.
+pub fn preview(name: &str, args: &Map<String, Value>) -> Result<Vec<String>, String> {
+    build(name, args, false)
+}
+
+fn build(name: &str, args: &Map<String, Value>, run: bool) -> Result<Vec<String>, String> {
     let action = find(name).ok_or_else(|| format!("no such action: {name:?}"))?;
     let hs = holes(action.argv);
     let mut given: Vec<(&str, &str)> = Vec::new();
@@ -130,9 +140,10 @@ pub fn plan(name: &str, args: &Map<String, Value>) -> Result<Vec<String>, String
             }
         }
     }
-    if let Some(h) = action.confirm {
-        let want = value(h).unwrap_or_default();
-        if args.get("confirm").and_then(Value::as_str) != Some(want) {
+    if let (Some(hs), true) = (action.confirm, run) {
+        let want: Vec<&str> = hs.split(' ').map(|h| value(h).unwrap_or_default()).collect();
+        let want = want.join(" ");
+        if args.get("confirm").and_then(Value::as_str) != Some(want.as_str()) {
             return Err(format!("{name} removes {want:?}: it runs only when confirm is {want:?}"));
         }
     }
@@ -232,8 +243,22 @@ mod tests {
         let mut right = base;
         right["confirm"] = json!("dev-atlas");
         assert_eq!(plan("workspace.remove", &args(right)).unwrap(), ["rm", "dev-atlas", "--hat", "dev"]);
-        let e = plan("creds.clear", &args(json!({"hat": "dev", "agent": "codex", "confirm": "ops"}))).unwrap_err();
+        // A login is confirmed by hat and agent: a yes to clearing Claude is
+        // no yes to clearing Codex.
+        let e = plan("creds.clear", &args(json!({"hat": "dev", "agent": "codex", "confirm": "dev claude"}))).unwrap_err();
         assert!(e.contains("confirm"), "{e}");
+        assert!(plan("creds.clear", &args(json!({"hat": "dev", "agent": "codex", "confirm": "dev"}))).is_err());
+        assert_eq!(plan("creds.clear", &args(json!({"hat": "dev", "agent": "codex", "confirm": "dev codex"}))).unwrap(),
+                   ["creds", "clear", "dev", "codex"]);
+    }
+
+    #[test]
+    fn the_preview_needs_no_confirm_and_the_run_does() {
+        let a = args(json!({"session": "dev-atlas", "hat": "dev"}));
+        assert_eq!(preview("workspace.remove", &a).unwrap(), ["rm", "dev-atlas", "--hat", "dev"]);
+        assert!(plan("workspace.remove", &a).is_err());
+        // The preview still checks every value.
+        assert!(preview("workspace.remove", &args(json!({"session": "-x", "hat": "dev"}))).is_err());
     }
 
     #[test]
@@ -244,8 +269,10 @@ mod tests {
                     assert!(!e.contains("unknown hole"), "{}: {e}", a.name);
                 }
             }
-            if let Some(c) = a.confirm {
-                assert!(holes(a.argv).iter().any(|(h, o)| *h == c && !o), "{}: confirm names a needed hole", a.name);
+            if let Some(cs) = a.confirm {
+                for c in cs.split(' ') {
+                    assert!(holes(a.argv).iter().any(|(h, o)| *h == c && !o), "{}: confirm names a needed hole", a.name);
+                }
             }
         }
     }

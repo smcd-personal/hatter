@@ -103,12 +103,20 @@ fn capture(
     timeout: Duration,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), String> {
     let what = format!("hatter {}", args.join(" "));
-    let mut child = Command::new(bin)
-        .args(args)
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
         .env("PATH", path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Its own process group, so a run that is stopped takes what it started
+    // with it: an ssh, a cloudflared login, the rest of a restore.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("could not run {}: {e}", bin.display()))?;
     // Read both pipes on their own threads, so a child that fills one pipe
@@ -130,6 +138,11 @@ fn capture(
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if start.elapsed() >= timeout => {
+                #[cfg(unix)]
+                unsafe {
+                    // The group's id is the child's pid (process_group(0)).
+                    libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!(
@@ -361,7 +374,7 @@ async fn goto(hat: String, window: String) -> Result<(), String> {
 /// The command an action would run, to show before running it.
 #[tauri::command]
 fn plan_action(action: String, args: serde_json::Map<String, Value>) -> Result<String, String> {
-    actions::plan(&action, &args).map(|argv| shown(&argv))
+    actions::preview(&action, &args).map(|argv| shown(&argv))
 }
 
 /// Run an action from the page's fixed list, never a command it sends.
@@ -662,6 +675,23 @@ mod tests {
             "took {:?}",
             start.elapsed()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_run_takes_what_it_started_with_it() {
+        let mark = std::env::temp_dir().join(format!("hatter-gui-test-{}-orphan-mark", std::process::id()));
+        let _ = std::fs::remove_file(&mark);
+        // The child starts a grandchild that would write the mark after the
+        // timeout, then waits on it.
+        let (bin, path) = fake_hatter(
+            "orphan",
+            &format!("(/bin/sleep 2; echo late > '{}') & wait", mark.display()),
+        );
+        let e = run_hatter(&bin, &path, &["x"], Duration::from_millis(300)).unwrap_err();
+        assert!(e.contains("no answer"), "{e}");
+        std::thread::sleep(Duration::from_millis(2500));
+        assert!(!mark.exists(), "the grandchild outlived the stopped run");
     }
 
     #[test]

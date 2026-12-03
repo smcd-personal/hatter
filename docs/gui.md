@@ -148,7 +148,6 @@ refused, and hatter is not run. A test checks this table against the list.
 | `tab.wake` | `hatter wake <session> <tab> --hat <hat>` | |
 | `group.new` | `hatter group add <group> --hat <hat>` | |
 | `group.rename` | `hatter group rename <group> <name>` | |
-| `group.restore` | `hatter restore <group> --order <order>` | |
 | `hat.restore` | `hatter restore <hat> --order <order>` | |
 | `hat.login` | `hatter login <hat>` | |
 | `creds.push` | `hatter creds push <sel> <hat>` | |
@@ -156,13 +155,18 @@ refused, and hatter is not run. A test checks this table against the list.
 | `sync` | `hatter sync` | |
 
 `<tab>` is the tab's index in its workspace; a hibernated tab, which has
-none, is woken by its name. `[name]` may be left out.
+none, is woken by its name. `[name]` may be left out. Restore works on a whole hat (hatter
+restores a group by restoring its hat). Each hat's Unassigned group is
+hatter's own, so it offers nothing and is never offered as a place to move
+a workspace to (see `hatter help group`).
 
 **Asks first:** the action removes something. The dialog says exactly what
-goes (the session and its hat, or the login and its hat), and the button that
-runs it names it ("Remove dev-atlas"). The app runs it only when the page
-sends that name back as `confirm`, so nothing is removed by a page that
-skipped the question.
+goes (the session and its hat, or which login and its hat), and the button
+that runs it names it ("Remove dev-atlas"). The app runs it only when the
+request repeats what goes as `confirm` (the session; the hat and the agent),
+and the page adds that only from that button, so a removal can't start from
+any other path in the page by mistake. It is a guard against mistakes, not a
+lock: the page is the app's own.
 
 **Questions hatter asks at a terminal.** hatter runs here with no terminal,
 so none of its questions can wait for an answer. Each one these actions can
