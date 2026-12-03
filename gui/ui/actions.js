@@ -152,8 +152,10 @@ window.HatterActions = (function () {
     onDone = done || (() => {});
     ran = false;
     opener = from || null;
-    menu(heading, choices);
+    // Open first: showModal moves focus into the dialog, and the menu then
+    // puts it on its first choice rather than the close button.
     if (dialog.showModal && !dialog.open) dialog.showModal();
+    menu(heading, choices);
   }
 
   function menu(heading, choices) {
@@ -161,7 +163,7 @@ window.HatterActions = (function () {
     if (!choices.length) list.append(el("p", "note", "Nothing to do here."));
     choices.forEach(c => list.append(button(c.label, "button action-choice", () => form(heading, choices, c))));
     show(heading, [list]);
-    const first = list.querySelector && list.querySelector("button");
+    const first = list.querySelectorAll("button").item(0);
     if (first && first.focus) first.focus();
   }
 

@@ -159,6 +159,14 @@ test("a choice shows the app's command before it runs, then the result", async (
   assert.strictEqual(done, 1, "the tree refreshes after an action ran");
 });
 
+test("the menu opens with focus on its first choice", () => {
+  const t = load();
+  // showModal moves focus into the dialog, as a browser does.
+  t.dialog.showModal = () => { t.dialog.open = true; t.document.activeElement = t.document.getElementById("close-action"); };
+  t.A.open("x", [{ label: "Pin", action: "tab.pin", args: {} }, { label: "Rename…", action: "tab.rename", args: {} }]);
+  assert.strictEqual(t.document.activeElement && t.document.activeElement.textContent, "Pin");
+});
+
 test("closing without running anything refreshes nothing", async () => {
   const t = load();
   let done = 0;

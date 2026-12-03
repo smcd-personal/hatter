@@ -10,6 +10,9 @@
 //   ?filters=needs,idle   the "Show only" filters that are on
 //   ?view=creds           the Credentials tab
 //   ?dialog=settings      the settings dialog open over the page
+//   ?more=<label>         the actions (⋯) of the thing whose button reads
+//                         "Actions for <label>…", e.g. more=auth refactor
+//   ?choose=<choice>      then that choice in its dialog, e.g. choose=Snooze…
 //   ?mac=1                the toolbar's room for the macOS window buttons;
 //                         without it there is none, even when the browser
 //                         runs on a Mac, so a shot is the same everywhere
@@ -57,6 +60,25 @@
     (document.body || document.documentElement).append(b);
   }
 
+  // An action's command, as the app would show it, from docs/gui.md's
+  // Actions table (tools/gui-shot reads it; a Rust test holds it to the
+  // app's list): <x> is a value, [x] one that may be left out.
+  function actionLine(name, values) {
+    const form = (F.actions || {})[name];
+    if (!form) throw new Error("no such action: " + name);
+    const v = values || {};
+    const q = x => (/[\s'"$`\\]/.test(x) ? "'" + x.replace(/'/g, "'\\''") + "'" : x);
+    return form.split(" ").map(w => {
+      const m = /^([<\[])(\w+)[>\]]$/.exec(w);
+      if (!m) return w;
+      if (v[m[2]] === undefined || v[m[2]] === "") {
+        if (m[1] === "[") return null;
+        throw new Error("needs " + m[2]);
+      }
+      return q(String(v[m[2]]));
+    }).filter(w => w !== null).join(" ");
+  }
+
   const recorded = [];
   const COMMANDS = {
     state: () => ({ ms: 400, doc: F.state }),
@@ -65,6 +87,11 @@
     get_settings: () => ({ settings: Object.assign({}, settings), problem: null }),
     set_settings: args => { recorded.push(["set_settings", args]); return args.settings; },
     goto: args => { recorded.push(["goto", args]); return null; },
+    plan_action: args => actionLine(args.action, args.args),
+    run_action: args => {
+      recorded.push(["run_action", args]);
+      return { command: actionLine(args.action, args.args), code: 0, stdout: "", stderr: "" };
+    },
   };
 
   window.__TAURI__ = {
@@ -76,7 +103,11 @@
           banner(why);
           return Promise.reject(why);
         }
-        return Promise.resolve(f(args || {}));
+        try {
+          return Promise.resolve(f(args || {}));
+        } catch (e) {
+          return Promise.reject(e.message || String(e));
+        }
       },
     },
     event: { listen() { return Promise.resolve(() => {}); } },
@@ -94,6 +125,20 @@
     if (q.get("dialog") === "settings") {
       const gear = document.getElementById("open-settings");
       if (gear) gear.click();
+    }
+    const more = q.get("more");
+    if (more) {
+      const want = "Actions for " + more;
+      const b = [...document.getElementById("tree").querySelectorAll("button.more")]
+        .find(x => (x.getAttribute("aria-label") || "").startsWith(want));
+      if (!b) { banner("no actions button for " + more); return; }
+      b.click();
+      const choose = q.get("choose");
+      if (choose) {
+        const c = [...document.getElementById("action-body").querySelectorAll("button")]
+          .find(x => x.textContent === choose);
+        if (c) c.click(); else banner("no choice " + choose);
+      }
     }
   }
   window.addEventListener("load", () => setTimeout(apply, 0));
