@@ -3953,6 +3953,9 @@ cat > "$HOME/.local/bin/hat-attn" <<'HATATTN'
 #   done             any other Stop (the turn ended): @hatter-waiting only, no ring
 #   (cleared)        UserPromptSubmit
 #
+# A prompt that is /snooze or /hatter snooze is not a turn at all: hat-attn
+# runs hat-snooze and blocks the prompt, so no model sees it (#371, below).
+#
 # hat-snooze sets a fifth value, woken, with the wake time in @hatter-woke-at;
 # any of the above replaces it, and clears the time.
 #
@@ -3966,6 +3969,7 @@ cat > "$HOME/.local/bin/hat-attn" <<'HATATTN'
 #
 # Same two rules as hat-record:
 #   - never write stdout: it is the hook JSON channel
+#     (the one exception is the /snooze answer, which is that JSON)
 #   - never exit non-zero: a failing hook breaks the session
 set -uo pipefail
 
@@ -4053,8 +4057,55 @@ while [ "${pid:-0}" -gt 1 ] 2>/dev/null && [ "$n" -lt 40 ]; do
     n=$((n + 1))
 done
 
+# /snooze and /hatter snooze, done here with no model turn (#371). As a skill
+# they cost a whole turn, and the turn sends the whole conversation to the
+# model: in an old session, with its cache gone, that is the full transcript
+# at full price to run one command. Instead the hook runs hat-snooze itself
+# and blocks the prompt, which shows the reason to the human and sends nothing
+# to the model. Claude Code hands the hook the prompt as typed ("/snooze 4h"),
+# not the expanded skill. Anything it is not sure of goes to the model as
+# before, where the skill does the same: more than one line, other /hatter
+# words, no hat-snooze here. Codex's form is $snooze, which this leaves alone.
+# No Stop follows a blocked prompt, so this must not set @hatter-working.
+own_command() {
+    local p w hs out
+    p=$(printf '%s' "$payload" | jq -r '.prompt // empty | tostring | gsub("^\\s+|\\s+$"; "")' 2>/dev/null) || return 1
+    case "$p" in ""|*$'\n'*|*$'\r'*) return 1 ;; esac
+    read -r -a w <<EOF
+$p
+EOF
+    case "${w[0]:-}" in
+        /snooze) w=("${w[@]:1}") ;;
+        /hatter)
+            case "${w[1]:-}" in
+                snooze) w=("${w[@]:2}") ;;
+                list) [ "${#w[@]}" -eq 2 ] || return 1; w=(list) ;;
+                *) return 1 ;;
+            esac ;;
+        *) return 1 ;;
+    esac
+    hs="$HOME/.local/bin/hat-snooze"
+    [ -x "$hs" ] || return 1
+    tmux set-option -w -t "$TMUX_PANE" @hatter-waiting done 2>/dev/null
+    tmux set-option -wu -t "$TMUX_PANE" @hatter-woke-at 2>/dev/null
+    if [ "${#w[@]}" -eq 0 ]; then
+        out="Say when: /snooze 4h, /snooze tomorrow 9am, /snooze fri at 2pm. /snooze list shows the snoozed tabs."
+    elif [ "${#w[@]}" -eq 1 ] && [ "${w[0]}" = list ]; then
+        out=$(hatsnooze "$hs" list --text 2>&1)
+    else
+        out=$(hatsnooze "$hs" snooze -- "${w[@]}" 2>&1)
+    fi
+    [ -n "$out" ] || out="hat-snooze printed nothing"
+    # The one thing hat-attn writes on stdout: the hook's answer.
+    jq -nc --arg r "$out" '{decision: "block", reason: $r}'
+}
+hatsnooze() {  # a stuck tmux must not hang the session; the hook limit is 60s
+    if command -v timeout >/dev/null 2>&1; then timeout 30 "$@"; else "$@"; fi
+}
+
 case "$ev" in
     UserPromptSubmit)
+        own_command && exit 0
         tmux set-option -wu -t "$TMUX_PANE" @hatter-waiting 2>/dev/null
         tmux set-option -wu -t "$TMUX_PANE" @hatter-woke-at 2>/dev/null
         tmux set-option -w -t "$TMUX_PANE" @hatter-working "$(date +%s)" 2>/dev/null
@@ -18532,6 +18583,10 @@ the Mac being involved at all:
                  Code's skills folder where claude is installed, and in
                  ~/.agents/skills where codex is. Rewritten on each provision;
                  a SKILL.md there that hatter did not write is left alone.
+                 In Claude Code, hat-attn catches a one-line /snooze <when>,
+                 /snooze list, /hatter snooze <when> or /hatter list and runs
+                 it with no model turn, so nothing is sent to the model; the
+                 skill handles anything else.
   - hat-restore  replays the registry at boot: sessions, windows, names, working
                  directories, and `claude --resume <id>` in each pane.
                  --dry-run prints the plan; --no-agents rebuilds plain shells;

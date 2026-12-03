@@ -230,6 +230,78 @@ RUN
     t=$(last_osc)
     [[ "$t" == "Needs approval in evil"*name ]] || fail "the notification was cut short: '$t'"
     [[ "$t" != *[[:cntrl:]]* ]] || fail "a control byte reached the notification: '$t'"
+
+    # /snooze with no model turn (#371): hat-attn runs hat-snooze and blocks
+    # the prompt, its answer the one JSON line on stdout. Each pass-through
+    # case is checked too: those must reach the model as before.
+    hs="$work/hh/.local/bin/hat-snooze" hslog="$work/hs.log"
+    reason() { printf '%s' "$1" | jq -r 'select(.decision == "block") | .reason' 2>/dev/null; }
+    ups() {  # ups <prompt> [nested]: a UserPromptSubmit carrying <prompt>
+        hook "$(jq -nc --arg p "$1" '{hook_event_name: "UserPromptSubmit", prompt: $p}')" ${2:-}
+    }
+    # No hat-snooze on the box: the skill's job, so the prompt goes through.
+    hook '{"hook_event_name":"Stop"}' >/dev/null
+    out=$(ups '/snooze 4h'); settle
+    [[ -z "$out" ]] || fail "/snooze with no hat-snooze was blocked: $out"
+    [[ -n "$(working)" ]] || fail "/snooze with no hat-snooze did not open a turn"
+    hook '{"hook_event_name":"Stop"}' >/dev/null
+
+    mkdir -p "${hs%/*}"
+    cat > "$hs" <<STUB
+#!/bin/sh
+printf '%s\n' "\$*" >> "$hslog"
+[ -e "$work/hs-fail" ] && { echo "hat-snooze: cannot read 'blue'" >&2; exit 1; }
+echo "hat-snooze: 'my tab' snoozed until later"
+STUB
+    chmod +x "$hs"
+    snoozes() { cat "$hslog" 2>/dev/null; }
+
+    tmux -L "$k" set-option -w -t "$pane" @hatter-waiting question
+    out=$(ups '/snooze 4h'); settle
+    [[ "$(reason "$out")" == "hat-snooze: 'my tab' snoozed until later" ]] || fail "/snooze 4h: stdout is '$out'"
+    [[ "$(snoozes)" == "snooze -- 4h" ]] || fail "/snooze 4h ran: '$(snoozes)'"
+    [[ -z "$(working)" ]] || fail "/snooze 4h opened a turn no Stop will close: '$(working)'"
+    [[ "$(waiting)" == done ]] || fail "/snooze 4h: @hatter-waiting is '$(waiting)', want done"
+    rm -f "$hslog"
+
+    # Extra spaces and a trailing newline are fine; words go to hat-snooze as
+    # words, never through a shell (no glob, no command substitution).
+    out=$(ups $'  /hatter snooze  fri   9am \n'); settle
+    [[ -n "$(reason "$out")" && "$(snoozes)" == "snooze -- fri 9am" ]] || fail "/hatter snooze fri 9am ran: '$(snoozes)' ($out)"
+    rm -f "$hslog"
+    out=$(ups '/snooze * $(touch '"$work"'/pwned) -t x'); settle
+    [[ -n "$(reason "$out")" && ! -e "$work/pwned" ]] || fail "/snooze with shell characters: '$out'"
+    [[ "$(snoozes)" == "snooze -- * \$(touch $work/pwned) -t x" ]] || fail "/snooze with shell characters ran: '$(snoozes)'"
+    rm -f "$hslog"
+
+    for p in '/snooze list' '/hatter list'; do
+        out=$(ups "$p"); settle
+        [[ -n "$(reason "$out")" && "$(snoozes)" == "list --text" ]] || fail "$p ran: '$(snoozes)' ($out)"
+        rm -f "$hslog"
+    done
+
+    # Bare /snooze: say what to type, run nothing.
+    out=$(ups '/snooze'); settle
+    [[ "$(reason "$out")" == "Say when:"* && -z "$(snoozes)" ]] || fail "bare /snooze: '$out', ran '$(snoozes)'"
+
+    # hat-snooze says no: still blocked (a model would only repeat it), with
+    # its message.
+    touch "$work/hs-fail"
+    out=$(ups '/snooze blue'); settle
+    [[ "$(reason "$out")" == "hat-snooze: cannot read 'blue'" ]] || fail "failing hat-snooze: '$out'"
+    rm -f "$work/hs-fail" "$hslog"
+
+    # Everything else goes to the model, and opens a turn as before.
+    for p in 'go' 'please /snooze 4h' $'/snooze 4h\nthen fix the test' '/snoozer 4h' \
+             '/hatter continue at 5' '/hatter list all' '/hatter'; do
+        out=$(ups "$p"); settle
+        [[ -z "$out" && -z "$(snoozes)" ]] || fail "'$p' was taken: '$out', ran '$(snoozes)'"
+        [[ -n "$(working)" ]] || fail "'$p' did not open a turn"
+        hook '{"hook_event_name":"Stop"}' >/dev/null
+    done
+    # An agent run by an agent is the outer agent's business, even /snooze.
+    out=$(ups '/snooze 4h' nested); settle
+    [[ -z "$out" && -z "$(snoozes)" ]] || fail "a nested agent's /snooze was taken: '$out'"
 else
     echo "skip: no tmux here for the hat-attn hook half"
 fi
