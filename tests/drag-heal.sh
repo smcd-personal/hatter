@@ -144,11 +144,14 @@ case "$cmd" in
     fi
     wid=@2; [[ "${STUB_SECOND:-}" == newid && -f "$STUB_DIR/pass2" ]] && wid=@5
     # STUB_GONE: dev-a is shown nowhere. "one": its only window is "two";
-    # "two": it has another; "snooze": "two" is in hatter's own snooze box.
+    # "two": it has another; "snooze": "two" is in hatter's own snooze box;
+    # "stray": "two" is the only window of dev-x, which no hat records (a tab
+    # dragged in from another server).
     if [[ "${STUB_GONE:-}" && ! -f "$STUB_DIR/moved" ]]; then
       case "$STUB_GONE" in
         two)    printf 'S\tdev-a\nW\tdev-a\t@1\tone\t/\t\nW\tdev-a\t@2\ttwo\t/\t\n' ;;
         snooze) printf 'S\thatter-snooze\nW\thatter-snooze\t@2\ttwo\t/\t\n' ;;
+        stray)  printf 'S\tdev-x\nW\tdev-x\t@2\ttwo\t/\t\n' ;;
         *)      printf 'S\tdev-a\nW\tdev-a\t@2\ttwo\t/\t\n' ;;
       esac
       printf 'S\tdev-b\nW\tdev-b\t@3\tthree\t/\t\n'
@@ -393,6 +396,9 @@ expect "...and without an event too" \
     "$(grep -q "^move .*'=dev-a:@2' .*'=dev-b:'" <<<"$log" && echo y)"
 log=$(HATTER_CMD="_drag-heal dev report ws-b s-new" run gone-two unavailable STUB_GONE=two)
 expect "an unshown session with more than one window is not taken for a drag's source" \
+    "$(! grep -qE '^(move|close)' <<<"$log" && echo y)"
+log=$(HATTER_CMD="_drag-heal dev report ws-b s-new" run gone-stray unavailable STUB_GONE=stray)
+expect "an unshown session no hat records is never a drag's source" \
     "$(! grep -qE '^(move|close)' <<<"$log" && echo y)"
 log=$(HATTER_CMD="_drag-heal dev report ws-b s-new" run gone-snooze unavailable STUB_GONE=snooze)
 expect "hatter's own unshown sessions are never a drag's source" \

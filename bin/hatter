@@ -7041,7 +7041,9 @@ $listing
 # which detaches its session: no map is left to find the window by (#351). So,
 # for a tab cmux's own drop event names (gone_from), a session no cmux window
 # shows, with exactly one window, can be its source too - but only when no
-# hidden window matches. Moving that window ends the session, but cmux has
+# hidden window matches, and only a session a hat on this server records: a
+# tab dragged in from another server must not take some stray session's
+# window of the same name. Moving that window ends the session, but cmux has
 # already closed its workspace, so the dropped tab is the only place it is
 # seen. Without an event an unshown session is no evidence of a drag: sessions
 # closed in cmux, or no hat's, are common. hatter's own sessions (hatter-snooze,
@@ -7054,6 +7056,7 @@ $listing
 #   sessions    [name]                every tmux session on the server
 #   shown       [title]               every workspace title, in any window
 #   gone_from   bool                  unshown one-window sessions may be sources
+#   recorded    [name]                sessions this server's hats record
 #   windows     [{session, id, name}]                  tmux on the hat's server
 # and prints a line per finding, tab separated:
 #   move    surface workspace to-session from-session window-id name
@@ -7075,10 +7078,12 @@ DRAG_PLAN_JQ='
       | {session: $s, window: $w, name: ($win[$w].name // "")}] as $hidden
   | (.sessions // []) as $sessions
   | (.shown // []) as $shown
+  | (.recorded // []) as $recorded
   | [if .gone_from == true then .windows | group_by(.session)[] | select(length == 1) | .[0]
      else empty end
       | .session as $s
       | select($maps[$s] == null and ($shown | index([$s]) | not)
+               and ($recorded | index([$s]))
                and ($s | startswith("hatter-") | not))
       | {session: $s, window: .id, name: (.name // "")}] as $gone
   | [.workspaces[] | .title as $t
@@ -7114,7 +7119,7 @@ drag_plan() { jq -r "$DRAG_PLAN_JQ"; }
 # mirrors get a map: an empty map would make every tab in the workspace look
 # dragged. A fifth argument of 1 sets gone_from (a drop event, #351).
 drag_facts() {
-    local wins="$1" host="$2" tree="$3" state="$4" gone="${5:-}" tmp k=0 title maps pids=()
+    local wins="$1" host="$2" tree="$3" state="$4" gone="${5:-}" rec="" tmp k=0 title maps pids=()
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/hatter-drag.XXXXXX")
     while IFS= read -r title; do
         [[ -n "$title" ]] || continue
@@ -7127,19 +7132,22 @@ drag_facts() {
     done < <(jq -r --arg w "$wins" '($w | split("\n")) as $ws
         | .windows[]? | select(.id as $i | $ws | index([$i])) | .workspaces[]?.title // empty' <<<"$tree" | awk '!seen[$0]++')
     wait_all ${pids[@]+"${pids[@]}"}
+    # Only a drop event looks at unshown sessions, so only it needs the list.
+    [[ -z "$gone" ]] || rec=$(host_recorded_sessions "$host" 2>/dev/null || true)
     maps=$(for ((k = k - 1; k >= 0; k--)); do
         jq -c --arg s "$(cat "$tmp/t.$k")" '
             select(.mirrored == true and ((.panes // []) | length) > 0)
             | {($s): [.panes[] | {surface_id, window_id}]}' "$tmp/m.$k" 2>/dev/null || true
     done | jq -s 'add // {}')
     rm -rf "$tmp"
-    printf '%s' "$tree" | jq --arg w "$wins" --argjson m "$maps" --arg st "$state" --arg g "$gone" '. as $t
+    printf '%s' "$tree" | jq --arg w "$wins" --argjson m "$maps" --arg st "$state" --arg g "$gone" --arg rec "$rec" '. as $t
       | ($w | split("\n")) as $ws | {
         workspaces: [$t.windows[]? | select(.id as $i | $ws | index([$i])) | .workspaces[]?
             | {id, title, surfaces: [.panes[]?.surfaces[]? | {id, ref, title, type}]}],
         surfaces: [$t.windows[]?.workspaces[]?.panes[]?.surfaces[]?.id],
         shown: [$t.windows[]?.workspaces[]?.title // empty],
         gone_from: ($g == "1"),
+        recorded: [$rec | split("\n")[] | select(. != "")],
         maps: $m,
         sessions: [$st | split("\n")[] | select(startswith("S\t")) | split("\t")[1]],
         windows: [$st | split("\n")[] | select(startswith("W\t")) | split("\t")
@@ -7285,16 +7293,20 @@ heal_hat_drags() {
         # cmux has just said this surface was dropped here, so the drag is
         # over: nothing moves except that tab. A drag that empties its
         # workspace reaches us before cmux has closed that workspace and let
-        # go of its session (#351), so a tab not yet placed gets one more look.
+        # go of its session (#351), so a tab not yet placed gets two more
+        # looks, two seconds apart. A look that fails leaves the usual line.
+        local look fresh fstate
         second=$(AWK_S="$(upper "$onlysf")" awk -F '\037' '($1 == "move" || $1 == "local") && toupper($2) == ENVIRON["AWK_S"]' <<<"$first")
-        if [[ -z "$second" ]]; then
+        for look in 1 2; do
+            [[ -z "$second" ]] || break
             sleep 2
-            tree=$(cmux_json tree --all 2>/dev/null) || return 0
-            state=$(remote_tmux_state "$host" 2>/dev/null || true)
-            [[ -n "$state" ]] || return 0
-            first=$(drag_facts "$wins" "$host" "$tree" "$state" "$gone" | drag_plan) || return 0
+            fresh=$(cmux_json tree --all 2>/dev/null) || break
+            fstate=$(remote_tmux_state "$host" 2>/dev/null || true)
+            [[ -n "$fstate" ]] || break
+            tree="$fresh" state="$fstate"
+            first=$(drag_facts "$wins" "$host" "$tree" "$state" "$gone" | drag_plan) || break
             second=$(AWK_S="$(upper "$onlysf")" awk -F '\037' '($1 == "move" || $1 == "local") && toupper($2) == ENVIRON["AWK_S"]' <<<"$first")
-        fi
+        done
         [[ -n "$second" ]] || {
             drag_report "$report" "$first"
             drag_event_missed "$report" "$host" "$tree" "$onlysf"
