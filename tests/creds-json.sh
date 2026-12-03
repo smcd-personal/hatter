@@ -113,8 +113,11 @@ hatter() {
 list=$(hatter creds list --json 2>"$work/err") || { echo "FAIL list --json exited non-zero: $(cat "$work/err")"; exit 1; }
 q() { jq -r "$1" <<<"$list"; }
 expect "list --json is schema 1, with cswap found" "$(yes_if [ "$(q '"\(.schema) \(.cswap)"')" = "1 true" ])"
+# Two runs, so what counts from the clock (when, and each window's time to
+# reset) can differ by a second; the rest must not.
+steady='del(.generated, .logins[].windows[].resets_in)'
 expect "bare creds --json is the same document" \
-    "$(yes_if [ "$(hatter creds --json | jq -c 'del(.generated)')" = "$(jq -c 'del(.generated)' <<<"$list")" ])"
+    "$(yes_if [ "$(hatter creds --json | jq -c "$steady")" = "$(jq -c "$steady" <<<"$list")" ])"
 expect "Claude logins best first, then Codex, lettered" \
     "$(yes_if [ "$(q '[.logins[] | "\(.letter):\(.agent):\(.email)"] | join(" ")')" = \
         "a:claude:pat@example.com b:claude:tess@example.com c:codex:kim@example.com" ])"
