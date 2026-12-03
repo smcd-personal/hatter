@@ -218,6 +218,22 @@ out=$(ps_ dev --go --match old) && fail "--go to a hibernated tab: $out"
 grep -q 'no tabs on dev match' <<<"$out" || fail "--go --match old: $out"
 out=$(ps_ dev --go --status asleep) && fail "--go to a hibernated session succeeded: $out"
 grep -q "hibernated, with no tab to go to: hatter wake s7" <<<"$out" || fail "--go --status asleep: $out"
+# --window (#214): exactly the tab with that id, on a named hat; with --go it
+# goes there, not to the first row.
+out=$(ps_out dev --window @13 --json) || fail "--window @13: $out"
+[ "$(jq -r 'map(.tab) | join(",")' <<<"$out")" = run ] || fail "--window @13: want only 'run': $out"
+[ "$(ps_out dev --json | jq length)" -gt 1 ] || fail "without --window: want every row"
+out=$(ps_out dev --window @99 --json) || fail "--window @99: $out"
+[ "$(jq length <<<"$out")" = 0 ] || fail "--window @99: want no rows: $out"
+out=$(ps_ dev --go --window @13) && fail "--go with no terminal succeeded: $out"
+grep -q 'Going to dev: dev-a / run (working)' <<<"$out" || fail "--go --window @13: not the run tab:
+$out"
+out=$(ps_ --all --window @13) && fail "--window with --all accepted: $out"
+grep -q -- '--window needs a hat' <<<"$out" || fail "--window --all: $out"
+for bad in 13 '@' '@1x' '@1;rm'; do
+    out=$(ps_ dev --window "$bad") && fail "--window '$bad' accepted: $out"
+    grep -q 'tmux window id' <<<"$out" || fail "--window '$bad': $out"
+done
 # A tab name with an escape in it reaches no terminal raw.
 cp "$work/remote/tmux" "$work/tmux.orig"
 printf '%s\n' "printf 'dev-a\\t6\\t@18\\tbad\\033]0;x\\007name\\t9.1\\t104\\t/srv/a\\tbash\\t\\t\\t\\n'" >> "$work/remote/tmux"

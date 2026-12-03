@@ -9096,7 +9096,8 @@ def skey($k):
    | select($f.min == null or (.ctx // 0) >= $f.min)
    | select($f.max == null or (.ctx != null and .ctx <= $f.max))
    | select($f.match == "" or ([.group, .ws, .tabs, .cwd, .prompt] | join(" ") | ascii_downcase
-                              | contains($f.match | ascii_downcase))))
+                              | contains($f.match | ascii_downcase)))
+   | select($f.window == "" or .wid == $f.window))
 | map(.k = skey($sort))
 | def where: [.hat, .gord, .sord, .ws, (.idx | num // 0)];
   # Reversing flips the order of the keys, not of the rows that tie on one.
@@ -9305,7 +9306,7 @@ ps_fetch() {
 
 cmd_ps() {
     local all=0 wide=0 json=0 only="" go=0 sort=idle rev=false
-    local f_status="" f_model="" f_min=null f_max=null f_match="" st
+    local f_status="" f_model="" f_min=null f_max=null f_match="" f_window="" st
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --all)  all=1; shift ;;
@@ -9337,6 +9338,8 @@ cmd_ps() {
                 shift 2 ;;
             --match) [[ -n "${2:-}" ]] || die "--match needs some text"
                      f_match="$2"; shift 2 ;;
+            --window) [[ "${2:-}" =~ ^@[0-9]+$ ]] || die "--window needs a tmux window id, such as @12"
+                      f_window="$2"; shift 2 ;;
             -*)     die "unknown option: $1  (try: hatter help ps)" ;;
             *)      [[ -z "$only" ]] || die "one hat at a time (or --all)"
                     only=$(hat_key "$1")
@@ -9345,6 +9348,8 @@ cmd_ps() {
         esac
     done
     [[ -z "$only" || "$all" == 0 ]] || die "a hat or --all, not both"
+    # A window id is only unique on its own server.
+    [[ -z "$f_window" || -n "$only" ]] || die "--window needs a hat: hatter ps <hat> --window $f_window"
     colour_setup
 
     # Which hats: the one named, every one, or the one whose window this is.
@@ -9390,7 +9395,7 @@ cmd_ps() {
     # is in the snooze box. They stay out of what it picks from.
     [[ "$go" == 0 || -n "$f_status" ]] || f_status=" approval question waiting working idle shell"
     filt=$(jq -nc --arg s "$f_status" --arg m "$f_model" --argjson min "$f_min" --argjson max "$f_max" \
-        --arg x "$f_match" '{status: ($s | split(" ") | map(select(. != ""))), model: $m, min: $min, max: $max, match: $x}')
+        --arg x "$f_match" --arg w "$f_window" '{status: ($s | split(" ") | map(select(. != ""))), model: $m, min: $min, max: $max, match: $x, window: $w}')
     jq -n -R -c --slurpfile cfg "$CONFIG" --argjson now "$now" --argjson want "$want" --argjson f "$filt" \
         --arg sort "$sort" --argjson rev "$rev" \
         --argjson idle "$PS_IDLE_AFTER" --argjson busy "$PS_BUSY_WITHIN" "$PS_JQ" \
@@ -17290,6 +17295,8 @@ Filters, all of which a row must pass:
   --min-ctx <n>     context of at least n tokens: 200k, 1M, 50000
   --max-ctx <n>     context of at most n tokens
   --match <text>    part of the group, workspace, tab, cwd or last prompt
+  --window <id>     the tab with this tmux window id (@12), as state --json
+                    gives it; needs a hat. With --go, goes to that tab.
 
 Sorting:
   --sort <column>   idle (the default) or age: most recent first

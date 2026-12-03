@@ -3,8 +3,8 @@
 //! page sent. See docs/gui.md.
 
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,9 @@ const SCHEMA: u64 = 1;
 /// it reaches a server.
 const STATE_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// How long going to a tab may take: one ssh to the hat, then cmux.
+const GOTO_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The most of hatter's stderr shown to the page.
 const STDERR_MAX: usize = 400;
 
@@ -33,6 +36,10 @@ fn extra_dirs() -> Vec<PathBuf> {
     }
     dirs.push(PathBuf::from("/opt/homebrew/bin"));
     dirs.push(PathBuf::from("/usr/local/bin"));
+    // The cmux CLI lives inside its app bundle; going to a tab needs it.
+    dirs.push(PathBuf::from(
+        "/Applications/cmux.app/Contents/Resources/bin",
+    ));
     dirs
 }
 
@@ -42,7 +49,11 @@ fn extra_dirs() -> Vec<PathBuf> {
 /// whatever directory the app happens to start in.
 pub fn child_path(current: Option<OsString>, extra: &[PathBuf]) -> Result<OsString, String> {
     let mut dirs: Vec<PathBuf> = current
-        .map(|p| std::env::split_paths(&p).filter(|d| d.is_absolute()).collect())
+        .map(|p| {
+            std::env::split_paths(&p)
+                .filter(|d| d.is_absolute())
+                .collect()
+        })
         .unwrap_or_default();
     for d in extra {
         if !dirs.contains(d) {
@@ -60,7 +71,10 @@ pub fn find_hatter(override_bin: Option<OsString>, path: &OsString) -> Result<Pa
         return if bin.is_file() {
             Ok(bin)
         } else {
-            Err(format!("HATTER_BIN is {}, which is not a file", bin.display()))
+            Err(format!(
+                "HATTER_BIN is {}, which is not a file",
+                bin.display()
+            ))
         };
     }
     std::env::split_paths(path)
@@ -72,11 +86,18 @@ pub fn find_hatter(override_bin: Option<OsString>, path: &OsString) -> Result<Pa
         })
 }
 
-/// Run `hatter state --json` and return the document. A run that takes longer
-/// than `timeout` is killed and reported.
-pub fn run_state(bin: &Path, path: &OsString, timeout: Duration) -> Result<Value, String> {
+/// Run `hatter <args>` and return its stdout. A run that takes longer than
+/// `timeout` is killed and reported; a non-zero exit is reported with the
+/// start of its stderr.
+pub fn run_hatter(
+    bin: &Path,
+    path: &OsString,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let what = format!("hatter {}", args.join(" "));
     let mut child = Command::new(bin)
-        .args(["state", "--json"])
+        .args(args)
         .env("PATH", path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -105,7 +126,7 @@ pub fn run_state(bin: &Path, path: &OsString, timeout: Duration) -> Result<Value
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!(
-                    "hatter state --json gave no answer in {}s, so it was stopped",
+                    "{what} gave no answer in {}s, so it was stopped",
                     timeout.as_secs()
                 ));
             }
@@ -127,11 +148,17 @@ pub fn run_state(bin: &Path, path: &OsString, timeout: Duration) -> Result<Value
             err.to_string()
         };
         return Err(if err.is_empty() {
-            format!("hatter state --json exited with {code}")
+            format!("{what} exited with {code}")
         } else {
-            format!("hatter state --json exited with {code}: {err}")
+            format!("{what} exited with {code}: {err}")
         });
     }
+    Ok(stdout)
+}
+
+/// Run `hatter state --json` and return the document.
+pub fn run_state(bin: &Path, path: &OsString, timeout: Duration) -> Result<Value, String> {
+    let stdout = run_hatter(bin, path, &["state", "--json"], timeout)?;
     let doc: Value = serde_json::from_slice(&stdout)
         .map_err(|e| format!("hatter state --json printed something that is not JSON: {e}"))?;
     match doc.get("schema").and_then(Value::as_u64) {
@@ -143,19 +170,69 @@ pub fn run_state(bin: &Path, path: &OsString, timeout: Duration) -> Result<Value
     }
 }
 
-/// The page's one command in this version: the whole tree, and how long
-/// hatter took to make it.
+/// A hat name the page may pass. hatter takes any name for a hat, so this
+/// only refuses what could do harm as one argument: nothing, an option
+/// (a leading `-`), or control characters.
+pub fn valid_hat(hat: &str) -> bool {
+    !hat.is_empty()
+        && hat.len() <= 256
+        && !hat.starts_with('-')
+        && !hat.chars().any(char::is_control)
+}
+
+/// A tmux window id: `@` and digits, as state --json gives it.
+pub fn valid_window(id: &str) -> bool {
+    id.len() > 1
+        && id.len() <= 12
+        && id.starts_with('@')
+        && id[1..].chars().all(|c| c.is_ascii_digit())
+}
+
+/// Go to one tab: `hatter ps <hat> --window <id> --go`.
+pub fn run_goto(
+    bin: &Path,
+    path: &OsString,
+    hat: &str,
+    window: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    if !valid_hat(hat) {
+        return Err(format!("not a hat name: {hat:?}"));
+    }
+    if !valid_window(window) {
+        return Err(format!("not a tmux window id: {window:?}"));
+    }
+    run_hatter(bin, path, &["ps", hat, "--window", window, "--go"], timeout).map(|_| ())
+}
+
+fn locate() -> Result<(PathBuf, OsString), String> {
+    let path = child_path(std::env::var_os("PATH"), &extra_dirs())?;
+    let bin = find_hatter(std::env::var_os("HATTER_BIN"), &path)?;
+    Ok((bin, path))
+}
+
+/// The whole tree, and how long hatter took to make it.
 #[tauri::command]
 async fn state() -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(|| {
-        let path = child_path(std::env::var_os("PATH"), &extra_dirs())?;
-        let bin = find_hatter(std::env::var_os("HATTER_BIN"), &path)?;
+        let (bin, path) = locate()?;
         let start = Instant::now();
         let doc = run_state(&bin, &path, STATE_TIMEOUT)?;
         Ok(json!({ "ms": start.elapsed().as_millis() as u64, "doc": doc }))
     })
     .await
     .map_err(|e| format!("the state task failed: {e}"))?
+}
+
+/// Go to a tab in the client, as `hatter find` would.
+#[tauri::command]
+async fn goto(hat: String, window: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (bin, path) = locate()?;
+        run_goto(&bin, &path, &hat, &window, GOTO_TIMEOUT)
+    })
+    .await
+    .map_err(|e| format!("the goto task failed: {e}"))?
 }
 
 fn toggle_main(app: &AppHandle) {
@@ -171,7 +248,7 @@ fn toggle_main(app: &AppHandle) {
 
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![state])
+        .invoke_handler(tauri::generate_handler![state, goto])
         .setup(|app| {
             let show = MenuItem::with_id(app, "show", "Show hatter", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
@@ -219,12 +296,14 @@ mod tests {
 
     /// A directory of its own for each test, holding a fake `hatter`.
     fn fake_hatter(test: &str, body: &str) -> (PathBuf, OsString) {
-        let dir = std::env::temp_dir().join(format!("hatter-gui-test-{}-{test}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("hatter-gui-test-{}-{test}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let bin = dir.join("hatter");
         std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = child_path(Some(dir.clone().into_os_string()), &[PathBuf::from("/bin")]).unwrap();
+        let path =
+            child_path(Some(dir.clone().into_os_string()), &[PathBuf::from("/bin")]).unwrap();
         (bin, path)
     }
 
@@ -268,7 +347,11 @@ mod tests {
         let start = Instant::now();
         let err = run_state(&bin, &path, Duration::from_millis(300)).unwrap_err();
         assert!(err.contains("no answer"), "{err}");
-        assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]
@@ -296,8 +379,46 @@ mod tests {
 
     #[test]
     fn hatter_gets_no_stdin() {
-        let (bin, path) = fake_hatter("stdin", r#"if read -r x; then exit 4; fi; echo '{"schema":1,"hats":[]}'"#);
+        let (bin, path) = fake_hatter(
+            "stdin",
+            r#"if read -r x; then exit 4; fi; echo '{"schema":1,"hats":[]}'"#,
+        );
         assert!(run_state(&bin, &path, T).is_ok());
+    }
+
+    #[test]
+    fn goto_runs_ps_window_go() {
+        let (bin, path) = fake_hatter(
+            "goto",
+            r#"[ "$*" = "ps dev --window @13 --go" ] || { echo "args: $*" >&2; exit 9; }"#,
+        );
+        run_goto(&bin, &path, "dev", "@13", T).unwrap();
+    }
+
+    #[test]
+    fn goto_reports_hatter_failing() {
+        let (bin, path) = fake_hatter("goto-fail", "echo 'no tabs on dev match' >&2; exit 1");
+        let err = run_goto(&bin, &path, "dev", "@13", T).unwrap_err();
+        assert!(err.contains("no tabs on dev match"), "{err}");
+    }
+
+    #[test]
+    fn goto_refuses_what_is_not_a_hat_or_window() {
+        // A fake that would show it ran: none of these may get that far.
+        let (bin, path) = fake_hatter("goto-bad", "exit 0");
+        for hat in ["", "-x", "--all", "a\nb", "a\u{1b}b", &"h".repeat(257)] {
+            let err = run_goto(&bin, &path, hat, "@1", T).unwrap_err();
+            assert!(err.contains("not a hat name"), "{hat:?}: {err}");
+        }
+        for w in ["", "@", "13", "@1x", "@1;rm", "@-1", "@1234567890123"] {
+            let err = run_goto(&bin, &path, "dev", w, T).unwrap_err();
+            assert!(err.contains("not a tmux window id"), "{w:?}: {err}");
+        }
+        // Any name hatter would take, spaces and accents included.
+        for hat in ["dev-2.a_b", "my hat", "café", "a;b"] {
+            assert!(valid_hat(hat), "{hat:?}");
+        }
+        assert!(valid_window("@0"));
     }
 
     #[test]
@@ -322,12 +443,16 @@ mod tests {
     fn hatter_bin_wins_over_the_path() {
         let (_, path) = fake_hatter("find-a", "true");
         let (other, _) = fake_hatter("find-b", "true");
-        assert_eq!(find_hatter(Some(other.clone().into()), &path).unwrap(), other);
+        assert_eq!(
+            find_hatter(Some(other.clone().into()), &path).unwrap(),
+            other
+        );
     }
 
     #[test]
     fn says_so_when_hatter_is_missing() {
-        let empty = std::env::temp_dir().join(format!("hatter-gui-test-{}-empty", std::process::id()));
+        let empty =
+            std::env::temp_dir().join(format!("hatter-gui-test-{}-empty", std::process::id()));
         std::fs::create_dir_all(&empty).unwrap();
         let err = find_hatter(None, &empty.into_os_string()).unwrap_err();
         assert!(err.contains("not found"), "{err}");
@@ -350,7 +475,12 @@ mod tests {
         let p = child_path(Some("/usr/bin:/opt/homebrew/bin".into()), &extra_dirs()).unwrap();
         let dirs: Vec<PathBuf> = std::env::split_paths(&p).collect();
         assert_eq!(dirs[0], PathBuf::from("/usr/bin"));
-        assert_eq!(dirs.iter().filter(|d| *d == Path::new("/opt/homebrew/bin")).count(), 1);
+        assert_eq!(
+            dirs.iter()
+                .filter(|d| *d == Path::new("/opt/homebrew/bin"))
+                .count(),
+            1
+        );
         assert!(dirs.contains(&PathBuf::from("/usr/local/bin")));
     }
 }
