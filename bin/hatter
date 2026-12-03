@@ -15499,16 +15499,17 @@ creds_status_one() {
 # so no hat drops out of the document unseen.
 creds_status_json() {
     local want="${1:-}" tmp hat i=0 out rc=0 f
-    local -a names=()
+    local -a names=() pids=()
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/hatter-creds.XXXXXX")
     while IFS= read -r hat; do
         [[ -z "$hat" ]] && continue
         [[ -n "$want" && "$hat" != "$want" ]] && continue
         names+=("$hat")
         creds_status_one "$hat" > "$tmp/$(printf '%04d' "$i")" &
+        pids+=($!)
         i=$((i + 1))
     done < <(hat_names)
-    wait
+    wait_all ${pids[@]+"${pids[@]}"}
     for ((i = 0; i < ${#names[@]}; i++)); do
         f="$tmp/$(printf '%04d' "$i")"
         jq -e . "$f" >/dev/null 2>&1 && continue
