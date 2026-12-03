@@ -12625,12 +12625,18 @@ watch_signin() {
             [[ -n "$hat" ]] || continue
             watch_log "cmux gave up reconnecting to $dest; restoring hat '$hat'"
             if [[ -n "${HATTER_WATCH_DRY:-}" ]]; then echo "restore $hat"; continue; fi
-            wall_cap "$WATCH_SIGNIN_RESTORE_CAP" "${WATCH_SELF:-$HATTER_SELF}" restore "$hat" </dev/null 2>&1 | while IFS= read -r line; do
-                watch_log "  $line"
-            done || true
+            watch_awake watch_signin_restore "$hat" || true
         done <<<"$hats"
     done <<<"$dests"
     return 0
+}
+
+# watch_signin_restore <hat>: restore it, its output into the log.
+watch_signin_restore() {
+    local line
+    wall_cap "$WATCH_SIGNIN_RESTORE_CAP" "${WATCH_SELF:-$HATTER_SELF}" restore "$1" </dev/null 2>&1 | while IFS= read -r line; do
+        watch_log "  $line"
+    done
 }
 
 # Ready after a wake (#237). After the Mac sleeps or restarts, cmux reconnects
@@ -12895,6 +12901,30 @@ watch_probe_one() {
     fi
     printf 'down\t%s\n' "$pid" > "$out"
     return 0
+}
+
+# watch_awake <command> [args]: run a long step (a restore, a reattach) and
+# keep watching for a wake while it runs (#352). The Mac can sleep in the
+# middle of one: a dark wake starts a restore, and the Mac sleeps again
+# seconds later. On the real wake the step carries on over the connections it
+# opened before the sleep, and a half-open one holds it up for cmux's
+# keepalive minute. The probe above would drop that connection within
+# seconds, but a watcher waiting on the step would only see the wake after
+# it. So the step runs in the background, and every WATCH_AWAKE_EVERY
+# seconds the watcher looks for a wake and runs a probe round, as at the
+# start of a round. Their log lines go to stderr: a caller may be capturing
+# stdout. Returns the step's status.
+WATCH_AWAKE_EVERY=1
+watch_awake() {
+    local pid rc=0
+    "$@" &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+        sleep "$WATCH_AWAKE_EVERY"
+        { watch_wake_tick; watch_probe; } >&2 3<&- || true
+    done
+    wait "$pid" || rc=$?
+    return "$rc"
 }
 
 # watch_probe: one round, while a wake's probe is armed. The masters are
@@ -13546,12 +13576,23 @@ watch_closed() {
     done < <(printf '%s' "$pairs" | sort -t $'\t' -s -k1,1)
     # Those that did not come back are reported like any other.
     if [[ -n "$back" ]]; then
+        # In this shell, not a subshell: a wake seen during the reattach
+        # (watch_awake) must stay seen, or the next round takes it for a new
+        # one. With nowhere to write, nothing is reattached anyway.
+        local gone outf="$AUTOSAVE_DIR/.reattach-out"
+        if { : > "$outf"; } 2>/dev/null; then
+            watch_reattach "$back" "$lives" > "$outf" || true
+            gone=$(cat "$outf" 2>/dev/null || true)
+            rm -f "$outf"
+        else
+            gone=$(watch_reattach "$back" "$lives")
+        fi
         while IFS= read -r s; do
             [[ -n "$s" ]] || continue
             cmd="hatter new $(watch_word "$s")"
             watch_log "'$s' closed in cmux while its tmux session still runs; $cmd brings it back"
             said+="${said:+, }$s"; n=$((n + 1))
-        done < <(watch_reattach "$back" "$lives")
+        done <<<"$gone"
     fi
     if [[ "$n" == 1 ]]; then
         watch_notify "hatter" "'$said' closed in cmux, but its tmux session still runs. Bring it back: $cmd"
@@ -13742,9 +13783,16 @@ watch_retry_take() {
 # person's (#266). Focus goes back where it was.
 # Prints the sessions that are not back, one per line, for the caller to
 # report; what it logs goes to stderr, which the watch log takes as well.
+# watch_reattach_one <session> <hat> <group> <errfile>: bring it back, its
+# stderr into <errfile>.
+watch_reattach_one() {
+    ( cmd_new "$1" --hat "$2" ${3:+--group "$3"} ) 2>"$4" >/dev/null </dev/null
+}
+
 watch_reattach() {
-    local list="$1" lives="$2" hat s group rc f err out="" before after id title want="" h
+    local list="$1" lives="$2" hat s group rc f err errf out="" before after id title want="" h
     f="$AUTOSAVE_DIR/reattached"
+    errf="$AUTOSAVE_DIR/.reattach-err"
     mkdir -p "$AUTOSAVE_DIR" 2>/dev/null || true
     if [[ -z "${HATTER_WATCH_DRY:-}" ]]; then
         if ! hatter_lock 20; then
@@ -13781,7 +13829,9 @@ watch_reattach() {
             rc=${HATTER_WATCH_REATTACH_RC:-0}
             [[ "$rc" == 0 ]] || err="error: (dry run)"
         else
-            err=$( ( cmd_new "$s" --hat "$hat" ${group:+--group "$group"} ) 2>&1 >/dev/null </dev/null ) || rc=$?
+            watch_awake watch_reattach_one "$s" "$hat" "$group" "$errf" || rc=$?
+            err=$(cat "$errf" 2>/dev/null || true)
+            rm -f "$errf"
         fi
         if [[ "$rc" == 0 ]]; then
             watch_retry_clear "$s"
