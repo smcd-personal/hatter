@@ -51,14 +51,28 @@ class El {
     for (let e = this; e; e = e.parent) if (matches(e, sel)) return e;
     return null;
   }
+  // A NodeList, as a browser gives: length, item(), forEach and iteration,
+  // but none of an array's other methods. Code that needs indexOf or find
+  // must copy it into an array first, as it must in a real page.
   querySelectorAll(sel) {
     const out = [];
     const walk = e => e.children.forEach(c => { if (typeof c !== "string") { if (matches(c, sel)) out.push(c); walk(c); } });
     walk(this);
-    return out;
+    return new NodeList(out);
   }
-  // Every element below, depth first.
-  all() { return this.querySelectorAll("*"); }
+  // Every element below, depth first, as an array.
+  all() { return [...this.querySelectorAll("*")]; }
+}
+
+class NodeList {
+  constructor(items) {
+    this.length = items.length;
+    items.forEach((x, i) => { this[i] = x; });
+    Object.defineProperty(this, "_items", { value: items });
+  }
+  item(i) { return this._items[i] || null; }
+  forEach(f) { this._items.forEach(f); }
+  [Symbol.iterator]() { return this._items[Symbol.iterator](); }
 }
 
 // Only the selectors the page uses: "*", "tag" and "tag.class".

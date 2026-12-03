@@ -245,7 +245,7 @@ async fn goto(hat: String, window: String) -> Result<(), String> {
 struct Prefs {
     file: PathBuf,
     now: Mutex<Settings>,
-    /// Why the file was not used at start, if it wasn't; shown once.
+    /// Why the file was not used at start, if it wasn't.
     problem: Mutex<Option<String>>,
 }
 
@@ -269,7 +269,7 @@ fn apply_theme(app: &AppHandle, s: &Settings) {
 #[tauri::command]
 fn get_settings(prefs: tauri::State<'_, Prefs>) -> Value {
     let s = prefs.now.lock().expect("settings lock").clone();
-    let problem = prefs.problem.lock().expect("settings lock").take();
+    let problem = prefs.problem.lock().expect("settings lock").clone();
     json!({ "settings": s.to_json(), "problem": problem })
 }
 
@@ -279,6 +279,8 @@ fn set_settings(app: AppHandle, prefs: tauri::State<'_, Prefs>, settings: Value)
     let s = settings::parse(&settings)?;
     settings::save(&prefs.file, &s)?;
     *prefs.now.lock().expect("settings lock") = s.clone();
+    // The file now holds good settings, so its old problem is gone.
+    *prefs.problem.lock().expect("settings lock") = None;
     apply_theme(&app, &s);
     let _ = app.emit("settings", s.to_json());
     Ok(s.to_json())
@@ -294,7 +296,7 @@ fn open_settings_window(app: &AppHandle) {
     let theme = theme_of(&app.state::<Prefs>().now.lock().expect("settings lock"));
     let _ = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("settings.html".into()))
         .title("Settings")
-        .inner_size(520.0, 470.0)
+        .inner_size(560.0, 600.0)
         .resizable(false)
         .minimizable(false)
         .maximizable(false)

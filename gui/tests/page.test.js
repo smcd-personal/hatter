@@ -11,38 +11,60 @@ const src = fs.readFileSync(path.join(__dirname, "../ui/app.js"), "utf8");
 const fixture = JSON.parse(fs.readFileSync(
   path.join(__dirname, "../src-tauri/tests/fixtures/state.json"), "utf8"));
 
-function load() {
+const DEFAULTS = { refresh_seconds: 5, theme: "system", sort: "activity", expand: "auto",
+                   filters: [], close_to_tray: true };
+
+// Load app.js with stub Tauri calls. get_settings answers at once with
+// `settings` (over the defaults; most tests open every hat); state and goto
+// wait for the test to answer them.
+async function load(settings = { expand: "all" }) {
   const calls = [];
   const pending = [];
   const timers = new Map();
+  const events = {};
   let nextId = 1;
   const document = makeDocument();
   const ctx = {
-    window: { __TAURI__: { core: { invoke(cmd, args) {
-      calls.push([cmd, args]);
-      return new Promise((res, rej) => pending.push({ cmd, res, rej }));
-    } } } },
+    window: { __TAURI__: {
+      core: { invoke(cmd, args) {
+        calls.push([cmd, args]);
+        if (cmd === "get_settings") {
+          return Promise.resolve({ settings: Object.assign({}, DEFAULTS, settings), problem: null });
+        }
+        return new Promise((res, rej) => pending.push({ cmd, res, rej }));
+      } },
+      event: { listen(name, f) { events[name] = f; return Promise.resolve(() => {}); } },
+    } },
     document,
-    Object, Math, Date, Promise, Set, console,
-    setTimeout(f) { const id = nextId++; timers.set(id, f); return id; },
+    Object, Math, Date, Promise, Set, Map, console, Number, String,
+    setTimeout(f, ms) { const id = nextId++; timers.set(id, { f, ms }); return id; },
     clearTimeout(id) { timers.delete(id); },
   };
   vm.runInNewContext(src, ctx);
+  const settle = () => new Promise(r => setImmediate(r));
+  await settle();
   const states = () => calls.filter(c => c[0] === "state").length;
   const answer = (doc = { schema: 1, hats: [] }) => pending.shift().res({ ms: 100, doc });
-  const settle = () => new Promise(r => setImmediate(r));
   const tree = document.getElementById("tree");
-  const goButtons = () => tree.querySelectorAll("button.go");
-  const click = id => document.getElementById("refresh").listeners.click();
-  return { ctx, calls, states, timers, document, answer, settle, tree, goButtons, click, pending };
+  const goButtons = () => [...tree.querySelectorAll("button.go")];
+  const navs = () => [...tree.querySelectorAll("button.nav")];
+  const toggles = () => [...tree.querySelectorAll("button.hat-toggle")];
+  const click = () => document.getElementById("refresh").listeners.click();
+  const fire = (name, payload) => events[name]({ payload });
+  const key = k => tree.listeners.keydown({ key: k, target: document.activeElement, preventDefault() {} });
+  return { ctx, calls, states, timers, document, answer, settle, tree, goButtons, navs, toggles,
+           click, pending, fire, key };
 }
+
+const copy = x => JSON.parse(JSON.stringify(x));
+const hatOrder = t => t.toggles().map(b => b.dataset.hat);
 
 const tests = [];
 const test = (name, f) => tests.push([name, f]);
 
 // --- the refresh loop ------------------------------------------------------------
 test("clicks during a run give one more run and leave one timer", async () => {
-  const t = load();
+  const t = await load();
   assert.strictEqual(t.states(), 1);
   t.click(); t.click(); t.click();
   assert.strictEqual(t.states(), 1, "clicks during a run wait");
@@ -54,7 +76,7 @@ test("clicks during a run give one more run and leave one timer", async () => {
 });
 
 test("a click with no run in flight starts one and keeps one timer", async () => {
-  const t = load();
+  const t = await load();
   t.answer(); await t.settle();
   assert.strictEqual(t.timers.size, 1);
   t.click();
@@ -65,7 +87,7 @@ test("a click with no run in flight starts one and keeps one timer", async () =>
 });
 
 test("no timer while hidden, and showing refreshes", async () => {
-  const t = load();
+  const t = await load();
   t.document.hidden = true;
   t.document.listeners.visibilitychange();
   assert.strictEqual(t.timers.size, 0);
@@ -78,7 +100,7 @@ test("no timer while hidden, and showing refreshes", async () => {
 
 // --- the tree --------------------------------------------------------------------
 test("only running tabs on a live hat can be gone to", async () => {
-  const t = load();
+  const t = await load();
   t.answer(fixture); await t.settle();
   const keys = t.goButtons().map(b => b.dataset.key);
   // dev's running tabs: not the snoozed @9, the hibernated journal, or
@@ -89,7 +111,7 @@ test("only running tabs on a live hat can be gone to", async () => {
 });
 
 test("status is in words, not only colour", async () => {
-  const t = load();
+  const t = await load();
   t.answer(fixture); await t.settle();
   const text = t.tree.textContent;
   for (const w of ["needs approval", "working", "waiting", "snoozed", "asleep", "shell", "idle", "saved", "unreachable"]) {
@@ -100,9 +122,9 @@ test("status is in words, not only colour", async () => {
 });
 
 test("filters keep only matching tabs, and none on shows every tab", async () => {
-  const t = load();
+  const t = await load();
   t.answer(fixture); await t.settle();
-  const boxes = t.document.getElementById("filters").querySelectorAll("input");
+  const boxes = [...t.document.getElementById("filters").querySelectorAll("input")];
   const needs = boxes.find(b => b.value === "needs");
   const asleep = boxes.find(b => b.value === "asleep");
   const before = t.tree.textContent;
@@ -118,12 +140,12 @@ test("filters keep only matching tabs, and none on shows every tab", async () =>
   asleep.checked = false; asleep.listeners.change();
   assert.strictEqual(t.tree.textContent, before, "no filter on: the whole tree again");
   const counts = t.document.getElementById("filters").textContent;
-  assert.match(counts, /Needs you \(2\)/);
-  assert.match(counts, /Asleep \(1\)/);
+  assert.match(counts, /Needs you2/);
+  assert.match(counts, /Asleep1/);
 });
 
 test("focus stays on the same tab across a refresh", async () => {
-  const t = load();
+  const t = await load();
   t.answer(fixture); await t.settle();
   t.goButtons().find(b => b.dataset.key === "dev|@3").focus();
   t.click();
@@ -133,29 +155,33 @@ test("focus stays on the same tab across a refresh", async () => {
   assert.ok(t.goButtons().includes(f), "focus is on the new tree, not a removed node");
 });
 
-test("arrow keys move between tabs that can be gone to", async () => {
-  const t = load();
+test("arrow keys move between hats and the tabs that can be gone to", async () => {
+  const t = await load();
   t.answer(fixture); await t.settle();
-  const all = t.goButtons();
-  all[0].focus();
-  const key = k => t.tree.listeners.keydown({ key: k, target: t.document.activeElement, preventDefault() {} });
-  key("ArrowDown");
-  assert.strictEqual(t.document.activeElement, all[1]);
-  key("ArrowDown");
-  key("ArrowUp");
-  assert.strictEqual(t.document.activeElement, all[1], "Up moves up one");
-  key("ArrowUp"); key("ArrowUp");
+  const all = t.navs();
+  const tabs = t.goButtons();
+  tabs[0].focus();
+  const i = all.indexOf(tabs[0]);
+  t.key("ArrowDown");
+  assert.strictEqual(t.document.activeElement, all[i + 1]);
+  t.key("ArrowDown");
+  t.key("ArrowUp");
+  assert.strictEqual(t.document.activeElement, all[i + 1], "Up moves up one");
+  t.key("Home");
+  assert.strictEqual(t.document.activeElement, all[0], "Home is the first hat");
+  t.key("ArrowUp");
   assert.strictEqual(t.document.activeElement, all[0], "stays on the first");
-  key("End");
+  t.key("End");
   assert.strictEqual(t.document.activeElement, all[all.length - 1]);
-  key("ArrowDown");
+  t.key("ArrowDown");
   assert.strictEqual(t.document.activeElement, all[all.length - 1], "stays on the last");
-  key("Home");
-  assert.strictEqual(t.document.activeElement, all[0]);
+  tabs[2].focus();
+  t.key("ArrowLeft");
+  assert.strictEqual(t.document.activeElement.dataset.key, "hat|dev", "Left on a tab goes to its hat");
 });
 
 test("clicking a tab asks for goto with its hat and window", async () => {
-  const t = load();
+  const t = await load();
   t.answer(fixture); await t.settle();
   const b = t.goButtons().find(b => b.dataset.key === "dev|@2");
   t.tree.listeners.click({ target: b });
@@ -167,16 +193,16 @@ test("clicking a tab asks for goto with its hat and window", async () => {
 });
 
 test("a tab that cannot be gone to is labelled on its list item", async () => {
-  const t = load();
+  const t = await load();
   t.answer(fixture); await t.settle();
-  const li = t.tree.querySelectorAll("li").find(l => l.getAttribute("aria-label")
+  const li = [...t.tree.querySelectorAll("li")].find(l => l.getAttribute("aria-label")
     && l.getAttribute("aria-label").startsWith("upgrade deps"));
   assert.ok(li, "no labelled list item for the snoozed tab");
   assert.strictEqual(li.getAttribute("aria-label"), "upgrade deps, snoozed, in webapp-api on dev");
 });
 
 test("focus moves to a neighbour when its tab goes, and never to nothing", async () => {
-  const t = load();
+  const t = await load();
   t.answer(fixture); await t.settle();
   t.goButtons().find(b => b.dataset.key === "dev|@3").focus();
   const gone = JSON.parse(JSON.stringify(fixture));
@@ -186,15 +212,18 @@ test("focus moves to a neighbour when its tab goes, and never to nothing", async
   const f = t.document.activeElement;
   assert.ok(t.goButtons().includes(f), "focus is not on a tab of the new tree");
   assert.strictEqual(f.dataset.key, "dev|@4", "the tab now in its place");
-  // No tabs left to go to at all: the tree itself.
-  const none = JSON.parse(JSON.stringify(fixture));
-  none.hats[1].live = false;
-  t.click(); t.answer(none); await t.settle();
+  // dev's tabs all go: focus stays on a hat rather than nowhere.
+  const stale = copy(fixture);
+  stale.hats[1].live = false;
+  t.click(); t.answer(stale); await t.settle();
+  assert.ok(t.toggles().includes(t.document.activeElement), "focus is on a hat");
+  // No hats at all: the tree itself.
+  t.click(); t.answer({ schema: 1, hats: [] }); await t.settle();
   assert.strictEqual(t.document.activeElement, t.tree);
 });
 
 test("an error reading hatter clears once a read works, and a jump message stays", async () => {
-  const t = load();
+  const t = await load();
   t.pending.shift().rej("exited with 1"); await t.settle();
   const status = t.document.getElementById("status");
   assert.match(status.textContent, /Could not read hatter/);
@@ -206,6 +235,140 @@ test("an error reading hatter clears once a read works, and a jump message stays
   assert.strictEqual(status.textContent, "Went to server on dev.", "a pinned tab is named without its pin");
   t.click(); t.answer(fixture); await t.settle();
   assert.strictEqual(status.textContent, "Went to server on dev.", "a good read cleared a jump message");
+});
+
+
+// --- order, and open and closed hats ----------------------------------------------
+function threeHats() {
+  const doc = copy(fixture);
+  const ops = copy(doc.hats[1]);
+  ops.name = "ops";
+  // ops's newest tab is a minute old: newer than all of dev's but @3.
+  ops.groups.forEach(g => g.workspaces.forEach(w => w.tabs.forEach(x => {
+    x.active = x.active === null ? null : doc.generated - 60;
+  })));
+  doc.hats.push(ops);
+  return doc;
+}
+
+test("hats are ordered by their newest activity, and a hat with none goes last", async () => {
+  const t = await load();
+  const doc = threeHats();
+  t.answer(doc); await t.settle();
+  assert.deepStrictEqual(hatOrder(t), ["dev", "ops", "build"], "dev has a tab active now");
+  doc.hats[1].groups.forEach(g => g.workspaces.forEach(w => w.tabs.forEach(x => {
+    if (x.active !== null) x.active = doc.generated - 3600;
+  })));
+  t.click(); t.answer(doc); await t.settle();
+  assert.deepStrictEqual(hatOrder(t), ["ops", "dev", "build"], "ops is newer now");
+});
+
+test("hats with the same activity are ordered by name", async () => {
+  const t = await load();
+  const doc = threeHats();
+  doc.hats.forEach(h => allTabsOf(h).forEach(x => { x.active = 5; }));
+  t.answer(doc); await t.settle();
+  assert.deepStrictEqual(hatOrder(t), ["build", "dev", "ops"]);
+});
+
+test("the name order setting keeps the document's order", async () => {
+  const t = await load({ expand: "all", sort: "name" });
+  t.answer(threeHats()); await t.settle();
+  assert.deepStrictEqual(hatOrder(t), ["build", "dev", "ops"]);
+  t.fire("settings", Object.assign({}, DEFAULTS, { sort: "activity" }));
+  assert.deepStrictEqual(hatOrder(t), ["dev", "ops", "build"], "a settings change redraws at once");
+});
+
+function allTabsOf(h) {
+  return h.groups.flatMap(g => g.workspaces).concat(h.ungrouped).flatMap(w => w.tabs);
+}
+
+test("one hat starts open; with more, each starts closed", async () => {
+  const t = await load({});
+  const one = copy(fixture);
+  one.hats = [one.hats[1]];
+  t.answer(one); await t.settle();
+  assert.strictEqual(t.toggles()[0].getAttribute("aria-expanded"), "true");
+  assert.ok(t.goButtons().length > 0, "the open hat shows its tabs");
+  t.click(); t.answer(fixture); await t.settle();
+  assert.deepStrictEqual(t.toggles().map(b => b.getAttribute("aria-expanded")), ["false", "false"]);
+  assert.strictEqual(t.goButtons().length, 0, "closed hats show no tabs");
+});
+
+test("a closed hat still says what needs you, how many tabs, and when it was active", async () => {
+  const t = await load({});
+  t.answer(fixture); await t.settle();
+  const dev = t.toggles().find(b => b.dataset.hat === "dev");
+  const text = dev.textContent;
+  assert.ok(text.includes("2 need you"), text);
+  assert.ok(text.includes("1 working"), text);
+  assert.ok(text.includes("7 tabs"), text);
+  assert.ok(text.includes("active just now"), text);
+  const build = t.toggles().find(b => b.dataset.hat === "build");
+  assert.ok(build.textContent.includes("unreachable") && build.textContent.includes("no activity"));
+});
+
+test("what you open or close stays that way across refreshes", async () => {
+  const t = await load({});
+  t.answer(fixture); await t.settle();
+  const dev = () => t.toggles().find(b => b.dataset.hat === "dev");
+  t.tree.listeners.click({ target: dev() });
+  assert.strictEqual(dev().getAttribute("aria-expanded"), "true");
+  t.click(); t.answer(copy(fixture)); await t.settle();
+  assert.strictEqual(dev().getAttribute("aria-expanded"), "true", "still open after a refresh");
+  t.tree.listeners.click({ target: dev() });
+  t.click(); t.answer(copy(fixture)); await t.settle();
+  assert.strictEqual(dev().getAttribute("aria-expanded"), "false", "still closed after a refresh");
+});
+
+test("Right opens a hat and Left closes it, keeping focus on it", async () => {
+  const t = await load({});
+  t.answer(fixture); await t.settle();
+  t.toggles().find(b => b.dataset.hat === "dev").focus();
+  t.key("ArrowRight");
+  let f = t.document.activeElement;
+  assert.strictEqual(f.dataset.key, "hat|dev");
+  assert.strictEqual(f.getAttribute("aria-expanded"), "true");
+  t.key("ArrowLeft");
+  f = t.document.activeElement;
+  assert.strictEqual(f.getAttribute("aria-expanded"), "false");
+});
+
+test("the all-closed setting closes even a single hat", async () => {
+  const t = await load({ expand: "none" });
+  const one = copy(fixture);
+  one.hats = [one.hats[1]];
+  t.answer(one); await t.settle();
+  assert.strictEqual(t.toggles()[0].getAttribute("aria-expanded"), "false");
+});
+
+// --- settings ------------------------------------------------------------------
+test("filters named in the settings are on at start", async () => {
+  const t = await load({ expand: "all", filters: ["asleep"] });
+  t.answer(fixture); await t.settle();
+  const boxes = [...t.document.getElementById("filters").querySelectorAll("input")];
+  assert.ok(boxes.find(b => b.value === "asleep").checked);
+  assert.ok(!boxes.find(b => b.value === "needs").checked);
+  const text = t.tree.textContent;
+  assert.ok(text.includes("journal") && !text.includes("auth refactor"), "only asleep tabs show");
+});
+
+test("the refresh setting sets the wait, and a slow hatter still waits longer", async () => {
+  const t = await load({ expand: "all", refresh_seconds: 30 });
+  t.answer(fixture); await t.settle();
+  assert.deepStrictEqual([...t.timers.values()].map(x => x.ms), [30000]);
+  t.fire("settings", Object.assign({}, DEFAULTS, { refresh_seconds: 10 }));
+  assert.deepStrictEqual([...t.timers.values()].map(x => x.ms), [10000], "a change reschedules");
+  t.click();
+  t.pending.shift().res({ ms: 4000, doc: fixture }); await t.settle();
+  assert.deepStrictEqual([...t.timers.values()].map(x => x.ms), [20000], "five times hatter's 4s");
+});
+
+test("the menu's Refresh runs hatter", async () => {
+  const t = await load();
+  t.answer(fixture); await t.settle();
+  t.fire("refresh", null);
+  assert.strictEqual(t.states(), 2);
 });
 
 (async () => {
