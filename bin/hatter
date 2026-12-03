@@ -12912,19 +12912,37 @@ watch_probe_one() {
 # seconds, but a watcher waiting on the step would only see the wake after
 # it. So the step runs in the background, and every WATCH_AWAKE_EVERY
 # seconds the watcher looks for a wake and runs a probe round, as at the
-# start of a round. Their log lines go to stderr: a caller may be capturing
-# stdout. Returns the step's status.
+# start of a round. It checks for the step's end every WATCH_AWAKE_POLL
+# seconds, so a short step is not held up. Their log lines go to stderr: a
+# caller may be capturing stdout. Returns the step's status. The step's pid
+# is kept in WATCH_AWAKE_PID, so a watcher stopped mid-step takes the step's
+# whole process tree down with it (watch_cleanup), not just its subshell.
 WATCH_AWAKE_EVERY=1
+WATCH_AWAKE_POLL=0.2
+WATCH_AWAKE_PID=""
 watch_awake() {
-    local pid rc=0
+    local pid rc=0 last now
     "$@" &
     pid=$!
+    WATCH_AWAKE_PID=$pid
+    last=$(date +%s)
     while kill -0 "$pid" 2>/dev/null; do
-        sleep "$WATCH_AWAKE_EVERY"
+        sleep "$WATCH_AWAKE_POLL"
+        now=$(date +%s)
+        (( now - last >= WATCH_AWAKE_EVERY )) || continue
+        last=$now
         { watch_wake_tick; watch_probe; } >&2 3<&- || true
     done
     wait "$pid" || rc=$?
+    WATCH_AWAKE_PID=""
     return "$rc"
+}
+
+# kill_tree <pid>: it and everything under it, children first.
+kill_tree() {
+    local c
+    for c in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$c"; done
+    kill "$1" 2>/dev/null || true
 }
 
 # watch_probe: one round, while a wake's probe is armed. The masters are
@@ -13784,8 +13802,14 @@ watch_retry_take() {
 # Prints the sessions that are not back, one per line, for the caller to
 # report; what it logs goes to stderr, which the watch log takes as well.
 # watch_reattach_one <session> <hat> <group> <errfile>: bring it back, its
-# stderr into <errfile>.
+# stderr into <errfile>. HATTER_WATCH_DRY says what it would do instead, and
+# fails with HATTER_WATCH_REATTACH_RC.
 watch_reattach_one() {
+    if [[ -n "${HATTER_WATCH_DRY:-}" ]]; then
+        echo "reattach $1${3:+ into $3}" >&2
+        [[ "${HATTER_WATCH_REATTACH_RC:-0}" == 0 ]] || echo "error: (dry run)" > "$4"
+        return "${HATTER_WATCH_REATTACH_RC:-0}"
+    fi
     ( cmd_new "$1" --hat "$2" ${3:+--group "$3"} ) 2>"$4" >/dev/null </dev/null
 }
 
@@ -13824,15 +13848,10 @@ watch_reattach() {
         group=$(session_group "$s" "$hat" 2>/dev/null) || group=""
         want+="$s"$'\n'
         rc=0; err=""
-        if [[ -n "${HATTER_WATCH_DRY:-}" ]]; then
-            echo "reattach $s${group:+ into $group}" >&2
-            rc=${HATTER_WATCH_REATTACH_RC:-0}
-            [[ "$rc" == 0 ]] || err="error: (dry run)"
-        else
-            watch_awake watch_reattach_one "$s" "$hat" "$group" "$errf" || rc=$?
-            err=$(cat "$errf" 2>/dev/null || true)
-            rm -f "$errf"
-        fi
+        : > "$errf" 2>/dev/null || true
+        watch_awake watch_reattach_one "$s" "$hat" "$group" "$errf" || rc=$?
+        err=$(cat "$errf" 2>/dev/null || true)
+        rm -f "$errf"
         if [[ "$rc" == 0 ]]; then
             watch_retry_clear "$s"
             [[ -n "${HATTER_WATCH_DRY:-}" ]] \
@@ -14028,6 +14047,10 @@ watch_cleanup() {
     # redirection is permanent, and stderr (all that watch_reattach logs)
     # would go to /dev/null from the first stream's end on (#266).
     { exec 3<&-; } 2>/dev/null || true
+    # A step under watch_awake: its restore or reattach would outlive this
+    # watcher, and the lock is let go on the way out.
+    [[ -z "$WATCH_AWAKE_PID" ]] || kill_tree "$WATCH_AWAKE_PID"
+    WATCH_AWAKE_PID=""
     pkill -P $$ 2>/dev/null || true
     if [[ -n "$WATCH_DIR" ]]; then
         rm -f "$WATCH_DIR/events" "$WATCH_DIR/err"

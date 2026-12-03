@@ -178,7 +178,6 @@ write_config
 # run while the step is still going, not after it. The step runs in the
 # background, so the wake time comes from a file it can change.
 mac_wake_time() { cat "$work/waketime"; }
-WATCH_AWAKE_EVERY=0.2
 awake_reset() {
     reset; WATCH_PROBE_AT=0
     echo ok > "$work/mux-tmux-dev.sock"; echo hang > "$work/mux-tmux-ops.sock"
@@ -213,6 +212,29 @@ expect "no wake during a long step: no probe, nothing dropped" \
     "$([[ "$(cat "$work/step")" == kept && -z "$(exits)" && "$WATCH_PROBE_AT" == 0 ]] \
         && ! grep -q 'the Mac woke' "$work/log" && echo y || echo n)"
 expect "...and the step's status still comes back" "$([[ "$rc" == 7 ]] && echo y || echo n)"
+# Both callers go through it: a reattach of a workspace cmux closed (through
+# watch_closed, which must keep the wake it saw), and a sign-in restore.
+awake_reset
+cmux_json() { jq -n '{windows: [{workspaces: [{title: "dev-api"}]}]}'; }
+hat_live_sessions() { echo ops-main; }
+rm -f "$AUTOSAVE_DIR/reattached" "$AUTOSAVE_DIR/reattach-retry"
+watch_reattach_one() { sleep 1; echo 3000 > "$work/waketime"; sleep 5; echo "reattach $1" >&2; }
+watch_closed "ops-main"$'\t'"lost" >> "$work/log" 2>&1
+unset -f watch_reattach_one; source <(sed -n '/^watch_reattach_one() {/,/^}/p' "$lib")
+expect "a wake during a reattach is seen, and stays seen after watch_closed" \
+    "$([[ "$WATCH_WAKE_SEEN" == 3000 && "$(exits)" == "$C/tmux-ops.sock" ]] && grep -q 'reattach ops-main' "$work/log" && echo y || echo n)"
+
+awake_reset
+printf '#!/usr/bin/env bash\nsleep 1; echo 4000 > "%s/waketime"; sleep 5; echo "restored $2"\n' "$work" > "$work/self"
+chmod +x "$work/self"
+cmux_json() { jq -n '{windows: [{workspaces: [{title: "Sign in to me@ops.example.com"}]}]}'; }
+watch_signin_place() { :; }; access_gate() { :; }
+( unset HATTER_WATCH_DRY; WATCH_SELF="$work/self" WATCH_SIGNIN_LAST=0
+  watch_signin > "$work/signin" 2>&1
+  echo "$WATCH_WAKE_SEEN" > "$work/seen"; exits > "$work/dropped" )
+expect "a wake during a sign-in restore is seen while it runs, and the restore is logged" \
+    "$([[ "$(cat "$work/seen")" == 4000 && "$(cat "$work/dropped")" == "$C/tmux-ops.sock" ]] \
+        && grep -q '  restored ops' "$work/signin" && echo y || echo n)"
 mac_wake_time() { echo "$WAKE"; }
 
 # --- ready waits for an answer -----------------------------------------------
