@@ -3026,6 +3026,9 @@ cat > "$HOME/.local/bin/hat-registry" <<'HATREGISTRY'
 #   hat-registry recover <window id>  give a tab in the snooze box whose
 #                                   entry lost its .snooze the one the
 #                                   ledger has for it; print it, or fail
+#   hat-registry ledger-drop <window id>  drop the ledger record a tab
+#                                   leaving the box without its record would
+#                                   claim
 #   hat-registry ledger-gc          drop ledger records no tab can claim
 #   hat-registry hibernate <window id> <json>  set a window's .hibernate
 #   hat-registry hibernate-done <session id>   take .hibernate off its history
@@ -3318,7 +3321,7 @@ EOF
 # somewhere to live. Unlike the rest of this script it says whether it
 # worked: neither may hide or stop a tab whose record did not stick.
 cmd_mark() {
-    local k="${1:-}" wid="${2:-}" js="${3:-}" meta s w n srv pane cwd f
+    local k="${1:-}" wid="${2:-}" js="${3:-}" meta s w n srv pane cwd f old=""
     case "$k" in snooze|hibernate) ;; *) return 1 ;; esac
     [ -n "$wid" ] && [ -n "$js" ] || return 1
     printf '%s' "$js" | jq -e 'type == "object" or type == "null"' >/dev/null 2>&1 || return 1
@@ -3333,15 +3336,11 @@ EOF
     if [ "$k" = snooze ]; then
         # A snooze carries the key of its ledger record: the one it had, or a
         # new one. Clearing it, or a new snooze with a key of its own, takes
-        # the old record out of the ledger.
-        local old
+        # the old record out of the ledger, once the new one is written.
         old=$(jq -r '.snooze.key? // "" | strings' "$f" 2>/dev/null) || old=""
         if [ "$js" != null ]; then
             js=$(printf '%s' "$js" | jq -c --arg k "${old:-$(date -u +%Y%m%dT%H%M%SZ)-$(slug "$srv")-$(slug "$wid")}" \
                      '.key = (.key // $k)') || return 1
-        fi
-        if [ -n "$old" ] && [ "$old" != "$(printf '%s' "$js" | jq -r '.key? // ""' 2>/dev/null)" ]; then
-            rm -f "$LEDGER/$(slug "$old").json" 2>/dev/null
         fi
     fi
     if [ -f "$f" ]; then
@@ -3356,7 +3355,12 @@ EOF
                    server: $srv, pane: $pane, source: $k, ($k): $z}')" | apply
     fi
     jq -e --arg k "$k" --argjson z "$js" '.[$k] == $z' "$f" >/dev/null 2>&1 || return 1
-    [ "$k" != snooze ] || ledger_sync "$f"
+    if [ "$k" = snooze ]; then
+        if [ -n "$old" ] && [ "$old" != "$(printf '%s' "$js" | jq -r '.key? // ""' 2>/dev/null)" ]; then
+            rm -f "$LEDGER/$(slug "$old").json" 2>/dev/null
+        fi
+        ledger_sync "$f"
+    fi
     return 0
 }
 
@@ -3368,33 +3372,61 @@ EOF
 # claims an agent's record: names repeat ("shell"), session ids do not.
 # Prints the record the tab has if it has one. Fails when there is none.
 cmd_recover() {
-    local wid="${1:-}" meta s n srv f sid have all z
+    local wid z f
+    f=$(claim "${1:-}" box) || return 1
+    [ -n "$f" ] || return 1
+    case "$f" in "{"*) printf '%s\n' "$f"; return 0 ;; esac
+    wid=$(tmux display-message -p -t "$1" '#{window_id}' 2>/dev/null) || return 1
+    z=$(jq -c '.snooze' "$f" 2>/dev/null) || return 1
+    [ -n "$z" ] && [ "$z" != null ] || return 1
+    cmd_mark snooze "$wid" "$z" || return 1
+    printf '%s\n' "$z"
+}
+
+# ledger-drop <window id>: a tab leaving the box with no record to clear
+# (woken by --to, by its transcript, or moved out by hand) takes the ledger
+# record it would have claimed with it, or a later tab could claim that.
+cmd_ledger_drop() {
+    local f
+    f=$(claim "${1:-}" any) || return 0
+    case "$f" in "$LEDGER"/*.json) lock || return 0; rm -f "$f" ;; esac
+    return 0
+}
+
+# claim <window id> box|any: the ledger file that is this tab's own (see
+# recover). A tab whose entry still has its record: with "box", that record
+# (as JSON); with "any", nothing, as clearing the record clears its ledger
+# copy. With "box", only for a tab in the box.
+claim() {
+    local wid="${1:-}" where="${2:-box}" meta s n srv f sid have all
     [ -n "$wid" ] || return 1
     meta=$(tmux display-message -p -t "$wid" "#{session_name}$HT#{window_name}$HT#{pid}.#{start_time}$HT#{window_id}" 2>/dev/null | tr '\t' '\037') || return 1
     IFS="$US" read -r s n srv wid <<EOF
 $meta
 EOF
-    [ "$s" = "$BOX" ] && [ -n "$srv" ] || return 1
+    [ -n "$srv" ] || return 1
+    [ "$where" = any ] || [ "$s" = "$BOX" ] || return 1
     f="$PANES/$(slug "$srv")-$(slug "$wid").json"
     have=$(jq -c '.snooze // empty | objects' "$f" 2>/dev/null) || have=""
-    [ -z "$have" ] || { printf '%s\n' "$have"; return 0; }
+    if [ -n "$have" ]; then
+        [ "$where" = any ] && return 1
+        printf '%s' "$have"; return 0
+    fi
     [ -d "$LEDGER" ] || return 1
     sid=$(jq -r '.session_id // ""' "$f" 2>/dev/null) || sid=""
     all=$(entries) || return 1
     set -- "$LEDGER"/*.json
     [ -e "$1" ] || return 1
-    z=$(jq -c -n --argjson all "$all" --arg sid "$sid" --arg n "$n" '
+    jq -r -n --argjson all "$all" --arg sid "$sid" --arg n "$n" '
           ($all | map(.snooze.key? // empty | strings)) as $held
           | [inputs | objects | select(.snooze | type == "object")
-             | select((.key // "") as $k | $held | index([$k]) | not)]
+             | select((.key // "") as $k | $held | index([$k]) | not)
+             | . + {_file: input_filename}]
           | if $sid != "" then map(select(.session_id == $sid)) | sort_by(.snooze.since // 0) | last
             else map(select((.session_id // "") == "" and .name == $n))
                  | if length == 1 then .[0] else null end
             end
-          | .snooze // empty' "$@" 2>/dev/null) || z=""
-    [ -n "$z" ] && [ "$z" != null ] || return 1
-    cmd_mark snooze "$wid" "$z" || return 1
-    printf '%s\n' "$z"
+          | ._file? // empty' "$@" 2>/dev/null
 }
 
 # ledger-gc: a ledger record no entry holds and no tab in the box could claim
@@ -3589,6 +3621,7 @@ case "${1:-}" in
     prune)   shift; cmd_prune "$@" ;;
     snooze)  shift; cmd_mark snooze "$@"; exit $? ;;
     recover) shift; cmd_recover "$@"; exit $? ;;
+    ledger-drop) shift; cmd_ledger_drop "$@" ;;
     ledger-gc) cmd_ledger_gc ;;
     hibernate) shift; cmd_mark hibernate "$@"; exit $? ;;
     hibernate-done) shift; cmd_hibernate_done "$@" ;;
@@ -4471,6 +4504,7 @@ mark() {  # mark <window id> <until>
 
 unmark() {
     tmux set-option -wu -t "$1" @hatter-snooze-until 2>/dev/null
+    tmux set-option -wu -t "$1" @hatter-snooze-lost 2>/dev/null
     tmux set-option -wu -t "$1" window-size 2>/dev/null
     return 0
 }
@@ -4580,7 +4614,8 @@ EOF
     rec=$(record "$wid" "$srv")
     if [ "$s" != "$BOX" ]; then
         # Moved out by hand already: it is back, only the record is left.
-        unmark "$wid"; [ -z "$rec" ] || set_record "$wid" null
+        unmark "$wid"
+        if [ -n "$rec" ]; then set_record "$wid" null; else "$REG" ledger-drop "$wid" >/dev/null 2>&1; fi
         return 0
     fi
     # --to says where, whatever the record says. With no record (#356): the
@@ -4639,6 +4674,7 @@ EOF
     # Unsetting window-size has tmux size it for the session's clients again.
     # Not resize-window: that sets window-size back to manual.
     unmark "$wid"
+    "$REG" ledger-drop "$wid" >/dev/null 2>&1
     set_record "$wid" null
     "$REG" refresh >/dev/null 2>&1
     flag "$wid" "$name"

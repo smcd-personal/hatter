@@ -64,6 +64,7 @@ tmux -L "$k" new-window -d -t '=s:2' -n c
 tmux -L "$k" new-window -d -t '=s:3' -n d
 tmux -L "$k" new-window -d -t '=s:4' -n shell
 tmux -L "$k" new-window -d -t '=s:5' -n shell2
+tmux -L "$k" new-window -d -t '=s:6' -n e
 tmux -L "$k" new-session -d -s u -n u0 -x 120 -y 40
 tmux -L "$k" new-window -d -t '=u:1' -n u1
 export TMUX="$(tmux -L "$k" display-message -p '#{socket_path}'),1,0"
@@ -209,8 +210,30 @@ out=$("$SN" unsnooze "$SH" 2>&1) && fail "unsnooze guessed: $out"
 [[ "$(where "$SH")" == hatter-snooze ]] || fail "a refused tab moved"
 out=$("$SN" unsnooze "$SH" --to u 2>&1) || fail "unsnooze --to failed: $out"
 [[ "$(where "$SH")" == u ]] || fail "--to did not put it in u"
+[[ -z "$(T show-options -wqv -t "$SH" @hatter-snooze-lost)" ]] || fail "the lost mark outlived the wake"
 out=$("$SN" unsnooze "$S2" --to hatter-snooze 2>&1) && fail "--to the box was taken"
-ok "with nothing known, unsnooze refuses and says how; --to puts it there"
+ok "with nothing known, unsnooze refuses and says how; --to puts it there, unmarked"
+
+# Woken by --to while the ledger still has its record: that record goes too,
+# or the next tab of that name to lose its record could take it.
+E=$(wid s e)
+"$SN" snooze -t "$E" 2h >/dev/null || fail "snooze e"
+ekey=$(entry "$E" | jq -r .snooze.key)
+lose "$E"
+"$SN" unsnooze "$E" --to s >/dev/null 2>&1 || fail "unsnooze e --to s"
+[[ "$(where "$E")" == s ]] || fail "e not back in s"
+[[ ! -e "$L/$(slug "$ekey").json" ]] || fail "--to left e's ledger record behind"
+# ...and moved out by hand, the same.
+"$SN" snooze -t "$E" 2h >/dev/null || fail "snooze e again"
+ekey=$(entry "$E" | jq -r .snooze.key)
+lose "$E"
+T move-window -d -s "$E" -t '=s:'
+# Nothing visits a tab that has neither its record nor a place in the box;
+# ledger-gc drops the copy once its first day is over.
+jq -c '.snooze.since = 1000' "$L/$(slug "$ekey").json" > "$work/x" && mv "$work/x" "$L/$(slug "$ekey").json"
+"$SN" tick 2>/dev/null
+[[ ! -e "$L/$(slug "$ekey").json" ]] || fail "a tab moved out by hand left its ledger record behind"
+ok "a tab leaving the box without its record does not leave its ledger copy for long"
 
 # --- ledger-gc -------------------------------------------------------------------
 # Old and unclaimed: goes. Recent: stays. Claimed by a tab in the box: stays.
