@@ -4,8 +4,9 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Instant;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tauri::menu::{Menu, MenuItem};
@@ -14,6 +15,14 @@ use tauri::{AppHandle, Manager, WindowEvent};
 
 /// The `state --json` schema this app understands (docs/state-json.md).
 const SCHEMA: u64 = 1;
+
+/// How long `hatter state --json` may take. hatter gives each server 30
+/// seconds, but only when `perl` is present, and nothing caps a hang before
+/// it reaches a server.
+const STATE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// The most of hatter's stderr shown to the page.
+const STDERR_MAX: usize = 400;
 
 /// Where hatter and its tools usually live. An app started from Finder gets
 /// a PATH of only the system directories, which has none of these.
@@ -29,16 +38,18 @@ fn extra_dirs() -> Vec<PathBuf> {
 
 /// The PATH to search and to give hatter: this process's PATH, then any of
 /// `extra` it lacks. hatter needs jq, ssh and perl from the same places.
-pub fn child_path(current: Option<OsString>, extra: &[PathBuf]) -> OsString {
+/// Empty and relative entries are dropped: they would be resolved against
+/// whatever directory the app happens to start in.
+pub fn child_path(current: Option<OsString>, extra: &[PathBuf]) -> Result<OsString, String> {
     let mut dirs: Vec<PathBuf> = current
-        .map(|p| std::env::split_paths(&p).collect())
+        .map(|p| std::env::split_paths(&p).filter(|d| d.is_absolute()).collect())
         .unwrap_or_default();
     for d in extra {
         if !dirs.contains(d) {
             dirs.push(d.clone());
         }
     }
-    std::env::join_paths(dirs).unwrap_or_default()
+    std::env::join_paths(dirs).map_err(|e| format!("could not build a PATH for hatter: {e}"))
 }
 
 /// Find the hatter to run: `HATTER_BIN` if set, else the first `hatter` on
@@ -53,6 +64,7 @@ pub fn find_hatter(override_bin: Option<OsString>, path: &OsString) -> Result<Pa
         };
     }
     std::env::split_paths(path)
+        .filter(|d| d.is_absolute())
         .map(|d| d.join("hatter"))
         .find(|p| p.is_file())
         .ok_or_else(|| {
@@ -60,27 +72,67 @@ pub fn find_hatter(override_bin: Option<OsString>, path: &OsString) -> Result<Pa
         })
 }
 
-/// Run `hatter state --json` and return the document.
-pub fn run_state(bin: &Path, path: &OsString) -> Result<Value, String> {
-    let out = Command::new(bin)
+/// Run `hatter state --json` and return the document. A run that takes longer
+/// than `timeout` is killed and reported.
+pub fn run_state(bin: &Path, path: &OsString, timeout: Duration) -> Result<Value, String> {
+    let mut child = Command::new(bin)
         .args(["state", "--json"])
         .env("PATH", path)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("could not run {}: {e}", bin.display()))?;
-    if !out.status.success() {
-        let code = out
-            .status
+    // Read both pipes on their own threads, so a child that fills one pipe
+    // can't stall while this thread waits on the clock.
+    let mut out_pipe = child.stdout.take().expect("stdout is piped");
+    let mut err_pipe = child.stderr.take().expect("stderr is piped");
+    let out_reader = std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = out_pipe.read_to_end(&mut v);
+        v
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = err_pipe.read_to_end(&mut v);
+        v
+    });
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "hatter state --json gave no answer in {}s, so it was stopped",
+                    timeout.as_secs()
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => return Err(format!("lost track of hatter: {e}")),
+        }
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    if !status.success() {
+        let code = status
             .code()
             .map_or("a signal".to_string(), |c| c.to_string());
-        let err = String::from_utf8_lossy(&out.stderr);
+        let err = String::from_utf8_lossy(&stderr);
         let err = err.trim();
+        let err: String = if err.chars().count() > STDERR_MAX {
+            err.chars().take(STDERR_MAX).collect::<String>() + "…"
+        } else {
+            err.to_string()
+        };
         return Err(if err.is_empty() {
             format!("hatter state --json exited with {code}")
         } else {
             format!("hatter state --json exited with {code}: {err}")
         });
     }
-    let doc: Value = serde_json::from_slice(&out.stdout)
+    let doc: Value = serde_json::from_slice(&stdout)
         .map_err(|e| format!("hatter state --json printed something that is not JSON: {e}"))?;
     match doc.get("schema").and_then(Value::as_u64) {
         Some(SCHEMA) => Ok(doc),
@@ -96,10 +148,10 @@ pub fn run_state(bin: &Path, path: &OsString) -> Result<Value, String> {
 #[tauri::command]
 async fn state() -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(|| {
-        let path = child_path(std::env::var_os("PATH"), &extra_dirs());
+        let path = child_path(std::env::var_os("PATH"), &extra_dirs())?;
         let bin = find_hatter(std::env::var_os("HATTER_BIN"), &path)?;
         let start = Instant::now();
-        let doc = run_state(&bin, &path)?;
+        let doc = run_state(&bin, &path, STATE_TIMEOUT)?;
         Ok(json!({ "ms": start.elapsed().as_millis() as u64, "doc": doc }))
     })
     .await
@@ -172,9 +224,11 @@ mod tests {
         let bin = dir.join("hatter");
         std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = child_path(Some(dir.clone().into_os_string()), &[PathBuf::from("/bin")]);
+        let path = child_path(Some(dir.clone().into_os_string()), &[PathBuf::from("/bin")]).unwrap();
         (bin, path)
     }
+
+    const T: Duration = Duration::from_secs(10);
 
     fn fixture() -> String {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -186,7 +240,7 @@ mod tests {
     #[test]
     fn returns_the_document() {
         let (bin, path) = fake_hatter("ok", &format!("cat '{}'", fixture()));
-        let doc = run_state(&bin, &path).unwrap();
+        let doc = run_state(&bin, &path, T).unwrap();
         assert_eq!(doc["schema"], 1);
         assert_eq!(doc["hats"].as_array().unwrap().len(), 2);
     }
@@ -197,27 +251,65 @@ mod tests {
             "args",
             r#"[ "$*" = "state --json" ] || { echo "args: $*" >&2; exit 9; }; echo '{"schema":1,"hats":[]}'"#,
         );
-        assert!(run_state(&bin, &path).is_ok());
+        assert!(run_state(&bin, &path, T).is_ok());
     }
 
     #[test]
     fn reports_a_nonzero_exit_with_its_stderr() {
         let (bin, path) = fake_hatter("fail", "echo 'no config' >&2; exit 3");
-        let err = run_state(&bin, &path).unwrap_err();
+        let err = run_state(&bin, &path, T).unwrap_err();
         assert!(err.contains("exited with 3"), "{err}");
         assert!(err.contains("no config"), "{err}");
     }
 
     #[test]
+    fn stops_a_hatter_that_hangs() {
+        let (bin, path) = fake_hatter("hang", "exec sleep 30");
+        let start = Instant::now();
+        let err = run_state(&bin, &path, Duration::from_millis(300)).unwrap_err();
+        assert!(err.contains("no answer"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn a_quick_hatter_beats_the_clock() {
+        let (bin, path) = fake_hatter("quick", r#"sleep 0.2; echo '{"schema":1,"hats":[]}'"#);
+        assert!(run_state(&bin, &path, Duration::from_secs(5)).is_ok());
+    }
+
+    #[test]
+    fn cuts_long_stderr() {
+        let (bin, path) = fake_hatter(
+            "long",
+            "i=0; while [ $i -lt 500 ]; do printf xxxxxxxxxx >&2; i=$((i+1)); done; exit 1",
+        );
+        let err = run_state(&bin, &path, T).unwrap_err();
+        assert!(err.len() < 600, "{} chars", err.len());
+        assert!(err.ends_with('…'), "{err}");
+    }
+
+    #[test]
+    fn short_stderr_is_whole() {
+        let (bin, path) = fake_hatter("short", "echo 'bad hat' >&2; exit 1");
+        assert!(run_state(&bin, &path, T).unwrap_err().ends_with("bad hat"));
+    }
+
+    #[test]
+    fn hatter_gets_no_stdin() {
+        let (bin, path) = fake_hatter("stdin", r#"if read -r x; then exit 4; fi; echo '{"schema":1,"hats":[]}'"#);
+        assert!(run_state(&bin, &path, T).is_ok());
+    }
+
+    #[test]
     fn reports_output_that_is_not_json() {
         let (bin, path) = fake_hatter("notjson", "echo hello");
-        assert!(run_state(&bin, &path).unwrap_err().contains("not JSON"));
+        assert!(run_state(&bin, &path, T).unwrap_err().contains("not JSON"));
     }
 
     #[test]
     fn refuses_an_unknown_schema() {
         let (bin, path) = fake_hatter("schema", r#"echo '{"schema":2,"hats":[]}'"#);
-        assert!(run_state(&bin, &path).unwrap_err().contains("schema 2"));
+        assert!(run_state(&bin, &path, T).unwrap_err().contains("schema 2"));
     }
 
     #[test]
@@ -244,8 +336,18 @@ mod tests {
     }
 
     #[test]
+    fn empty_and_relative_path_entries_are_skipped() {
+        let (_, path) = fake_hatter("rel", "true");
+        let mut with_junk = OsString::from("::.:bin:");
+        with_junk.push(&path);
+        let p = child_path(Some(with_junk), &[]).unwrap();
+        assert!(std::env::split_paths(&p).all(|d| d.is_absolute()), "{p:?}");
+        assert!(find_hatter(None, &OsString::from(".:bin")).is_err());
+    }
+
+    #[test]
     fn child_path_adds_missing_dirs_once() {
-        let p = child_path(Some("/usr/bin:/opt/homebrew/bin".into()), &extra_dirs());
+        let p = child_path(Some("/usr/bin:/opt/homebrew/bin".into()), &extra_dirs()).unwrap();
         let dirs: Vec<PathBuf> = std::env::split_paths(&p).collect();
         assert_eq!(dirs[0], PathBuf::from("/usr/bin"));
         assert_eq!(dirs.iter().filter(|d| *d == Path::new("/opt/homebrew/bin")).count(), 1);

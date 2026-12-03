@@ -66,6 +66,8 @@ jobs:
           workspaces: gui/src-tauri
       - name: Tests
         run: cargo test --locked
+      - name: Page tests
+        run: node ../tests/refresh.test.js
       - name: Release build
         run: cargo build --release --locked
 

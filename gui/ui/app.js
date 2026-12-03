@@ -32,7 +32,7 @@ function when(epoch) {
 function tabRow(tab) {
   const li = el("li", "tab");
   const a = tab.agent;
-  const st = STATUS[a && a.status] || ["·", "saved", "quiet"];
+  const st = (a && Object.hasOwn(STATUS, a.status)) ? STATUS[a.status] : ["·", a ? a.status : "saved", "quiet"];
   const badge = el("span", "badge " + st[2], st[0] + " " + st[1]);
   li.append(badge);
   li.append(el("span", "title", (tab.pinned ? "📌 " : "") + (tab.title || "(untitled)")));
@@ -104,10 +104,24 @@ function hatBlock(hat) {
 
 const tree = document.getElementById("tree");
 const statusLine = document.getElementById("status");
+
+// One run of hatter at a time. A refresh asked for while one is running
+// waits for it, then runs once more. No runs while the window is hidden:
+// each run reaches every hat over ssh.
 let timer = null;
+let running = false;
+let again = false;
+
+function schedule(ms) {
+  clearTimeout(timer);
+  timer = document.hidden ? null : setTimeout(refresh, ms);
+}
 
 async function refresh() {
   clearTimeout(timer);
+  timer = null;
+  if (running) { again = true; return; }
+  running = true;
   let wait = 5000;
   try {
     const r = await invoke("state");
@@ -121,8 +135,12 @@ async function refresh() {
     statusLine.textContent = "Could not read hatter: " + e;
     wait = 15000;
   }
-  timer = setTimeout(refresh, wait);
+  running = false;
+  if (again) { again = false; refresh(); } else { schedule(wait); }
 }
 
 document.getElementById("refresh").addEventListener("click", refresh);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) { clearTimeout(timer); timer = null; } else { refresh(); }
+});
 refresh();

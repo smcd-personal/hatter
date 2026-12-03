@@ -4,6 +4,8 @@ An early desktop app that shows every hat, group, workspace and tab, and what
 each tab's agent is doing. It is read-only for now. The plan is in
 [#205](https://github.com/smcd-personal/hatter/issues/205).
 
+![The app showing two example hats](gui.png)
+
 ## Build and run
 
 You need Rust (`rustup`) and the Tauri CLI (`cargo install tauri-cli --locked`).
@@ -13,6 +15,7 @@ cd gui/src-tauri
 cargo tauri build --bundles app       # macOS: target/release/bundle/macos/hatter.app
 cargo tauri dev                       # run without bundling
 cargo test                            # the Rust tests
+node ../tests/refresh.test.js         # the page's refresh loop
 ```
 
 The app runs the `hatter` on your machine. It looks on `PATH`, then in
@@ -31,9 +34,12 @@ Each tab's status has a word and a mark as well as a colour. A hat whose server
 does not answer shows its saved layout, marked as possibly out of date, with
 the reason.
 
-A refresh waits at least 5 seconds after the last one ended, and longer when
-hatter is slow: the app spends no more than a fifth of its time running hatter.
-The Refresh button asks at once.
+One run of hatter at a time. The next starts at least 5 seconds after the last
+one ended, and later when hatter is slow: the app spends no more than a fifth
+of its time running hatter. The Refresh button asks at once; pressed during a
+run, it gets one more run when that one ends. A run that takes more than 90
+seconds is stopped and reported. Nothing runs while the window is hidden, and
+showing it refreshes, since each run reaches every hat over ssh.
 
 Closing the window hides it. The tray or menu bar icon shows it again, and its
 menu has Quit.
@@ -47,5 +53,7 @@ menu has Quit.
   runs `hatter` with arguments written there, never text the page sent. Today
   there is one, `state`, which runs `hatter state --json`.
 - Nothing listens on a port, so no other program or web page can drive it.
+- The window is granted none of Tauri's own permissions
+  (`gui/src-tauri/capabilities/default.json`), only the app's commands.
 - The app refuses a state document whose `schema` it does not know, rather than
   drawing a tree it may misread.
