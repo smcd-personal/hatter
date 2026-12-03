@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>hatter</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1c2230"/>
+      <stop offset="1" stop-color="#0d1117"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#f0cd7f"/>
+      <stop offset="1" stop-color="#c99a45"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)"/>
+  <rect x="101.5" y="101.5" width="821" height="821" rx="184.5" fill="none" stroke="#30363d" stroke-width="3"/>
+  <path d="M512 196 L728 676 L296 676 Z" stroke="url(#gold)" stroke-width="20" stroke-linejoin="round" fill="url(#gold)"/>
+  <path d="M325 612 L699 612 L728 676 L296 676 Z" fill="#a87d33"/>
+  <rect x="436" y="448" width="152" height="104" rx="16" fill="#0d1117"/>
+  <path d="M462 486 L494 500 L462 514" stroke="#7ee787" stroke-width="14" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M510 520 L560 520" stroke="#7ee787" stroke-width="14" stroke-linecap="round"/>
+  <rect x="226" y="708" width="572" height="58" rx="29" fill="url(#gold)"/>
+</svg>

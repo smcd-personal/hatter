@@ -1,10 +1,12 @@
-// The live tree from `hatter state --json` (docs/state-json.md), with status
+// The live tree from `hatter state --json` (docs/state-json.md): hats in
+// order of their latest activity, each one opened or closed, with status
 // filters and a jump to any running tab. Every string from the document goes
 // in with textContent, never as HTML: tab titles and prompts are text anyone
 // could have typed.
 "use strict";
 
-const invoke = window.__TAURI__.core.invoke;
+const T = window.__TAURI__;
+const invoke = T.core.invoke;
 
 // Status words and marks come from docs/state-json.md, Agent.status.
 // The mark and the word carry the meaning; colour only repeats it.
@@ -18,17 +20,25 @@ const STATUS = {
   asleep:   ["Z", "asleep", "quiet"],
   shell:    ["$", "shell", "quiet"],
 };
+const NEEDS = ["approval", "question", "waiting"];
 
 // The filters, as `hatter ps --status` has them: "needs" is the three that
 // are waiting on you.
 const FILTERS = [
-  ["needs", "Needs you", ["approval", "question", "waiting"]],
+  ["needs", "Needs you", NEEDS],
   ["working", "Working", ["working"]],
   ["idle", "Idle", ["idle"]],
   ["snoozed", "Snoozed", ["snoozed"]],
   ["asleep", "Asleep", ["asleep"]],
   ["shell", "Shell", ["shell"]],
 ];
+
+// macOS draws the window buttons inside the toolbar; the stylesheet makes room.
+if (/Mac/.test((window.navigator && window.navigator.userAgent) || "")) document.body.classList.add("mac");
+
+// Until the app answers: the defaults in src/settings.rs.
+let settings = { refresh_seconds: 5, theme: "system", sort: "activity", expand: "auto",
+                 filters: [], close_to_tray: true };
 
 function statusOf(tab) {
   return tab.agent && Object.hasOwn(STATUS, tab.agent.status) ? tab.agent.status : null;
@@ -58,36 +68,105 @@ function when(epoch) {
   return epoch ? new Date(epoch * 1000).toLocaleString() : "unknown";
 }
 
+// How long ago, in the words `hatter ps` uses for idle.
+function ago(secs) {
+  if (secs < 60) return "just now";
+  if (secs < 3600) return Math.floor(secs / 60) + "m ago";
+  if (secs < 86400) return Math.floor(secs / 3600) + "h ago";
+  return Math.floor(secs / 86400) + "d ago";
+}
+
+function allTabs(hat) {
+  return hat.groups.flatMap(g => g.workspaces).concat(hat.ungrouped).flatMap(w => w.tabs);
+}
+
+// A hat's latest activity: the newest `active` of its tabs, or null.
+function activity(hat) {
+  let best = null;
+  for (const t of allTabs(hat)) {
+    if (typeof t.active === "number" && (best === null || t.active > best)) best = t.active;
+  }
+  return best;
+}
+
+// Hats newest activity first; hats with none after them; ties by name.
+// "name" keeps the document's order, which is by name.
+function byActivity(hats) {
+  if (settings.sort !== "activity") return hats.slice();
+  const name = (a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  return hats.map(h => [h, activity(h)]).sort(([a, x], [b, y]) => {
+    if (x === y) return name(a, b);
+    if (x === null) return 1;
+    if (y === null) return -1;
+    return y - x;
+  }).map(([h]) => h);
+}
+
+// While the pointer is over the tree the hats keep the order they had, so a
+// refresh can't move another hat under a click. A hat that is new goes after
+// them. Leaving the tree puts them in order again.
+let pointerIn = false;
+let shown = [];
+function ordered(hats) {
+  const fresh = byActivity(hats);
+  if (!pointerIn || !shown.length) return (shown = fresh.map(h => h.name), fresh);
+  const at = n => { const i = shown.indexOf(n); return i < 0 ? shown.length : i; };
+  const kept = fresh.map((h, i) => [h, at(h.name), i]).sort((a, b) => a[1] - b[1] || a[2] - b[2]).map(x => x[0]);
+  shown = kept.map(h => h.name);
+  return kept;
+}
+
+// --- open and closed hats ----------------------------------------------------
+// What the person opened or closed stays that way across refreshes. A hat
+// nobody has touched follows the setting: with "auto", open when it is the
+// only hat.
+const opened = new Map();
+
+function isOpen(hat, count) {
+  if (opened.has(hat.name)) return opened.get(hat.name);
+  if (settings.expand === "all") return true;
+  if (settings.expand === "none") return false;
+  return count === 1;
+}
+
+function statusPill(s, words, cls) {
+  const p = el("span", "pill " + cls);
+  p.append(el("span", "mark", s), el("span", null, words));
+  return p;
+}
+
 function tabRow(hat, ws, tab) {
   const li = el("li", "tab");
   const a = tab.agent;
   const s = statusOf(tab);
   const st = s ? STATUS[s] : ["·", a ? a.status : "saved", "quiet"];
-  li.append(el("span", "badge " + st[2], st[0] + " " + st[1]));
-  const title = (tab.pinned ? "📌 " : "") + (tab.title || "(untitled)");
+  li.append(statusPill(st[0], st[1], st[2]));
   const label = (tab.title || "untitled tab") + ", " + st[1] + (tab.pinned ? ", pinned" : "") +
     ", in " + ws.name + " on " + hat.name;
+  const name = el("span", "tab-name");
   if (canGo(hat, tab)) {
-    const b = el("button", "go title", title);
+    const b = el("button", "go nav title", tab.title || "(untitled)");
     b.type = "button";
     b.dataset.key = hat.name + "|" + tab.window_id;
     b.dataset.hat = hat.name;
     b.dataset.window = tab.window_id;
     b.dataset.title = tab.title || "untitled tab";
     b.setAttribute("aria-label", "Go to " + label);
-    li.append(b);
+    name.append(b);
   } else {
     // A list item has a role, so a screen reader reads its label.
     li.setAttribute("aria-label", label);
-    li.append(el("span", "title", title));
+    name.append(el("span", "title", tab.title || "(untitled)"));
   }
+  if (tab.pinned) name.append(el("span", "tag", "pinned"));
+  li.append(name);
   const bits = [];
   if (tab.snoozed) bits.push("wakes " + when(tab.snoozed.until));
   if (tab.hibernated) bits.push("hibernated since " + when(tab.hibernated.since));
   if (a && a.model !== "-") bits.push(a.model);
   if (a && a.ctx !== "-") bits.push(a.ctx + " ctx");
   if (a && a.idle !== "-") bits.push("idle " + a.idle);
-  if (bits.length) li.append(el("span", "meta", bits.join(" · ")));
+  li.append(el("span", "meta", bits.join(" · ")));
   if (a && a.last_prompt && a.last_prompt !== "-") li.append(el("div", "prompt", a.last_prompt));
   return li;
 }
@@ -124,40 +203,63 @@ function groupBlock(hat, name, workspaces, color, on) {
   return sec;
 }
 
-function allTabs(hat) {
-  return hat.groups.flatMap(g => g.workspaces).concat(hat.ungrouped).flatMap(w => w.tabs);
+// What a closed hat says about itself: what needs you, what is working, and
+// how many tabs there are, so a closed hat is still worth reading.
+function summary(hat) {
+  const tabs = allTabs(hat);
+  const count = ss => tabs.filter(t => ss.includes(statusOf(t))).length;
+  const out = el("span", "summary");
+  const needs = count(NEEDS);
+  const working = count(["working"]);
+  if (needs) out.append(statusPill("!", needs + " need" + (needs === 1 ? "s" : "") + " you", "attn"));
+  if (working) out.append(statusPill("…", working + " working", "work"));
+  out.append(el("span", "count", tabs.length + (tabs.length === 1 ? " tab" : " tabs")));
+  return out;
 }
 
-function hatBlock(hat, on) {
-  const sec = el("section", "hat" + (hat.live ? "" : " stale"));
+function hatBlock(hat, on, open, now) {
+  const sec = el("section", "hat" + (hat.live ? "" : " stale") + (open ? " open" : ""));
   sec.setAttribute("aria-label", "hat " + hat.name);
   if (hat.color) sec.style.setProperty("--hat-color", hat.color);
-  const h = el("h2");
-  h.append(el("span", "hat-name", hat.name));
-  h.append(el("span", "badge " + (hat.reachable ? "ok" : "attn"),
-    hat.reachable ? "✓ reachable" : "✗ unreachable"));
-  const needs = allTabs(hat).filter(t => ["approval", "question", "waiting"].includes(statusOf(t))).length;
-  if (needs) h.append(el("span", "badge attn", "! " + needs + " need" + (needs === 1 ? "s" : "") + " you"));
-  sec.append(h);
-  if (hat.ssh) sec.append(el("p", "meta", hat.ssh));
+  const head = el("h2", "hat-head");
+  const toggle = el("button", "hat-toggle nav");
+  toggle.type = "button";
+  toggle.dataset.key = "hat|" + hat.name;
+  toggle.dataset.hat = hat.name;
+  toggle.setAttribute("aria-expanded", open ? "true" : "false");
+  toggle.append(el("span", "chevron"), el("span", "dot"));
+  const who = el("span", "who");
+  who.append(el("span", "hat-name", hat.name));
+  if (hat.ssh) who.append(el("span", "hat-ssh", hat.ssh));
+  toggle.append(who);
+  toggle.append(summary(hat));
+  if (!hat.reachable) toggle.append(statusPill("✗", "unreachable", "attn"));
+  const last = activity(hat);
+  toggle.append(el("span", "ago", last === null ? "no activity" : "active " + ago(Math.max(0, now - last))));
+  head.append(toggle);
+  sec.append(head);
+  if (!open) return sec;
+  const body = el("div", "hat-body");
   if (!hat.live) {
-    sec.append(el("p", "note",
+    body.append(el("p", "note warn",
       "Showing the saved layout" + (hat.why ? " (" + hat.why + ")" : "") + ". It may be out of date."));
   }
   const blocks = hat.groups.map(g => groupBlock(hat, g.name, g.workspaces, g.color, on))
     .concat([groupBlock(hat, "Not in a group", hat.ungrouped, null, on)])
     .filter(Boolean);
-  if (!blocks.length) sec.append(el("p", "note", on.size ? "No tabs match the filters." : "No workspaces."));
-  blocks.forEach(b => sec.append(b));
+  if (!blocks.length) body.append(el("p", "note", on.size ? "No tabs match the filters." : "No workspaces."));
+  blocks.forEach(b => body.append(b));
+  sec.append(body);
   return sec;
 }
 
 // --- filters ------------------------------------------------------------------
 const on = new Set();
 const counts = {};
+const boxes = {};
 const filterBox = document.getElementById("filters");
 FILTERS.forEach(([key, name]) => {
-  const label = el("label", "filter");
+  const label = el("label", "chip");
   const box = el("input");
   box.type = "checkbox";
   box.value = key;
@@ -165,15 +267,24 @@ FILTERS.forEach(([key, name]) => {
     if (box.checked) on.add(key); else on.delete(key);
     render();
   });
+  boxes[key] = box;
   counts[key] = el("span", "count");
-  label.append(box, " " + name + " ", counts[key]);
+  label.append(box, el("span", null, name), counts[key]);
   filterBox.append(label);
 });
+
+function setFilters(keys) {
+  on.clear();
+  FILTERS.forEach(([key]) => {
+    boxes[key].checked = keys.includes(key);
+    if (boxes[key].checked) on.add(key);
+  });
+}
 
 function updateCounts(doc) {
   const tabs = doc.hats.flatMap(allTabs);
   FILTERS.forEach(([key, , ss]) => {
-    counts[key].textContent = "(" + tabs.filter(t => ss.includes(statusOf(t))).length + ")";
+    counts[key].textContent = String(tabs.filter(t => ss.includes(statusOf(t))).length);
   });
 }
 
@@ -183,42 +294,71 @@ const statusLine = document.getElementById("status");
 const updated = document.getElementById("updated");
 let doc = null;
 
+const navs = () => [...tree.querySelectorAll("button.nav")];
+
 function render() {
   if (!doc) return;
-  const before = [...tree.querySelectorAll("button.go")];
+  const before = navs();
   const active = document.activeElement;
   const at = before.indexOf(active);
   const focused = at >= 0 ? active.dataset.key : undefined;
   if (!doc.hats.length) {
     tree.replaceChildren(el("p", "note", "No hats are configured."));
   } else {
-    tree.replaceChildren(...doc.hats.map(h => hatBlock(h, on)));
+    const n = doc.hats.length;
+    const now = doc.generated || Math.floor(Date.now() / 1000);
+    tree.replaceChildren(...ordered(doc.hats).map(h => hatBlock(h, on, isOpen(h, n), now)));
   }
   if (focused === undefined) return;
-  // The same tab if it is still there; else the one now in its place, or the
-  // last; else the tree itself, so focus is never dropped on the page.
-  const now = [...tree.querySelectorAll("button.go")];
+  // The same control if it is still there; else the one now in its place,
+  // or the last; else the tree itself, so focus is never dropped.
+  const now = navs();
   const next = now.find(b => b.dataset.key === focused) || now[Math.min(at, now.length - 1)];
   if (next) next.focus({ preventScroll: true }); else tree.focus({ preventScroll: true });
 }
 
-// Up and down move between tabs that can be gone to; Home and End go to the
-// first and last.
+tree.addEventListener("mouseenter", () => { pointerIn = true; });
+tree.addEventListener("mouseleave", () => { pointerIn = false; render(); });
+
+function toggleHat(name, open) {
+  opened.set(name, open);
+  render();
+}
+
+// Up and down move between hats and the tabs that can be gone to; Home and
+// End go to the first and last. On a hat, Right opens it and Left closes it,
+// as in a tree; on a tab, Left goes up to its hat.
 tree.addEventListener("keydown", e => {
-  if (!e.target.classList || !e.target.classList.contains("go")) return;
-  const all = [...tree.querySelectorAll("button.go")];
-  const i = all.indexOf(e.target);
+  const t = e.target;
+  if (!t.classList || !t.classList.contains("nav")) return;
+  const all = navs();
+  const i = all.indexOf(t);
   let j = null;
   if (e.key === "ArrowDown") j = Math.min(i + 1, all.length - 1);
   else if (e.key === "ArrowUp") j = Math.max(i - 1, 0);
   else if (e.key === "Home") j = 0;
   else if (e.key === "End") j = all.length - 1;
+  else if (t.classList.contains("hat-toggle") && (e.key === "ArrowRight" || e.key === "ArrowLeft")) {
+    e.preventDefault();
+    const want = e.key === "ArrowRight";
+    if ((t.getAttribute("aria-expanded") === "true") !== want) toggleHat(t.dataset.hat, want);
+    return;
+  } else if (e.key === "ArrowLeft") {
+    const h = all.find(b => b.dataset.key === "hat|" + t.dataset.hat);
+    if (h) { e.preventDefault(); h.focus(); }
+    return;
+  }
   if (j === null) return;
   e.preventDefault();
   all[j].focus();
 });
 
 tree.addEventListener("click", async e => {
+  const h = e.target.closest && e.target.closest("button.hat-toggle");
+  if (h) {
+    toggleHat(h.dataset.hat, h.getAttribute("aria-expanded") !== "true");
+    return;
+  }
   const b = e.target.closest && e.target.closest("button.go");
   if (!b) return;
   const name = b.dataset.title + " on " + b.dataset.hat;
@@ -240,10 +380,17 @@ let timer = null;
 let running = false;
 let again = false;
 let readFailed = false;   // the status line holds a failure to read hatter
+let lastMs = 0;
 
 function schedule(ms) {
   clearTimeout(timer);
   timer = document.hidden ? null : setTimeout(refresh, ms);
+}
+
+// The wait after a run: the setting, and never less than five times what
+// hatter took, so the app spends no more than a fifth of its time on it.
+function nextWait() {
+  return Math.max(settings.refresh_seconds * 1000, lastMs * 5);
 }
 
 async function refresh() {
@@ -251,29 +398,57 @@ async function refresh() {
   timer = null;
   if (running) { again = true; return; }
   running = true;
-  let wait = 5000;
+  let wait;
   try {
     const r = await invoke("state");
     doc = r.doc;
+    lastMs = r.ms;
     updateCounts(doc);
     render();
     updated.textContent = "Updated " + new Date().toLocaleTimeString() +
       " · hatter took " + (r.ms / 1000).toFixed(1) + "s";
     // A read that works again clears its old error, and nothing else.
     if (readFailed) { statusLine.textContent = ""; readFailed = false; }
-    // Never spend more than a fifth of the time running hatter.
-    wait = Math.max(5000, r.ms * 5);
+    wait = nextWait();
   } catch (e) {
     statusLine.textContent = "Could not read hatter: " + e;
     readFailed = true;
-    wait = 15000;
+    wait = Math.max(15000, nextWait());
   }
   running = false;
   if (again) { again = false; refresh(); } else { schedule(wait); }
+}
+
+function applySettings(s) {
+  const changed = s.refresh_seconds !== settings.refresh_seconds;
+  settings = s;
+  render();
+  if (changed && !running && timer !== null) schedule(nextWait());
 }
 
 document.getElementById("refresh").addEventListener("click", refresh);
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) { clearTimeout(timer); timer = null; } else { refresh(); }
 });
-refresh();
+
+// The settings dialog in this window; the Settings window has the same form.
+const dialog = document.getElementById("settings-dialog");
+document.getElementById("open-settings").addEventListener("click", () => {
+  if (dialog.showModal) dialog.showModal();
+});
+document.getElementById("close-settings").addEventListener("click", () => {
+  if (dialog.close) dialog.close();
+});
+
+if (T.event) {
+  T.event.listen("settings", e => applySettings(e.payload));
+  T.event.listen("refresh", () => refresh());
+}
+
+// Settings first, so the first tree is drawn with them; a failure to read
+// them leaves the defaults.
+invoke("get_settings").then(r => {
+  settings = r.settings;
+  setFilters(settings.filters);
+  if (r.problem) statusLine.textContent = r.problem;
+}, () => {}).then(refresh);

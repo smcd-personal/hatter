@@ -151,6 +151,10 @@ want "$a | .tabs[2] | [.index, .window_id, .snoozed.until, .agent.status] | map(
 want "$a | .tabs[3] | [.index, .window_id, .hibernated.since, .agent.status, .agent.session_id] | map(tostring) | join(\" \")" \
     "null null 1767000000 asleep s7"
 
+# active: the epoch of the agent's last message (#362); null for a shell tab
+# and for a saved one.
+want "$a | [.tabs[].active] | map(tostring) | join(\" \")" "$((NOW - 7100)) null $((NOW - 9000)) $((NOW - 90000))"
+
 # dev-b is recorded in Unassigned and in Spare: it is listed once, in the
 # last, as ps has it.
 want "$dev | [.groups[] | \"\(.key):\([.workspaces[].name] | join(\",\"))\"] | join(\" \")" \
@@ -184,7 +188,7 @@ done
 ops='.hats[] | select(.name == "ops")'
 want "$ops | [.reachable, .live, .why] | map(tostring) | join(\" \")" "false false connection refused"
 want "$ops | .groups[0].workspaces[0] | [.name, .running, .mirrored, .clients] | map(tostring) | join(\" \")" "ops-x null null null"
-want "$ops | [.groups[0].workspaces[0].tabs[] | \"\(.title):\(.pinned):\(.agent)\"] | join(\" \")" "build:true:null logs:false:null"
+want "$ops | [.groups[0].workspaces[0].tabs[] | \"\(.title):\(.pinned):\(.agent):\(.active)\"] | join(\" \")" "build:true:null:null logs:false:null:null"
 want "$ops | .ungrouped | length" 0
 
 slow='.hats[] | select(.name == "slow")'

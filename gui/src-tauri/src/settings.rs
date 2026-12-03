@@ -1,0 +1,243 @@
+//! The app's settings: what they are, which values each may take, and the
+//! file they are kept in. The page sends a whole settings object; nothing in
+//! it is used until every field has been checked here. See docs/gui.md.
+
+use std::path::Path;
+
+use serde_json::{json, Map, Value};
+
+/// The filters a setting may turn on at start. The same keys as the page's
+/// "Show only" boxes (gui/ui/app.js, FILTERS).
+pub const FILTER_KEYS: &[&str] = &["needs", "working", "idle", "snoozed", "asleep", "shell"];
+
+pub const THEMES: &[&str] = &["system", "light", "dark"];
+pub const SORTS: &[&str] = &["activity", "name"];
+pub const EXPANDS: &[&str] = &["auto", "all", "none"];
+
+/// The shortest and longest wait between refreshes, in seconds. The page
+/// still waits longer when hatter is slow.
+pub const REFRESH_MIN: u64 = 5;
+pub const REFRESH_MAX: u64 = 600;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub refresh_seconds: u64,
+    pub theme: String,
+    pub sort: String,
+    pub expand: String,
+    pub filters: Vec<String>,
+    pub close_to_tray: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            refresh_seconds: REFRESH_MIN,
+            theme: "system".into(),
+            sort: "activity".into(),
+            expand: "auto".into(),
+            filters: Vec::new(),
+            close_to_tray: true,
+        }
+    }
+}
+
+impl Settings {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "refresh_seconds": self.refresh_seconds,
+            "theme": self.theme,
+            "sort": self.sort,
+            "expand": self.expand,
+            "filters": self.filters,
+            "close_to_tray": self.close_to_tray,
+        })
+    }
+}
+
+fn one_of(m: &Map<String, Value>, key: &str, allowed: &[&str], into: &mut String) -> Result<(), String> {
+    match m.get(key) {
+        None => Ok(()),
+        Some(Value::String(s)) if allowed.contains(&s.as_str()) => {
+            *into = s.clone();
+            Ok(())
+        }
+        Some(v) => Err(format!("{key} must be one of {}, not {v}", allowed.join(", "))),
+    }
+}
+
+/// Check a settings object from the page or the file. Every key must be
+/// known and every value allowed; a key left out keeps its default. Nothing
+/// is half-applied: any bad field refuses the whole object.
+pub fn parse(v: &Value) -> Result<Settings, String> {
+    let m = v.as_object().ok_or("settings must be an object")?;
+    let known = [
+        "refresh_seconds",
+        "theme",
+        "sort",
+        "expand",
+        "filters",
+        "close_to_tray",
+    ];
+    if let Some(k) = m.keys().find(|k| !known.contains(&k.as_str())) {
+        return Err(format!("unknown setting: {k:?}"));
+    }
+    let mut s = Settings::default();
+    if let Some(r) = m.get("refresh_seconds") {
+        match r.as_u64() {
+            Some(n) if (REFRESH_MIN..=REFRESH_MAX).contains(&n) => s.refresh_seconds = n,
+            _ => {
+                return Err(format!(
+                    "refresh_seconds must be a whole number from {REFRESH_MIN} to {REFRESH_MAX}, not {r}"
+                ))
+            }
+        }
+    }
+    one_of(m, "theme", THEMES, &mut s.theme)?;
+    one_of(m, "sort", SORTS, &mut s.sort)?;
+    one_of(m, "expand", EXPANDS, &mut s.expand)?;
+    if let Some(f) = m.get("filters") {
+        let arr = f.as_array().ok_or("filters must be a list")?;
+        for x in arr {
+            match x.as_str() {
+                Some(k) if FILTER_KEYS.contains(&k) => {
+                    if !s.filters.iter().any(|y| y == k) {
+                        s.filters.push(k.to_string());
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "filters may hold only {}, not {x}",
+                        FILTER_KEYS.join(", ")
+                    ))
+                }
+            }
+        }
+    }
+    if let Some(c) = m.get("close_to_tray") {
+        s.close_to_tray = c.as_bool().ok_or("close_to_tray must be true or false")?;
+    }
+    Ok(s)
+}
+
+/// Read the settings file. A missing file is the defaults. A file that is not
+/// valid is also the defaults, with the reason, so one bad edit by hand
+/// can't stop the app from starting.
+pub fn load(file: &Path) -> (Settings, Option<String>) {
+    let text = match std::fs::read_to_string(file) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Settings::default(), None),
+        Err(e) => return (Settings::default(), Some(format!("could not read settings: {e}"))),
+    };
+    match serde_json::from_str::<Value>(&text)
+        .map_err(|e| e.to_string())
+        .and_then(|v| parse(&v))
+    {
+        Ok(s) => (s, None),
+        Err(e) => (
+            Settings::default(),
+            Some(format!("settings file ignored, using defaults: {e}")),
+        ),
+    }
+}
+
+/// Write the settings file whole: to a temporary file beside it, then a
+/// rename, so a crash mid-write leaves the old file and never half a new one.
+pub fn save(file: &Path, s: &Settings) -> Result<(), String> {
+    let dir = file.parent().ok_or("the settings file has no directory")?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("could not make {}: {e}", dir.display()))?;
+    let tmp = file.with_extension("json.tmp");
+    let text = serde_json::to_string_pretty(&s.to_json()).expect("settings serialise");
+    std::fs::write(&tmp, text + "\n").map_err(|e| format!("could not write settings: {e}"))?;
+    std::fs::rename(&tmp, file).map_err(|e| format!("could not save settings: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_object_is_the_defaults() {
+        assert_eq!(parse(&json!({})).unwrap(), Settings::default());
+    }
+
+    #[test]
+    fn a_full_object_is_taken_whole() {
+        let s = parse(&json!({
+            "refresh_seconds": 30, "theme": "dark", "sort": "name", "expand": "all",
+            "filters": ["needs", "working", "needs"], "close_to_tray": false
+        }))
+        .unwrap();
+        assert_eq!(s.refresh_seconds, 30);
+        assert_eq!(s.theme, "dark");
+        assert_eq!(s.sort, "name");
+        assert_eq!(s.expand, "all");
+        assert_eq!(s.filters, vec!["needs", "working"], "a repeat is kept once");
+        assert!(!s.close_to_tray);
+        assert_eq!(parse(&s.to_json()).unwrap(), s, "to_json reads back the same");
+    }
+
+    #[test]
+    fn an_unknown_key_is_refused() {
+        let e = parse(&json!({"hatter_bin": "/tmp/x"})).unwrap_err();
+        assert!(e.contains("unknown setting"), "{e}");
+    }
+
+    #[test]
+    fn bad_values_are_refused() {
+        for bad in [
+            json!({"refresh_seconds": 4}),
+            json!({"refresh_seconds": 601}),
+            json!({"refresh_seconds": 7.5}),
+            json!({"refresh_seconds": "10"}),
+            json!({"theme": "blue"}),
+            json!({"sort": 1}),
+            json!({"expand": "some"}),
+            json!({"filters": "needs"}),
+            json!({"filters": ["needs", "bogus"]}),
+            json!({"close_to_tray": "yes"}),
+            json!([]),
+        ] {
+            assert!(parse(&bad).is_err(), "{bad} was taken");
+        }
+    }
+
+    #[test]
+    fn the_limits_themselves_are_allowed() {
+        assert_eq!(parse(&json!({"refresh_seconds": 5})).unwrap().refresh_seconds, 5);
+        assert_eq!(parse(&json!({"refresh_seconds": 600})).unwrap().refresh_seconds, 600);
+    }
+
+    fn dir(test: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("hatter-gui-settings-{}-{test}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn save_then_load_round_trips() {
+        let f = dir("round").join("settings.json");
+        let s = Settings { theme: "light".into(), filters: vec!["idle".into()], ..Settings::default() };
+        save(&f, &s).unwrap();
+        assert_eq!(load(&f), (s, None));
+        assert!(!f.with_extension("json.tmp").exists(), "the temporary file is gone");
+    }
+
+    #[test]
+    fn a_missing_file_is_the_defaults_quietly() {
+        assert_eq!(load(&dir("missing").join("settings.json")), (Settings::default(), None));
+    }
+
+    #[test]
+    fn a_bad_file_is_the_defaults_with_a_reason() {
+        let d = dir("bad");
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("settings.json");
+        std::fs::write(&f, "{\"theme\": \"plaid\"}").unwrap();
+        let (s, why) = load(&f);
+        assert_eq!(s, Settings::default());
+        assert!(why.unwrap().contains("theme"));
+        std::fs::write(&f, "not json").unwrap();
+        assert!(load(&f).1.is_some());
+    }
+}

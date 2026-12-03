@@ -8,10 +8,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use std::sync::Mutex;
+
 use serde_json::{json, Value};
-use tauri::menu::{Menu, MenuItem};
+use tauri::image::Image;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, Theme, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+
+pub mod settings;
+use settings::Settings;
 
 /// The `state --json` schema this app understands (docs/state-json.md).
 const SCHEMA: u64 = 1;
@@ -235,30 +241,177 @@ async fn goto(hat: String, window: String) -> Result<(), String> {
     .map_err(|e| format!("the goto task failed: {e}"))?
 }
 
+/// The settings in force, and where they are kept.
+struct Prefs {
+    file: PathBuf,
+    now: Mutex<Settings>,
+    /// Why the file was not used at start, if it wasn't.
+    problem: Mutex<Option<String>>,
+}
+
+fn theme_of(s: &Settings) -> Option<Theme> {
+    match s.theme.as_str() {
+        "light" => Some(Theme::Light),
+        "dark" => Some(Theme::Dark),
+        _ => None,
+    }
+}
+
+/// Give every window the theme. The page follows the window's appearance
+/// through `prefers-color-scheme`, so the page has no theme code of its own.
+fn apply_theme(app: &AppHandle, s: &Settings) {
+    for w in app.webview_windows().values() {
+        let _ = w.set_theme(theme_of(s));
+    }
+}
+
+/// The settings, and a problem reading the file if there was one.
+#[tauri::command]
+fn get_settings(prefs: tauri::State<'_, Prefs>) -> Value {
+    let s = prefs.now.lock().expect("settings lock").clone();
+    let problem = prefs.problem.lock().expect("settings lock").clone();
+    json!({ "settings": s.to_json(), "problem": problem })
+}
+
+/// Check, keep and apply a whole settings object, then tell every window.
+#[tauri::command]
+fn set_settings(app: AppHandle, prefs: tauri::State<'_, Prefs>, settings: Value) -> Result<Value, String> {
+    let s = settings::parse(&settings)?;
+    settings::save(&prefs.file, &s)?;
+    *prefs.now.lock().expect("settings lock") = s.clone();
+    // The file now holds good settings, so its old problem is gone.
+    *prefs.problem.lock().expect("settings lock") = None;
+    apply_theme(&app, &s);
+    let _ = app.emit("settings", s.to_json());
+    Ok(s.to_json())
+}
+
+/// The Settings window: opened, or brought forward if it is open. Built on a
+/// thread of its own: building a window from a menu or tray handler, which
+/// runs on the main thread, can deadlock on Windows.
+fn open_settings_window(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("settings") {
+        let _ = w.show();
+        let _ = w.set_focus();
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let theme = theme_of(&app.state::<Prefs>().now.lock().expect("settings lock"));
+        let _ = WebviewWindowBuilder::new(&app, "settings", WebviewUrl::App("settings.html".into()))
+            .title("Settings")
+            .inner_size(560.0, 600.0)
+            .resizable(false)
+            .minimizable(false)
+            .maximizable(false)
+            .theme(theme)
+            .build();
+    });
+}
+
+fn show_main(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
 fn toggle_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         if w.is_visible().unwrap_or(false) {
             let _ = w.hide();
         } else {
-            let _ = w.show();
-            let _ = w.set_focus();
+            show_main(app);
         }
     }
 }
 
+/// The macOS menu bar: the app menu with About and Settings (Command-comma),
+/// Edit for the text fields, View with Refresh, and Window. Windows has no
+/// menu bar; Settings is in the tray menu and on the page.
+#[cfg(target_os = "macos")]
+fn app_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    use tauri::menu::{AboutMetadata, SubmenuBuilder};
+    let about = AboutMetadata {
+        name: Some("hatter".into()),
+        version: Some(app.package_info().version.to_string()),
+        comments: Some("A desktop window onto hatter".into()),
+        icon: app.default_window_icon().cloned(),
+        ..Default::default()
+    };
+    let settings = MenuItem::with_id(app, "settings", "Settings…", true, Some("CmdOrCtrl+,"))?;
+    let refresh = MenuItem::with_id(app, "refresh", "Refresh", true, Some("CmdOrCtrl+R"))?;
+    let app_sub = SubmenuBuilder::new(app, "hatter")
+        .item(&PredefinedMenuItem::about(app, Some("About hatter"), Some(about))?)
+        .separator()
+        .item(&settings)
+        .separator()
+        .services()
+        .separator()
+        .hide()
+        .hide_others()
+        .show_all()
+        .separator()
+        .quit()
+        .build()?;
+    let edit = SubmenuBuilder::new(app, "Edit")
+        .undo()
+        .redo()
+        .separator()
+        .cut()
+        .copy()
+        .paste()
+        .select_all()
+        .build()?;
+    let view = SubmenuBuilder::new(app, "View").item(&refresh).build()?;
+    let window = SubmenuBuilder::new(app, "Window")
+        .minimize()
+        .maximize()
+        .separator()
+        .close_window()
+        .build()?;
+    Menu::with_items(app, &[&app_sub, &edit, &view, &window])
+}
+
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![state, goto])
+        .invoke_handler(tauri::generate_handler![
+            state,
+            goto,
+            get_settings,
+            set_settings
+        ])
         .setup(|app| {
+            let file = app.path().app_config_dir()?.join("settings.json");
+            let (now, problem) = settings::load(&file);
+            apply_theme(app.handle(), &now);
+            app.manage(Prefs { file, now: Mutex::new(now), problem: Mutex::new(problem) });
+
+            #[cfg(target_os = "macos")]
+            {
+                app.set_menu(app_menu(app.handle())?)?;
+                app.on_menu_event(|app, event| match event.id.as_ref() {
+                    "settings" => open_settings_window(app),
+                    "refresh" => {
+                        let _ = app.emit("refresh", ());
+                    }
+                    _ => {}
+                });
+            }
+
             let show = MenuItem::with_id(app, "show", "Show hatter", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &quit])?;
+            let prefs = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
+            let sep = PredefinedMenuItem::separator(app)?;
+            let quit = MenuItem::with_id(app, "quit", "Quit hatter", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show, &prefs, &sep, &quit])?;
             let mut tray = TrayIconBuilder::with_id("main")
                 .tooltip("hatter")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => toggle_main(app),
+                    "show" => show_main(app),
+                    "settings" => open_settings_window(app),
                     "quit" => app.exit(0),
                     _ => {}
                 })
@@ -272,17 +425,36 @@ pub fn run() {
                         toggle_main(tray.app_handle());
                     }
                 });
-            if let Some(icon) = app.default_window_icon() {
+            // macOS draws the menu bar mark as a template, tinted to the bar;
+            // Windows shows the full-colour icon in its tray.
+            if cfg!(target_os = "macos") {
+                tray = tray.icon_templated(Image::from_bytes(include_bytes!("../icons/tray.png"))?);
+            } else if let Some(icon) = app.default_window_icon() {
                 tray = tray.icon(icon.clone());
             }
             tray.build(app)?;
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Closing the window hides it; the tray icon brings it back.
+            // Closing the main window hides it, unless the settings say to
+            // quit; the tray icon brings it back. Other windows just close.
             if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+                if window.label() != "main" {
+                    return;
+                }
+                let to_tray = window
+                    .app_handle()
+                    .state::<Prefs>()
+                    .now
+                    .lock()
+                    .map(|s| s.close_to_tray)
+                    .unwrap_or(true);
+                if to_tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                } else {
+                    window.app_handle().exit(0);
+                }
             }
         })
         .run(tauri::generate_context!())

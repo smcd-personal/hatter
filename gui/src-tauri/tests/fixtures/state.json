@@ -23,7 +23,7 @@
               "mirrored": null,
               "clients": null,
               "tabs": [
-                { "index": null, "window_id": null, "title": "notarize", "pinned": false, "snoozed": null, "hibernated": null, "agent": null }
+                { "index": null, "window_id": null, "title": "notarize", "pinned": false, "snoozed": null, "hibernated": null, "active": null, "agent": null }
               ]
             }
           ]
@@ -61,13 +61,13 @@
               "clients": 1,
               "tabs": [
                 { "index": 0, "window_id": "@1", "title": "server", "pinned": true, "snoozed": null, "hibernated": null,
-                  "agent": { "status": "shell", "model": "-", "ctx": "-", "idle": "-", "age": "-", "cwd": "~/src/webapp", "last_prompt": "-", "session_id": "" } },
+                  "active": null, "agent": { "status": "shell", "model": "-", "ctx": "-", "idle": "-", "age": "-", "cwd": "~/src/webapp", "last_prompt": "-", "session_id": "" } },
                 { "index": 1, "window_id": "@2", "title": "auth refactor", "pinned": false, "snoozed": null, "hibernated": null,
-                  "agent": { "status": "approval", "model": "opus-5.5", "ctx": "142k", "idle": "2m", "age": "3h", "cwd": "~/src/webapp", "last_prompt": "move the session store behind an interface", "session_id": "00000000-0000-0000-0000-000000000001" } },
+                  "active": 1767268680, "agent": { "status": "approval", "model": "opus-5.5", "ctx": "142k", "idle": "2m", "age": "3h", "cwd": "~/src/webapp", "last_prompt": "move the session store behind an interface", "session_id": "00000000-0000-0000-0000-000000000001" } },
                 { "index": 2, "window_id": "@3", "title": "flaky tests", "pinned": false, "snoozed": null, "hibernated": null,
-                  "agent": { "status": "working", "model": "sonnet-5.5", "ctx": "61k", "idle": "0m", "age": "40m", "cwd": "~/src/webapp", "last_prompt": "find why the login test fails one run in ten", "session_id": "00000000-0000-0000-0000-000000000002" } },
+                  "active": 1767268800, "agent": { "status": "working", "model": "sonnet-5.5", "ctx": "61k", "idle": "0m", "age": "40m", "cwd": "~/src/webapp", "last_prompt": "find why the login test fails one run in ten", "session_id": "00000000-0000-0000-0000-000000000002" } },
                 { "index": null, "window_id": "@9", "title": "upgrade deps", "pinned": false, "snoozed": { "until": 1767297600 }, "hibernated": null,
-                  "agent": { "status": "snoozed", "model": "opus-5.5", "ctx": "30k", "idle": "1d", "age": "2d", "cwd": "~/src/webapp", "last_prompt": "-", "session_id": "00000000-0000-0000-0000-000000000003" } }
+                  "active": 1767182400, "agent": { "status": "snoozed", "model": "opus-5.5", "ctx": "30k", "idle": "1d", "age": "2d", "cwd": "~/src/webapp", "last_prompt": "-", "session_id": "00000000-0000-0000-0000-000000000003" } }
               ]
             },
             {
@@ -77,7 +77,7 @@
               "clients": 0,
               "tabs": [
                 { "index": 0, "window_id": "@4", "title": "guide", "pinned": false, "snoozed": null, "hibernated": null,
-                  "agent": { "status": "waiting", "model": "opus-5.5", "ctx": "88k", "idle": "12m", "age": "1h", "cwd": "~/src/docs", "last_prompt": "tighten the install chapter", "session_id": "00000000-0000-0000-0000-000000000004" } }
+                  "active": 1767268080, "agent": { "status": "waiting", "model": "opus-5.5", "ctx": "88k", "idle": "12m", "age": "1h", "cwd": "~/src/docs", "last_prompt": "tighten the install chapter", "session_id": "00000000-0000-0000-0000-000000000004" } }
               ]
             }
           ]
@@ -96,7 +96,7 @@
               "clients": 0,
               "tabs": [
                 { "index": null, "window_id": null, "title": "journal", "pinned": false, "snoozed": null, "hibernated": { "since": 1767200000 },
-                  "agent": { "status": "asleep", "model": "-", "ctx": "-", "idle": "-", "age": "-", "cwd": "~/notes", "last_prompt": "-", "session_id": "" } }
+                  "active": 1767068800, "agent": { "status": "asleep", "model": "-", "ctx": "-", "idle": "-", "age": "-", "cwd": "~/notes", "last_prompt": "-", "session_id": "" } }
               ]
             }
           ]
@@ -110,7 +110,7 @@
           "clients": 0,
           "tabs": [
             { "index": 0, "window_id": "@7", "title": "", "pinned": false, "snoozed": null, "hibernated": null,
-              "agent": { "status": "idle", "model": "haiku-5.5", "ctx": "9k", "idle": "3h", "age": "4h", "cwd": "~", "last_prompt": "-", "session_id": "00000000-0000-0000-0000-000000000005" } }
+              "active": 1767258000, "agent": { "status": "idle", "model": "haiku-5.5", "ctx": "9k", "idle": "3h", "age": "4h", "cwd": "~", "last_prompt": "-", "session_id": "00000000-0000-0000-0000-000000000005" } }
           ]
         }
       ]

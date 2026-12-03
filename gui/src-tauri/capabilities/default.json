@@ -1,7 +1,14 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The main window gets the app's own commands and nothing from Tauri's core.",
-  "windows": ["main"],
-  "permissions": []
+  "description": "The app's windows get its own commands, may listen for its events (settings changed, refresh asked for), and the main window's toolbar may drag the window. Nothing else from Tauri's core.",
+  "windows": [
+    "main",
+    "settings"
+  ],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:window:allow-start-dragging"
+  ]
 }

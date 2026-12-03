@@ -9527,9 +9527,10 @@ def state_tab: {index: (if .status == "asleep" or .status == "snoozed" then null
                           then {until: (.snz | num | if . != null and . >= 1000000000 then . else null end)}
                           else null end),
                 hibernated: (if .st == "asleep" then {since: .since} else null end),
+                active: (if .status == "shell" then null else .last end),
                 agent: ps_agent};
 def saved_tab: {index: null, window_id: null, title: (.name // "" | scrub), pinned: (.pinned // false),
-                snoozed: null, hibernated: null, agent: null};
+                snoozed: null, hibernated: null, active: null, agent: null};
 def live_ws($name; $hat; $rows; $sessions):
     (first($sessions[] | select(.hat == $hat and .ws == $name)) // null) as $s
     | {name: $name, running: ($s != null), mirrored: (($s.control // 0) > 0), clients: ($s.clients // 0),
