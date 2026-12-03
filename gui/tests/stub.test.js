@@ -15,7 +15,21 @@ const fixtures = {
   state: JSON.parse(read("../src-tauri/tests/fixtures/state.json")),
   creds: JSON.parse(read("../src-tauri/tests/fixtures/creds-list.json")),
   creds_status: JSON.parse(read("../src-tauri/tests/fixtures/creds-status.json")),
+  actions: actionTable(),
 };
+
+// docs/gui.md's Actions table, as tools/gui-shot reads it.
+function actionTable() {
+  const doc = read("../../docs/gui.md");
+  const start = doc.indexOf("\n## Actions");
+  assert(start >= 0, "docs/gui.md has an Actions section");
+  let section = doc.slice(start + 1);
+  const end = section.indexOf("\n## ", 1);
+  if (end > 0) section = section.slice(0, end);
+  const out = {};
+  for (const m of section.matchAll(/^\| `([^`]+)` \| `([^`]+)` \|/gm)) out[m[1]] = m[2];
+  return out;
+}
 
 // The commands the app defines: lib.rs's generate_handler! list.
 function appCommands() {
@@ -60,7 +74,7 @@ async function page(search, before = () => {}) {
   // Note each refused command, then pass the refusal on as the app would.
   const invoke = window.__TAURI__.core.invoke;
   window.__TAURI__.core.invoke = (cmd, args) => invoke(cmd, args).catch(e => { rejected.push(cmd); throw e; });
-  for (const f of ["creds.js", "app.js"]) vm.runInContext(read("../ui/" + f), ctx);
+  for (const f of ["creds.js", "actions.js", "app.js"]) vm.runInContext(read("../ui/" + f), ctx);
   const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r)); };
   await settle();
   before(document);
@@ -160,6 +174,31 @@ test("dialog=settings opens the settings dialog; mac=1 makes the window-button r
   let none = 0;
   await page("?mac=0", d => { d.getElementById("settings-dialog").showModal = () => { none++; }; });
   assert.strictEqual(none, 0, "no dialog unless asked");
+});
+
+test("plan_action shows an action's command from the docs table, as the app would", async () => {
+  const inv = bare().window.__TAURI__.core.invoke;
+  assert.strictEqual(await inv("plan_action", { action: "tab.snooze",
+    args: { session: "webapp-api", tab: "1", when: "tomorrow 9am", hat: "dev" } }),
+    "hatter snooze webapp-api 1 'tomorrow 9am' --hat dev");
+  assert.strictEqual(await inv("plan_action", { action: "tab.new", args: { session: "s", hat: "dev" } }),
+    "hatter tab s --hat dev", "an optional hole left out");
+  await assert.rejects(inv("plan_action", { action: "tab.pin", args: { session: "s", hat: "dev" } }), /needs tab/);
+  await assert.rejects(inv("plan_action", { action: "no.such", args: {} }), /no such action/);
+});
+
+test("more= opens a thing's actions, and choose= one of them", async () => {
+  const p = await page("?open=all&more=auth%20refactor&choose=Snooze%E2%80%A6", d => {
+    d.getElementById("action-dialog").showModal = () => {};
+  });
+  assert.deepStrictEqual(p.rejected, []);
+  assert(!p.document.body.textContent.includes("no actions button"), p.document.body.textContent.slice(0, 200));
+  assert.strictEqual(p.document.getElementById("action-title").textContent,
+    "Actions for auth refactor in webapp-api: Snooze");
+  assert(p.document.getElementById("action-body").textContent.includes("hatter snooze webapp-api"),
+    "the command shows, from plan_action");
+  const none = await page("?open=all&more=nothing%20called%20this");
+  assert(none.document.body.textContent.includes("no actions button for nothing called this"));
 });
 
 test("goto and set_settings are recorded, not done", async () => {

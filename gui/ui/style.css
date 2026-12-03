@@ -126,10 +126,11 @@ main#tree { padding: var(--sp-3) var(--sp-4) var(--sp-5); display: grid; gap: va
   box-shadow: var(--shadow); overflow: hidden;
 }
 .hat.stale { border-style: dashed; }
-.hat-head { font-size: inherit; font-weight: inherit; }
+.hat-head { font-size: inherit; font-weight: inherit; display: flex; align-items: center; }
+.hat-head .more { margin-right: var(--sp-3); }
 .hat-toggle {
   display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap;
-  width: 100%; padding: 10px var(--sp-4); text-align: left;
+  flex: 1; min-width: 0; padding: 10px var(--sp-4); text-align: left;
   background: transparent; border: 0; border-radius: 0; cursor: pointer;
 }
 .hat-toggle:hover { background: var(--hover); }
@@ -160,13 +161,13 @@ main#tree { padding: var(--sp-3) var(--sp-4) var(--sp-5); display: grid; gap: va
 
 .tabs { margin-left: 11px; border-left: 1px solid var(--line); }
 .tab {
-  display: grid; grid-template-columns: 9.5em minmax(0, 1fr) auto; align-items: center;
+  display: grid; grid-template-columns: 9.5em minmax(0, 1fr) auto auto; align-items: center;
   column-gap: var(--sp-3); padding: 5px 8px 5px 10px; border-radius: 0 var(--r-sm) var(--r-sm) 0;
 }
 .tab:hover { background: var(--hover); }
 .tab-name { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; }
 .tab .meta { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.prompt { grid-column: 2 / 4; color: var(--muted); font-size: var(--fs-sm);
+.prompt { grid-column: 2 / 5; color: var(--muted); font-size: var(--fs-sm);
           white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .title { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 button.go {
@@ -189,9 +190,9 @@ button.go:hover { color: var(--accent); text-decoration-color: currentColor; }
 .pill.quiet { color: var(--quiet); background: var(--quiet-bg); font-weight: 500; }
 
 @media (max-width: 640px) {
-  .tab { grid-template-columns: minmax(0, 1fr) auto; }
-  .tab .pill { grid-column: 1 / 3; }
-  .prompt { grid-column: 1 / 3; }
+  .tab { grid-template-columns: minmax(0, 1fr) auto auto; }
+  .tab .pill { grid-column: 1 / 4; }
+  .prompt { grid-column: 1 / 4; }
   .ago { min-width: 0; }
 }
 
@@ -261,6 +262,8 @@ select { padding: 3px 6px; border: 1px solid var(--line-2); border-radius: var(-
 .creds-table td, .creds-table tbody th { padding: 8px var(--sp-4); border-top: 1px solid var(--line); vertical-align: middle;
                                         text-align: left; font-weight: inherit; }
 .creds-table td > * + * { margin-left: 6px; }
+/* A note after a pill ("for 2h", "connection refused") stays on one line. */
+.creds-table td > .muted { white-space: nowrap; }
 /* A row's own header (the login, the hat) reads as its first cell, not as a
    column heading. */
 .creds-table tbody th { text-align: left; font-size: var(--fs-md); font-weight: inherit;
@@ -284,3 +287,32 @@ select { padding: 3px 6px; border: 1px solid var(--line-2); border-radius: var(-
 .window .muted, td > .muted { color: var(--muted); font-size: var(--fs-sm); }
 .level { font-size: var(--fs-xs); font-weight: 600; }
 .level.attn { color: var(--attn); } .level.wait { color: var(--wait); }
+
+/* --- actions (#215): the "⋯" buttons and the action dialog --------------------- */
+.more { width: 24px; height: 24px; color: var(--muted); opacity: 0.55; }
+.more .dots { font-size: 16px; line-height: 1; }
+.more:hover, .more:focus-visible, .tab:hover .more, .ws-head:hover .more,
+.group-head:hover .more, .hat-head:hover .more { opacity: 1; }
+.group-head .more, .ws-head .more { width: 20px; height: 20px; }
+.ws-head .more { align-self: center; }
+
+.action-body { padding: var(--sp-3) var(--sp-5) var(--sp-4); overflow-y: auto; display: grid; gap: var(--sp-2); }
+.action-list { display: grid; gap: 6px; }
+.action-choice { justify-self: stretch; text-align: left; height: 32px; }
+.action-field { display: grid; gap: 4px; }
+.action-field input, .action-field select { font: inherit; padding: 5px 8px; border: 1px solid var(--line-2);
+  border-radius: var(--r-sm); background: var(--surface); color: var(--fg); }
+.action-label { font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+pre.command, pre.output { margin: 0; padding: 8px 10px; border-radius: var(--r-sm); background: var(--surface-2);
+  border: 1px solid var(--line); font-family: var(--mono); font-size: var(--fs-sm);
+  white-space: pre-wrap; word-break: break-word; }
+pre.output { max-height: 40vh; overflow: auto; }
+pre.command.refused { color: var(--attn); background: var(--attn-bg); }
+.action-buttons { display: flex; align-items: center; gap: var(--sp-2); margin-top: var(--sp-2); }
+.button.primary { background: var(--accent); border-color: var(--accent); color: var(--surface); }
+.button.primary:hover { filter: brightness(1.08); background: var(--accent); }
+.button.danger { background: var(--attn); border-color: var(--attn); }
+.action-result { margin: 0; font-weight: 600; }
+.action-result.work { color: var(--work); }
+.action-result.attn { color: var(--attn); }
+.creds-actions { display: flex; flex-wrap: wrap; gap: 4px; }

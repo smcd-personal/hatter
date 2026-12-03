@@ -1,9 +1,9 @@
 # The hatter desktop app
 
 An early desktop app that shows every hat, group, workspace and tab, and what
-each tab's agent is doing, and takes you to any running tab. A second view
-shows every agent login and each hat's token state. Other actions are
-[#215](https://github.com/smcd-personal/hatter/issues/215). The plan is in
+each tab's agent is doing, takes you to any running tab, and runs hatter's
+everyday commands on them ([Actions](#actions)). A second view shows every
+agent login and each hat's token state. The plan is in
 [#205](https://github.com/smcd-personal/hatter/issues/205).
 
 ![The app showing two example hats, one open](gui.png)
@@ -21,6 +21,7 @@ node ../tests/page.test.js            # the page: tree, order, filters, keys, re
 node ../tests/settings.test.js        # the settings form
 node ../tests/creds.test.js           # the Credentials tab
 node ../tests/stub.test.js            # the screenshot stub answers every command
+node ../tests/actions.test.js         # the action dialog
 ```
 
 The app runs the `hatter` on your machine. It looks on `PATH`, then in
@@ -107,8 +108,86 @@ and what each hat holds, from [`hatter creds --json`](creds-json.md).
 The logins are read when the tab is shown and on Refresh. The hats are
 checked the first time the tab is shown and on Refresh, every hat at once,
 never on a timer: each check is an ssh to every hat. The tree is not read
-while the Credentials tab shows. Pushing and clearing logins are actions,
-[#215](https://github.com/smcd-personal/hatter/issues/215).
+while the Credentials tab shows. Each hat's ⋯ pushes a login to it or clears
+one from it ([Actions](#actions)); the login goes from this computer to the
+hat over ssh, as `hatter creds push` sends it, and never passes through the
+window.
+
+## Actions
+
+![Snoozing a tab: the wake time, and the command it will run](gui-actions.png)
+
+Each hat, group, workspace and running tab in the tree has a ⋯ button, and
+so does each hat on the Credentials tab. It lists what can be done there.
+Choosing one shows the exact `hatter` command it will run, with any value
+it needs (a name, a wake time) filled in as you type; the button runs it, and
+the dialog then shows its exit status and everything it printed. The tree
+refreshes when the dialog closes. Inside a hat shown from its saved layout
+(its server is unreachable) only the hat's own actions are offered.
+
+The app holds a fixed list of actions, each one `hatter` command with holes
+for the values (`gui/src-tauri/src/actions.rs`). The page sends an action's
+name and its values, never a command. Each value is checked first: it must
+not be empty, start with `-` (hatter would read it as an option), or hold a
+control character; a window id is `@` and digits; an order or agent is one of
+its words. Each goes in as one argument, with no shell. Anything else is
+refused, and hatter is not run. A test checks this table against the list.
+
+| Action | Command | Asks first |
+|---|---|---|
+| `workspace.new` | `hatter new <name> --group <group> --hat <hat>` | |
+| `workspace.move` | `hatter new <session> --group <group> --hat <hat>` | |
+| `workspace.rename` | `hatter rename <session> <name> --hat <hat>` | |
+| `workspace.repair` | `hatter repair <session> --hat <hat>` | |
+| `workspace.remove` | `hatter rm <session> --hat <hat>` | yes |
+| `tab.new` | `hatter tab <session> [name] --hat <hat>` | |
+| `tab.rename` | `hatter tab rename <session> <tab> <name> --hat <hat>` | |
+| `tab.pin` | `hatter tab pin <session> <tab> --hat <hat>` | |
+| `tab.unpin` | `hatter tab unpin <session> <tab> --hat <hat>` | |
+| `tab.snooze` | `hatter snooze <session> <tab> <when> --hat <hat>` | |
+| `tab.unsnooze` | `hatter unsnooze --hat <hat> <window>` | |
+| `tab.hibernate` | `hatter hibernate <session> <tab> --hat <hat>` | |
+| `tab.wake` | `hatter wake <session> <tab> --hat <hat>` | |
+| `group.new` | `hatter group add <group> --hat <hat>` | |
+| `group.rename` | `hatter group rename <group> <name>` | |
+| `hat.restore` | `hatter restore <hat> --order <order>` | |
+| `hat.login` | `hatter login <hat>` | |
+| `creds.push` | `hatter creds push <sel> <hat>` | |
+| `creds.clear` | `hatter creds clear <hat> <agent>` | yes |
+| `sync` | `hatter sync` | |
+
+`<tab>` is the tab's index in its workspace; a hibernated tab, which has
+none, is woken by its name. `[name]` may be left out. Restore works on a whole hat (hatter
+restores a group by restoring its hat). Each hat's Unassigned group is
+hatter's own, so it offers nothing and is never offered as a place to move
+a workspace to (see `hatter help group`).
+
+**Asks first:** the action removes something. The dialog says exactly what
+goes (the session and its hat, or which login and its hat), and the button
+that runs it names it ("Remove dev-atlas"). The app runs it only when the
+request repeats what goes as `confirm` (the session; the hat and the agent),
+and the page adds that only from that button, so a removal can't start from
+any other path in the page by mistake. It is a guard against mistakes, not a
+lock: the page is the app's own.
+
+**Questions hatter asks at a terminal.** hatter runs here with no terminal,
+so none of its questions can wait for an answer. Each one these actions can
+meet is answered another way:
+
+- `restore` asks whether to keep the workspace order cmux shows or put back
+  the saved one: the dialog asks instead and passes `--order current` or
+  `--order stored`. Its follow-up, whether to record a kept order, is the
+  `sync` action.
+- `snooze` to a day or time ("tomorrow 9am") asks for your timezone the
+  first time: without a terminal it stops and says to set one, once, with
+  `hatter tz <zone>` in a terminal. A duration ("2h") needs none.
+- `new` asks for a group, and for an unknown hat's ssh destination: the
+  dialog always passes `--group` and `--hat`, and only offers hats hatter
+  already knows.
+- `group add` asks which hat: the dialog always passes `--hat`.
+
+So no command needed a new flag. Logging in to a hat's Access
+(`hatter login`) may open a browser, as it does from a terminal.
 
 ## Settings
 
@@ -138,14 +217,17 @@ settings and under the filters. Saving from the app writes a good file again.
 `tools/gui-shot --out DIR` draws the page with headless Chrome (or Edge, or
 Chromium; `--browser PATH` picks one) and writes a light and a dark PNG of each
 of these to `DIR`: hats closed, hats open, a filter on, the Credentials tab,
-the settings dialog and the Settings window. `--only NAME` takes just some,
+the settings dialog, the Settings window, a tab's actions and one action's
+form. `--only NAME` takes just some,
 `--scheme light` or `dark` just one look. No window opens and focus never
 moves, so it can run while someone works at the machine.
 
 It needs no app: `gui/shot/stub.js` stands in for it, answering each command
 from the example fixtures in `gui/src-tauri/tests/fixtures`, and the URL picks
 what to show (`?open=all`, `?filters=needs`, `?view=creds`,
-`?dialog=settings`, `?mac=1`). The clock stands at the fixtures' time, the
+`?dialog=settings`, `?more=auth%20refactor&choose=Snooze…` for the ⋯ of
+the thing named and one of its choices, `?mac=1`). An action's command is
+drawn from the Actions table below, as the app would show it. The clock stands at the fixtures' time, the
 toolbar leaves no room for the macOS window buttons unless asked, and a
 command the stub can't answer puts a red banner across the shot. CI runs it on macOS and keeps the shots as the
 `gui-shots` artifact. The pictures in this doc are its light shots.

@@ -45,6 +45,8 @@ class El {
         if (!on && has) set(names().filter(n => n !== c));
         return on;
       },
+      add: c => { if (!names().includes(c)) set(names().concat(c)); },
+      remove: c => set(names().filter(n => n !== c)),
     };
   }
   set textContent(v) { this._text = String(v); this.children = []; }
@@ -56,7 +58,13 @@ class El {
   setAttribute(k, v) { this.attrs[k] = String(v); }
   getAttribute(k) { return this.attrs[k]; }
   addEventListener(t, f) { this.listeners[t] = f; }
-  click() { if (this.listeners.click) this.listeners.click({ target: this, preventDefault() {} }); }
+  // A click bubbles, as in a browser: each element up the tree that listens
+  // hears it, with this one as the target.
+  click() {
+    if (this.disabled) return;
+    const ev = { target: this, preventDefault() {} };
+    for (let e = this; e; e = e.parent) if (e.listeners.click) e.listeners.click(ev);
+  }
   focus() { this.doc.activeElement = this; }
   closest(sel) {
     for (let e = this; e; e = e.parent) if (matches(e, sel)) return e;

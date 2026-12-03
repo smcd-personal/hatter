@@ -36,6 +36,8 @@ SHOTS = {
     "creds": ("index.html", "view=creds", 900, 640),
     "settings-dialog": ("index.html", "dialog=settings", 900, 640),
     "settings-window": ("settings.html", "", 560, 600),
+    "actions": ("index.html", "open=all&more=auth%20refactor", 900, 640),
+    "action-form": ("index.html", "open=all&more=auth%20refactor&choose=Snooze%E2%80%A6", 900, 640),
 }
 
 # Blink's preferred colour scheme: 0 is dark, 1 is light.
@@ -59,6 +61,22 @@ def find_browser(given):
     sys.exit("gui-shot: no Chrome, Edge or Chromium found; give one with --browser")
 
 
+def action_table():
+    """docs/gui.md's Actions table, {name: "hatter ... <hole> [hole]"}: the
+    stub shows an action's command from it, as the app would."""
+    import re
+    with open(os.path.join(ROOT, "docs", "gui.md"), encoding="utf-8") as f:
+        doc = f.read()
+    start = doc.find("\n## Actions")
+    if start < 0:
+        sys.exit("gui-shot: docs/gui.md has no Actions section")
+    section = doc[start + 1:]
+    end = section.find("\n## ", 1)
+    section = section[:end] if end > 0 else section
+    return {m.group(1): m.group(2)
+            for m in re.finditer(r"^\| `([^`]+)` \| `([^`]+)` \|", section, re.M)}
+
+
 def build_page(dest):
     """gui/ui with the stub and the fixtures loaded before the page's own
     scripts. The fixtures go in as a script, since a page opened from a file
@@ -69,6 +87,7 @@ def build_page(dest):
                       ("creds_status", "creds-status.json")):
         with open(os.path.join(FIXTURES, name), encoding="utf-8") as f:
             fixtures[key] = json.load(f)
+    fixtures["actions"] = action_table()
     with open(os.path.join(dest, "shot-fixtures.js"), "w", encoding="utf-8") as f:
         f.write("window.__SHOT_FIXTURES__ = " + json.dumps(fixtures) + ";\n")
     shutil.copy(STUB, os.path.join(dest, "shot-stub.js"))
