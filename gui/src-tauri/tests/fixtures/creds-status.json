@@ -1,0 +1,31 @@
+{
+ "schema": 1,
+ "generated": 1767268800,
+ "hats": [
+  {
+   "name": "dev",
+   "ssh": "alice@dev.example.com",
+   "reachable": true,
+   "why": null,
+   "claude": {
+    "state": "ok",
+    "email": "alice@example.com",
+    "expires_in": 5400,
+    "organization": null
+   },
+   "codex": {
+    "state": "stale",
+    "email": "alice@example.com",
+    "expires_in": -30
+   }
+  },
+  {
+   "name": "build",
+   "ssh": "ci@build.example.com",
+   "reachable": false,
+   "why": "connection refused",
+   "claude": null,
+   "codex": null
+  }
+ ]
+}

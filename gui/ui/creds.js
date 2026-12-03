@@ -67,27 +67,33 @@ window.HatterCreds = (function () {
     fill.style.setProperty("width", Math.max(0, Math.min(100, w.left)) + "%");
     bar.append(fill);
     c.append(bar, el("span", "pct", w.left + "%"));
+    // The level in a word when it is not ok, so the colour is never alone.
+    if (w.state !== "ok") c.append(el("span", "level " + (HEALTH[w.state] || HEALTH.unknown)[2], w.state));
     if (w.resets_in !== null) c.append(el("span", "muted", "resets in " + dur(w.resets_in)));
     return c;
   }
 
   function loginRow(l) {
     const tr = el("tr");
-    const who = el("td", "login");
+    const td = el("td");
+    const who = el("div", "login");
+    td.append(who);
     who.append(el("span", "letter", l.letter));
     const name = el("div", "login-name");
     name.append(el("span", "email", l.email));
     const sub = [l.agent === "codex" ? "Codex (" + l.slot + ")" : "Claude", l.role, l.label].filter(Boolean);
     name.append(el("span", "muted", sub.join(" · ")));
     who.append(name);
-    tr.append(who);
+    tr.append(td);
     const h = el("td");
     h.append(pill(HEALTH[l.health] || HEALTH.unknown));
     if (l.best) h.append(el("span", "tag", "next"));
     if (l.active) h.append(el("span", "tag", "active here"));
     tr.append(h);
-    const w = el("td", "windows");
-    w.append(windowCell("5h", l.windows.five_hour), windowCell("7d", l.windows.seven_day));
+    const w = el("td");
+    const ws = el("div", "windows");
+    ws.append(windowCell("5h", l.windows.five_hour), windowCell("7d", l.windows.seven_day));
+    w.append(ws);
     tr.append(w);
     tr.append(el("td", "muted", l.hats.length ? l.hats.join(", ") : "on no hat"));
     return tr;
@@ -129,7 +135,7 @@ window.HatterCreds = (function () {
 
   function hatRow(h) {
     const tr = el("tr");
-    const name = el("td", "login");
+    const name = el("td");
     const n = el("div", "login-name");
     n.append(el("span", "email", h.name));
     if (h.ssh) n.append(el("span", "muted mono", h.ssh));

@@ -1,7 +1,8 @@
 # The hatter desktop app
 
 An early desktop app that shows every hat, group, workspace and tab, and what
-each tab's agent is doing, and takes you to any running tab. Other actions are
+each tab's agent is doing, and takes you to any running tab. A second view
+shows every agent login and each hat's token state. Other actions are
 [#215](https://github.com/smcd-personal/hatter/issues/215). The plan is in
 [#205](https://github.com/smcd-personal/hatter/issues/205).
 
@@ -18,6 +19,7 @@ cargo tauri dev                       # run without bundling
 cargo test                            # the Rust tests
 node ../tests/page.test.js            # the page: tree, order, filters, keys, refresh
 node ../tests/settings.test.js        # the settings form
+node ../tests/creds.test.js           # the Credentials tab
 ```
 
 The app runs the `hatter` on your machine. It looks on `PATH`, then in
@@ -83,6 +85,30 @@ Closing the window hides it. The tray or menu bar icon shows it again, and its
 menu has Settings and Quit. With Keep hatter in the menu bar (or tray) turned
 off, closing the window quits instead.
 
+## Credentials
+
+![The Credentials tab](gui-creds.png)
+
+The Credentials switch in the toolbar shows every agent login on this computer
+and what each hat holds, from [`hatter creds --json`](creds-json.md).
+
+- **Logins on this computer:** each Claude and Codex login with its letter,
+  its health (the lowest of its usage windows: ok, low, spent or unknown),
+  a bar for what is left of its 5-hour and 7-day windows with the time to
+  each reset, and the hats holding it. "next" marks the one a bare
+  `hatter creds push` would send; "active here" the one in use on this
+  computer.
+- **Hats:** the Claude and Codex login each hat was last given, and its token
+  state on the hat: ok (and for how long), refreshes on next run (expired,
+  but the agent renews it), dead (push it again), no login, or why the hat
+  could not be asked.
+
+The logins are read when the tab is shown and on Refresh. The hats are
+checked the first time the tab is shown and on Refresh, every hat at once,
+never on a timer: each check is an ssh to every hat. The tree is not read
+while the Credentials tab shows. Pushing and clearing logins are actions,
+[#215](https://github.com/smcd-personal/hatter/issues/215).
+
 ## Settings
 
 ![The Settings window](gui-settings.png)
@@ -125,6 +151,9 @@ black version in the menu bar, which it tints to suit the bar.
     does not start with `-` and has no control characters, and a window id
     of `@` and digits. Anything else is refused without running hatter. Each
     is passed as one argument, never through a shell.
+  - `creds` runs `hatter creds list --json` and `creds_status` runs
+    `hatter creds status --json`. Neither takes anything from the page, and
+    neither document holds a token.
   - `get_settings` and `set_settings` read and keep the settings. They run
     nothing. `set_settings` takes a whole settings object and checks every
     field against the table above before it keeps any: an unknown key, a
@@ -136,5 +165,5 @@ black version in the menu bar, which it tints to suit the bar.
   (`gui/src-tauri/capabilities/default.json`): to listen for the app's
   events (settings changed, Refresh from the menu) and to drag the window by
   its toolbar. Everything else is the app's own commands.
-- The app refuses a state document whose `schema` it does not know, rather than
+- The app refuses a state or creds document whose `schema` it does not know, rather than
   drawing a tree it may misread.

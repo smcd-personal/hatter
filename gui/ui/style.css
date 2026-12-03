@@ -231,3 +231,51 @@ dialog::backdrop { background: rgba(10, 12, 16, 0.35); }
 .choice input { margin: 0; accent-color: var(--accent); }
 select { padding: 3px 6px; border: 1px solid var(--line-2); border-radius: var(--r-sm); background: var(--surface); }
 .settings-msg { margin: var(--sp-3) 0 0; min-height: 1.4em; color: var(--muted); font-size: var(--fs-sm); }
+
+/* --- the view switch: Hats and Credentials ---------------------------------- */
+.segmented { display: inline-flex; padding: 2px; gap: 2px; border-radius: var(--r-md);
+             background: var(--surface-2); border: 1px solid var(--line); }
+.segmented button { height: 26px; padding: 0 14px; border: 0; border-radius: 6px; background: transparent;
+                    font-size: var(--fs-sm); font-weight: 500; color: var(--fg-2); cursor: pointer; }
+.segmented button:hover { color: var(--fg); }
+.segmented button[aria-selected="true"] { background: var(--surface); color: var(--fg); box-shadow: var(--shadow); }
+[hidden] { display: none !important; }
+
+/* --- the Credentials tab ------------------------------------------------------ */
+.creds { padding: var(--sp-3) var(--sp-4) var(--sp-5); display: grid; gap: var(--sp-3); }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-lg);
+        box-shadow: var(--shadow); overflow: hidden; }
+.card-head { display: flex; align-items: center; gap: var(--sp-3); padding: 10px var(--sp-4);
+             border-bottom: 1px solid var(--line); }
+.card-head h2 { font-size: var(--fs-lg); }
+.card > .note { padding: 0 var(--sp-4); }
+.button { height: 28px; padding: 0 12px; border: 1px solid var(--line-2); border-radius: var(--r-md);
+          background: var(--surface); cursor: pointer; font-size: var(--fs-sm); font-weight: 500; }
+.button:hover { background: var(--hover); }
+.button:disabled { opacity: 0.6; cursor: default; }
+.mono { font-family: var(--mono); }
+
+.creds-table { width: 100%; border-collapse: collapse; }
+.creds-table th { text-align: left; font-size: var(--fs-xs); font-weight: 600; text-transform: uppercase;
+                  letter-spacing: 0.06em; color: var(--muted); padding: 8px var(--sp-4) 6px; }
+.creds-table td { padding: 8px var(--sp-4); border-top: 1px solid var(--line); vertical-align: middle; }
+.creds-table td > * + * { margin-left: 6px; }
+.creds-table tr:hover td { background: var(--hover); }
+.login { display: flex; align-items: center; gap: var(--sp-3); }
+.letter { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 6px;
+          background: var(--accent-bg); color: var(--accent); font-family: var(--mono); font-weight: 600;
+          font-size: var(--fs-sm); flex: none; }
+.login-name { display: grid; min-width: 0; }
+.login-name .email { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.login-name .muted { font-size: var(--fs-sm); }
+.windows { display: grid; gap: 4px; }
+.window { display: flex; align-items: center; gap: var(--sp-2); font-size: var(--fs-sm); white-space: nowrap; }
+.window-name { width: 2em; color: var(--muted); font-family: var(--mono); }
+.bar { position: relative; width: 90px; height: 6px; border-radius: 3px; background: var(--quiet-bg); overflow: hidden; }
+.bar .fill { position: absolute; inset: 0 auto 0 0; border-radius: 3px; background: currentColor; }
+.bar.work { color: var(--work); } .bar.wait { color: var(--wait); }
+.bar.attn { color: var(--attn); } .bar.quiet { color: var(--quiet); }
+.pct { width: 3em; text-align: right; font-variant-numeric: tabular-nums; }
+.window .muted, td > .muted { color: var(--muted); font-size: var(--fs-sm); }
+.level { font-size: var(--fs-xs); font-weight: 600; }
+.level.attn { color: var(--attn); } .level.wait { color: var(--wait); }

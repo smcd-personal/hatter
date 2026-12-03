@@ -6,12 +6,18 @@
   <link rel="icon" href="logo.svg">
   <link rel="stylesheet" href="style.css">
   <script src="settings.js" defer></script>
+  <script src="creds.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body>
   <header class="toolbar" data-tauri-drag-region>
     <img class="logo" src="logo.svg" alt="" width="26" height="26" data-tauri-drag-region>
     <h1 data-tauri-drag-region>hatter</h1>
+    <span class="spacer" data-tauri-drag-region></span>
+    <div class="segmented" role="tablist" aria-label="View">
+      <button id="tab-hats" type="button" role="tab" aria-selected="true" aria-controls="view-hats">Hats</button>
+      <button id="tab-creds" type="button" role="tab" aria-selected="false" aria-controls="creds" tabindex="-1">Credentials</button>
+    </div>
     <span class="spacer" data-tauri-drag-region></span>
     <span id="updated" class="updated" data-tauri-drag-region></span>
     <button id="refresh" class="icon-button" type="button" aria-label="Refresh" title="Refresh">
@@ -21,16 +27,19 @@
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
     </button>
   </header>
-  <div class="filterbar">
-    <span class="filter-label" aria-hidden="true">Show only</span>
-    <fieldset id="filters">
-      <legend class="visually-hidden">Show only</legend>
-    </fieldset>
+  <div id="view-hats" role="tabpanel" aria-labelledby="tab-hats">
+    <div class="filterbar">
+      <span class="filter-label" aria-hidden="true">Show only</span>
+      <fieldset id="filters">
+        <legend class="visually-hidden">Show only</legend>
+      </fieldset>
+    </div>
+    <p id="status" class="status" role="status" aria-live="polite"></p>
+    <main id="tree" tabindex="-1" aria-label="Hats, groups, workspaces and tabs">
+      <p class="note">Loading…</p>
+    </main>
   </div>
-  <p id="status" class="status" role="status" aria-live="polite"></p>
-  <main id="tree" tabindex="-1" aria-label="Hats, groups, workspaces and tabs">
-    <p class="note">Loading…</p>
-  </main>
+  <section id="creds" class="creds" role="tabpanel" aria-labelledby="tab-creds" hidden></section>
   <dialog id="settings-dialog" aria-labelledby="settings-title">
     <div class="dialog-head">
       <img class="logo" src="logo.svg" alt="" width="22" height="22">

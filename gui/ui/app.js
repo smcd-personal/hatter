@@ -382,9 +382,13 @@ let again = false;
 let readFailed = false;   // the status line holds a failure to read hatter
 let lastMs = 0;
 
+// Which view shows: the hats, or the credentials. The tree is not read
+// while the credentials show, since each read reaches every hat.
+let view = "hats";
+
 function schedule(ms) {
   clearTimeout(timer);
-  timer = document.hidden ? null : setTimeout(refresh, ms);
+  timer = document.hidden || view !== "hats" ? null : setTimeout(refresh, ms);
 }
 
 // The wait after a run: the setting, and never less than five times what
@@ -426,9 +430,46 @@ function applySettings(s) {
   if (changed && !running && timer !== null) schedule(nextWait());
 }
 
-document.getElementById("refresh").addEventListener("click", refresh);
+// Refresh reads whichever view is showing.
+function refreshView() {
+  if (view === "creds") window.HatterCreds.refresh(); else refresh();
+}
+
+const tabs = { hats: document.getElementById("tab-hats"), creds: document.getElementById("tab-creds") };
+const panels = { hats: document.getElementById("view-hats"), creds: document.getElementById("creds") };
+
+function showView(v) {
+  if (v === view) return;
+  view = v;
+  for (const k of Object.keys(tabs)) {
+    tabs[k].setAttribute("aria-selected", k === v ? "true" : "false");
+    tabs[k].tabIndex = k === v ? 0 : -1;
+    panels[k].hidden = k !== v;
+  }
+  if (v === "creds") {
+    clearTimeout(timer); timer = null;
+    window.HatterCreds.show();
+  } else {
+    refresh();
+  }
+}
+
+tabs.hats.addEventListener("click", () => showView("hats"));
+tabs.creds.addEventListener("click", () => showView("creds"));
+// Left and Right move between the two tabs, as a tab list does.
+for (const k of Object.keys(tabs)) {
+  tabs[k].addEventListener("keydown", e => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    e.preventDefault();
+    const other = k === "hats" ? "creds" : "hats";
+    showView(other);
+    tabs[other].focus();
+  });
+}
+
+document.getElementById("refresh").addEventListener("click", refreshView);
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) { clearTimeout(timer); timer = null; } else { refresh(); }
+  if (document.hidden) { clearTimeout(timer); timer = null; } else if (view === "hats") { refresh(); }
 });
 
 // The settings dialog in this window; the Settings window has the same form.
@@ -442,7 +483,7 @@ document.getElementById("close-settings").addEventListener("click", () => {
 
 if (T.event) {
   T.event.listen("settings", e => applySettings(e.payload));
-  T.event.listen("refresh", () => refresh());
+  T.event.listen("refresh", () => refreshView());
 }
 
 // Settings first, so the first tree is drawn with them; a failure to read

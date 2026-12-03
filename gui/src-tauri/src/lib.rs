@@ -162,18 +162,48 @@ pub fn run_hatter(
     Ok(stdout)
 }
 
+/// Run `hatter <args>`, which prints one JSON document, and return it if its
+/// `schema` is the one this app reads.
+pub fn run_doc(
+    bin: &Path,
+    path: &OsString,
+    args: &[&str],
+    schema: u64,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let what = format!("hatter {}", args.join(" "));
+    let stdout = run_hatter(bin, path, args, timeout)?;
+    let doc: Value = serde_json::from_slice(&stdout)
+        .map_err(|e| format!("{what} printed something that is not JSON: {e}"))?;
+    match doc.get("schema").and_then(Value::as_u64) {
+        Some(n) if n == schema => Ok(doc),
+        Some(n) => Err(format!(
+            "{what} is schema {n}; this app reads schema {schema}. Update the app."
+        )),
+        None => Err(format!("{what} has no schema number")),
+    }
+}
+
 /// Run `hatter state --json` and return the document.
 pub fn run_state(bin: &Path, path: &OsString, timeout: Duration) -> Result<Value, String> {
-    let stdout = run_hatter(bin, path, &["state", "--json"], timeout)?;
-    let doc: Value = serde_json::from_slice(&stdout)
-        .map_err(|e| format!("hatter state --json printed something that is not JSON: {e}"))?;
-    match doc.get("schema").and_then(Value::as_u64) {
-        Some(SCHEMA) => Ok(doc),
-        Some(n) => Err(format!(
-            "hatter state --json is schema {n}; this app reads schema {SCHEMA}. Update the app."
-        )),
-        None => Err("hatter state --json has no schema number".to_string()),
-    }
+    run_doc(bin, path, &["state", "--json"], SCHEMA, timeout)
+}
+
+/// The `creds --json` schemas this app reads (docs/creds-json.md).
+const CREDS_SCHEMA: u64 = 1;
+
+/// Reading the logins asks cswap and Codex for usage; Codex is given 15
+/// seconds.
+const CREDS_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// `hatter creds list --json`: the logins on this machine. No tokens.
+pub fn run_creds(bin: &Path, path: &OsString, timeout: Duration) -> Result<Value, String> {
+    run_doc(bin, path, &["creds", "list", "--json"], CREDS_SCHEMA, timeout)
+}
+
+/// `hatter creds status --json`: each hat's token state, every hat at once.
+pub fn run_creds_status(bin: &Path, path: &OsString, timeout: Duration) -> Result<Value, String> {
+    run_doc(bin, path, &["creds", "status", "--json"], CREDS_SCHEMA, timeout)
 }
 
 /// A hat name the page may pass. hatter takes any name for a hat, so this
@@ -228,6 +258,29 @@ async fn state() -> Result<Value, String> {
     })
     .await
     .map_err(|e| format!("the state task failed: {e}"))?
+}
+
+/// The logins, for the Credentials tab.
+#[tauri::command]
+async fn creds() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let (bin, path) = locate()?;
+        run_creds(&bin, &path, CREDS_TIMEOUT)
+    })
+    .await
+    .map_err(|e| format!("the creds task failed: {e}"))?
+}
+
+/// Each hat's token state, for the Credentials tab. Takes as long as the
+/// slowest hat, so it gets the state timeout.
+#[tauri::command]
+async fn creds_status() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let (bin, path) = locate()?;
+        run_creds_status(&bin, &path, STATE_TIMEOUT)
+    })
+    .await
+    .map_err(|e| format!("the creds status task failed: {e}"))?
 }
 
 /// Go to a tab in the client, as `hatter find` would.
@@ -380,7 +433,9 @@ pub fn run() {
             state,
             goto,
             get_settings,
-            set_settings
+            set_settings,
+            creds,
+            creds_status
         ])
         .setup(|app| {
             let file = app.path().app_config_dir()?.join("settings.json");
@@ -591,6 +646,33 @@ mod tests {
             assert!(valid_hat(hat), "{hat:?}");
         }
         assert!(valid_window("@0"));
+    }
+
+    #[test]
+    fn creds_runs_creds_list_json() {
+        let (bin, path) = fake_hatter(
+            "creds",
+            r#"[ "$*" = "creds list --json" ] || { echo "wrong args: $*" >&2; exit 2; }
+echo '{"schema": 1, "logins": [], "hats": []}'"#,
+        );
+        assert_eq!(run_creds(&bin, &path, T).unwrap()["logins"], json!([]));
+    }
+
+    #[test]
+    fn creds_status_runs_creds_status_json() {
+        let (bin, path) = fake_hatter(
+            "creds-status",
+            r#"[ "$*" = "creds status --json" ] || { echo "wrong args: $*" >&2; exit 2; }
+echo '{"schema": 1, "hats": [{"name": "dev"}]}'"#,
+        );
+        assert_eq!(run_creds_status(&bin, &path, T).unwrap()["hats"][0]["name"], "dev");
+    }
+
+    #[test]
+    fn creds_refuses_an_unknown_schema() {
+        let (bin, path) = fake_hatter("creds-schema", r#"echo '{"schema": 2}'"#);
+        let e = run_creds(&bin, &path, T).unwrap_err();
+        assert!(e.contains("hatter creds list --json is schema 2"), "{e}");
     }
 
     #[test]

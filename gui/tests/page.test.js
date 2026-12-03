@@ -34,7 +34,8 @@ async function load(settings = { expand: "all" }) {
         return new Promise((res, rej) => pending.push({ cmd, res, rej }));
       } },
       event: { listen(name, f) { events[name] = f; return Promise.resolve(() => {}); } },
-    } },
+    },
+    HatterCreds: { show() { calls.push(["creds.show"]); }, refresh() { calls.push(["creds.refresh"]); } } },
     document,
     Object, Math, Date, Promise, Set, Map, console, Number, String,
     setTimeout(f, ms) { const id = nextId++; timers.set(id, { f, ms }); return id; },
@@ -383,6 +384,36 @@ test("the menu's Refresh runs hatter", async () => {
   t.answer(fixture); await t.settle();
   t.fire("refresh", null);
   assert.strictEqual(t.states(), 2);
+});
+
+// --- the Credentials view ------------------------------------------------------
+test("the Credentials tab shows its view, stops reading the tree, and Refresh reads it", async () => {
+  const t = await load();
+  t.answer(fixture); await t.settle();
+  assert.strictEqual(t.timers.size, 1);
+  const tab = t.document.getElementById("tab-creds");
+  tab.listeners.click();
+  assert.strictEqual(tab.getAttribute("aria-selected"), "true");
+  assert.strictEqual(t.document.getElementById("tab-hats").getAttribute("aria-selected"), "false");
+  assert.strictEqual(t.document.getElementById("creds").hidden, false);
+  assert.strictEqual(t.document.getElementById("view-hats").hidden, true);
+  assert.strictEqual(t.timers.size, 0, "no tree reads while the credentials show");
+  assert.ok(t.calls.some(c => c[0] === "creds.show"));
+  t.click();
+  t.fire("refresh", null);
+  assert.strictEqual(t.calls.filter(c => c[0] === "creds.refresh").length, 2, "the button and the menu");
+  assert.strictEqual(t.states(), 1, "neither read the tree");
+  t.document.getElementById("tab-hats").listeners.click();
+  assert.strictEqual(t.states(), 2, "back on Hats, the tree is read at once");
+});
+
+test("Left and Right move between the two tabs", async () => {
+  const t = await load();
+  t.answer(fixture); await t.settle();
+  const hats = t.document.getElementById("tab-hats");
+  hats.listeners.keydown({ key: "ArrowRight", preventDefault() {} });
+  assert.strictEqual(t.document.activeElement, t.document.getElementById("tab-creds"));
+  assert.strictEqual(hats.tabIndex, -1);
 });
 
 (async () => {
