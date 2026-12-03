@@ -46,6 +46,29 @@ jobs:
       - name: Python tools compile
         run: python3 -m py_compile tools/*.py
 
+  # The desktop app (docs/gui.md). macOS runs the Rust tests; Windows proves
+  # the app compiles there, though it has no hatter to run yet (#164).
+  gui:
+    name: gui (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: gui/src-tauri
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: gui/src-tauri
+      - name: Tests
+        run: cargo test --locked
+      - name: Release build
+        run: cargo build --release --locked
+
   # The Android client: the real installer inside a real Termux userland,
   # which has no /tmp and a long TMPDIR. The hat it reaches is Termux's own
   # sshd in the same container, and a tmux session stands in for the phone's
