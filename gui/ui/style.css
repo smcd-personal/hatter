@@ -174,7 +174,7 @@ button.go {
   text-decoration: underline; text-decoration-color: transparent; text-underline-offset: 3px;
 }
 button.go:hover { color: var(--accent); text-decoration-color: currentColor; }
-.tag { font-size: var(--fs-xs); color: var(--accent); background: var(--accent-bg);
+.tag { white-space: nowrap; font-size: var(--fs-xs); color: var(--accent); background: var(--accent-bg);
        padding: 0 6px; border-radius: var(--r-pill); }
 
 .pill {
@@ -256,11 +256,15 @@ select { padding: 3px 6px; border: 1px solid var(--line-2); border-radius: var(-
 .mono { font-family: var(--mono); }
 
 .creds-table { width: 100%; border-collapse: collapse; }
-.creds-table th { text-align: left; font-size: var(--fs-xs); font-weight: 600; text-transform: uppercase;
+.creds-table thead th { text-align: left; font-size: var(--fs-xs); font-weight: 600; text-transform: uppercase;
                   letter-spacing: 0.06em; color: var(--muted); padding: 8px var(--sp-4) 6px; }
 .creds-table td, .creds-table tbody th { padding: 8px var(--sp-4); border-top: 1px solid var(--line); vertical-align: middle;
                                         text-align: left; font-weight: inherit; }
 .creds-table td > * + * { margin-left: 6px; }
+/* A row's own header (the login, the hat) reads as its first cell, not as a
+   column heading. */
+.creds-table tbody th { text-align: left; font-size: var(--fs-md); font-weight: inherit;
+                        text-transform: none; letter-spacing: normal; color: var(--fg); }
 .creds-table tbody tr:hover > * { background: var(--hover); }
 .login { display: flex; align-items: center; gap: var(--sp-3); }
 .letter { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 6px;

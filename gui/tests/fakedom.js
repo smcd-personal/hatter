@@ -35,7 +35,17 @@ class El {
   }
   get classList() {
     const names = () => this.className.split(/\s+/).filter(Boolean);
-    return { contains: c => names().includes(c) };
+    const set = l => { this.className = l.join(" "); };
+    return {
+      contains: c => names().includes(c),
+      toggle: (c, on) => {
+        const has = names().includes(c);
+        if (on === undefined) on = !has;
+        if (on && !has) set(names().concat(c));
+        if (!on && has) set(names().filter(n => n !== c));
+        return on;
+      },
+    };
   }
   set textContent(v) { this._text = String(v); this.children = []; }
   get textContent() {
@@ -46,6 +56,7 @@ class El {
   setAttribute(k, v) { this.attrs[k] = String(v); }
   getAttribute(k) { return this.attrs[k]; }
   addEventListener(t, f) { this.listeners[t] = f; }
+  click() { if (this.listeners.click) this.listeners.click({ target: this, preventDefault() {} }); }
   focus() { this.doc.activeElement = this; }
   closest(sel) {
     for (let e = this; e; e = e.parent) if (matches(e, sel)) return e;

@@ -67,7 +67,18 @@ jobs:
       - name: Tests
         run: cargo test --locked
       - name: Page tests
-        run: node ../tests/page.test.js && node ../tests/settings.test.js && node ../tests/creds.test.js
+        run: node ../tests/page.test.js && node ../tests/settings.test.js && node ../tests/creds.test.js && node ../tests/stub.test.js
+      # The page drawn by headless Chrome from the example fixtures, kept as
+      # an artifact so a change to the page comes with pictures (#365).
+      - name: Screenshots
+        if: runner.os == 'macOS'
+        run: python3 ../../tools/gui-shot --out ../../gui-shots
+      - name: Keep the screenshots
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v7
+        with:
+          name: gui-shots
+          path: gui-shots/
       - name: Release build
         run: cargo build --release --locked
 
