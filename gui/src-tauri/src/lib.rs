@@ -170,15 +170,14 @@ pub fn run_state(bin: &Path, path: &OsString, timeout: Duration) -> Result<Value
     }
 }
 
-/// A hat name the page may pass: what state --json gives, and never
-/// something hatter would read as an option.
+/// A hat name the page may pass. hatter takes any name for a hat, so this
+/// only refuses what could do harm as one argument: nothing, an option
+/// (a leading `-`), or control characters.
 pub fn valid_hat(hat: &str) -> bool {
     !hat.is_empty()
-        && hat.len() <= 64
+        && hat.len() <= 256
         && !hat.starts_with('-')
-        && hat
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        && !hat.chars().any(char::is_control)
 }
 
 /// A tmux window id: `@` and digits, as state --json gives it.
@@ -407,7 +406,7 @@ mod tests {
     fn goto_refuses_what_is_not_a_hat_or_window() {
         // A fake that would show it ran: none of these may get that far.
         let (bin, path) = fake_hatter("goto-bad", "exit 0");
-        for hat in ["", "-x", "--all", "a b", "a;b", "é", &"h".repeat(65)] {
+        for hat in ["", "-x", "--all", "a\nb", "a\u{1b}b", &"h".repeat(257)] {
             let err = run_goto(&bin, &path, hat, "@1", T).unwrap_err();
             assert!(err.contains("not a hat name"), "{hat:?}: {err}");
         }
@@ -415,7 +414,11 @@ mod tests {
             let err = run_goto(&bin, &path, "dev", w, T).unwrap_err();
             assert!(err.contains("not a tmux window id"), "{w:?}: {err}");
         }
-        assert!(valid_hat("dev-2.a_b") && valid_window("@0"));
+        // Any name hatter would take, spaces and accents included.
+        for hat in ["dev-2.a_b", "my hat", "café", "a;b"] {
+            assert!(valid_hat(hat), "{hat:?}");
+        }
+        assert!(valid_window("@0"));
     }
 
     #[test]

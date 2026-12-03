@@ -141,6 +141,11 @@ test("arrow keys move between tabs that can be gone to", async () => {
   const key = k => t.tree.listeners.keydown({ key: k, target: t.document.activeElement, preventDefault() {} });
   key("ArrowDown");
   assert.strictEqual(t.document.activeElement, all[1]);
+  key("ArrowDown");
+  key("ArrowUp");
+  assert.strictEqual(t.document.activeElement, all[1], "Up moves up one");
+  key("ArrowUp"); key("ArrowUp");
+  assert.strictEqual(t.document.activeElement, all[0], "stays on the first");
   key("End");
   assert.strictEqual(t.document.activeElement, all[all.length - 1]);
   key("ArrowDown");
@@ -159,6 +164,48 @@ test("clicking a tab asks for goto with its hat and window", async () => {
   assert.strictEqual(JSON.stringify(last), JSON.stringify(["goto", { hat: "dev", window: "@2" }]));
   t.pending.pop().rej("no tabs on dev match"); await t.settle();
   assert.match(t.document.getElementById("status").textContent, /Could not go there: no tabs on dev match/);
+});
+
+test("a tab that cannot be gone to is labelled on its list item", async () => {
+  const t = load();
+  t.answer(fixture); await t.settle();
+  const li = t.tree.querySelectorAll("li").find(l => l.getAttribute("aria-label")
+    && l.getAttribute("aria-label").startsWith("upgrade deps"));
+  assert.ok(li, "no labelled list item for the snoozed tab");
+  assert.strictEqual(li.getAttribute("aria-label"), "upgrade deps, snoozed, in webapp-api on dev");
+});
+
+test("focus moves to a neighbour when its tab goes, and never to nothing", async () => {
+  const t = load();
+  t.answer(fixture); await t.settle();
+  t.goButtons().find(b => b.dataset.key === "dev|@3").focus();
+  const gone = JSON.parse(JSON.stringify(fixture));
+  const ws = gone.hats[1].groups[1].workspaces[0];
+  ws.tabs = ws.tabs.filter(x => x.window_id !== "@3");
+  t.click(); t.answer(gone); await t.settle();
+  const f = t.document.activeElement;
+  assert.ok(t.goButtons().includes(f), "focus is not on a tab of the new tree");
+  assert.strictEqual(f.dataset.key, "dev|@4", "the tab now in its place");
+  // No tabs left to go to at all: the tree itself.
+  const none = JSON.parse(JSON.stringify(fixture));
+  none.hats[1].live = false;
+  t.click(); t.answer(none); await t.settle();
+  assert.strictEqual(t.document.activeElement, t.tree);
+});
+
+test("an error reading hatter clears once a read works, and a jump message stays", async () => {
+  const t = load();
+  t.pending.shift().rej("exited with 1"); await t.settle();
+  const status = t.document.getElementById("status");
+  assert.match(status.textContent, /Could not read hatter/);
+  t.click(); t.answer(fixture); await t.settle();
+  assert.strictEqual(status.textContent, "", "the old error stayed after a good read");
+  const b = t.goButtons().find(b => b.dataset.key === "dev|@1");
+  t.tree.listeners.click({ target: b });
+  t.pending.pop().res(null); await t.settle();
+  assert.strictEqual(status.textContent, "Went to server on dev.", "a pinned tab is named without its pin");
+  t.click(); t.answer(fixture); await t.settle();
+  assert.strictEqual(status.textContent, "Went to server on dev.", "a good read cleared a jump message");
 });
 
 (async () => {

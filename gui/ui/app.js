@@ -73,12 +73,13 @@ function tabRow(hat, ws, tab) {
     b.dataset.key = hat.name + "|" + tab.window_id;
     b.dataset.hat = hat.name;
     b.dataset.window = tab.window_id;
+    b.dataset.title = tab.title || "untitled tab";
     b.setAttribute("aria-label", "Go to " + label);
     li.append(b);
   } else {
-    const t = el("span", "title", title);
-    t.setAttribute("aria-label", label);
-    li.append(t);
+    // A list item has a role, so a screen reader reads its label.
+    li.setAttribute("aria-label", label);
+    li.append(el("span", "title", title));
   }
   const bits = [];
   if (tab.snoozed) bits.push("wakes " + when(tab.snoozed.until));
@@ -184,17 +185,21 @@ let doc = null;
 
 function render() {
   if (!doc) return;
-  const focused = document.activeElement && document.activeElement.dataset
-    ? document.activeElement.dataset.key : undefined;
+  const before = [...tree.querySelectorAll("button.go")];
+  const active = document.activeElement;
+  const at = before.indexOf(active);
+  const focused = at >= 0 ? active.dataset.key : undefined;
   if (!doc.hats.length) {
     tree.replaceChildren(el("p", "note", "No hats are configured."));
   } else {
     tree.replaceChildren(...doc.hats.map(h => hatBlock(h, on)));
   }
-  if (focused) {
-    const again = [...tree.querySelectorAll("button.go")].find(b => b.dataset.key === focused);
-    if (again) again.focus({ preventScroll: true });
-  }
+  if (focused === undefined) return;
+  // The same tab if it is still there; else the one now in its place, or the
+  // last; else the tree itself, so focus is never dropped on the page.
+  const now = [...tree.querySelectorAll("button.go")];
+  const next = now.find(b => b.dataset.key === focused) || now[Math.min(at, now.length - 1)];
+  if (next) next.focus({ preventScroll: true }); else tree.focus({ preventScroll: true });
 }
 
 // Up and down move between tabs that can be gone to; Home and End go to the
@@ -216,10 +221,12 @@ tree.addEventListener("keydown", e => {
 tree.addEventListener("click", async e => {
   const b = e.target.closest && e.target.closest("button.go");
   if (!b) return;
-  statusLine.textContent = "Going to " + b.textContent + " on " + b.dataset.hat + "…";
+  const name = b.dataset.title + " on " + b.dataset.hat;
+  readFailed = false;
+  statusLine.textContent = "Going to " + name + "…";
   try {
     await invoke("goto", { hat: b.dataset.hat, window: b.dataset.window });
-    statusLine.textContent = "Went to " + b.textContent + " on " + b.dataset.hat + ".";
+    statusLine.textContent = "Went to " + name + ".";
   } catch (err) {
     statusLine.textContent = "Could not go there: " + err;
   }
@@ -232,6 +239,7 @@ tree.addEventListener("click", async e => {
 let timer = null;
 let running = false;
 let again = false;
+let readFailed = false;   // the status line holds a failure to read hatter
 
 function schedule(ms) {
   clearTimeout(timer);
@@ -251,10 +259,13 @@ async function refresh() {
     render();
     updated.textContent = "Updated " + new Date().toLocaleTimeString() +
       " · hatter took " + (r.ms / 1000).toFixed(1) + "s";
+    // A read that works again clears its old error, and nothing else.
+    if (readFailed) { statusLine.textContent = ""; readFailed = false; }
     // Never spend more than a fifth of the time running hatter.
     wait = Math.max(5000, r.ms * 5);
   } catch (e) {
     statusLine.textContent = "Could not read hatter: " + e;
+    readFailed = true;
     wait = 15000;
   }
   running = false;

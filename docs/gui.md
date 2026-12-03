@@ -76,10 +76,10 @@ menu has Quit.
   runs `hatter` with arguments written there:
   - `state` runs `hatter state --json`.
   - `goto` runs `hatter ps <hat> --window <id> --go`. The two values come from
-    the page, so they are checked first: a hat name of letters, digits, `.`,
-    `_` and `-` that does not start with `-`, and a window id of `@` and
-    digits. Anything else is refused without running hatter. Each is passed as
-    one argument, never through a shell.
+    the page, so they are checked first: a hat name that is not empty, does
+    not start with `-` and has no control characters, and a window id of `@`
+    and digits. Anything else is refused without running hatter. Each is
+    passed as one argument, never through a shell.
 - Nothing listens on a port, so no other program or web page can drive it.
 - The window is granted none of Tauri's own permissions
   (`gui/src-tauri/capabilities/default.json`), only the app's commands.
