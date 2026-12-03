@@ -28,7 +28,9 @@
   const q = new URLSearchParams(window.location.search);
 
   const settings = {
-    refresh_seconds: 600, theme: "system", sort: "activity", expand: "auto",
+    // The app's defaults. A shot is taken within 3 seconds of page time
+    // (tools/gui-shot's budget), before the first 5-second refresh.
+    refresh_seconds: 5, theme: "system", sort: "activity", expand: "auto",
     filters: [], close_to_tray: true,
   };
   if (q.get("open") === "all") settings.expand = "all";
