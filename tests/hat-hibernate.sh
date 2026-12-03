@@ -231,6 +231,29 @@ grep -q "^only:solo" <<<"$out" || fail "list --text does not show only:solo: $ou
 [[ "$("$HB" list | wc -l | tr -d ' ')" == 7 ]] || fail "want 7 hibernated (old, asks, cut, a1, a2, solo, pinned): $("$HB" list)"
 ok "list"
 
+# A long history (#357): records of closed tabs that were never hibernated
+# are not each read with jq, and a malformed one loses nothing else.
+for n in $(seq 1 200); do
+    printf '{"session_id": "gone%s", "cwd": "/p"}\n' "$n" > "$PANES/closed/gone$n.json"
+done
+printf '{"session_id": "bad", "hibernate": ' > "$PANES/closed/bad.json"
+realjq=$(command -v jq)
+mkdir -p "$work/jqshim"
+cat > "$work/jqshim/jq" <<EOF
+#!/usr/bin/env bash
+for a in "\$@"; do case "\$a" in */closed/*) echo x >> "$work/jq-closed" ;; esac; done
+exec "$realjq" "\$@"
+EOF
+chmod +x "$work/jqshim/jq"
+: > "$work/jq-closed"
+n=$(PATH="$work/jqshim:$PATH" "$HB" list | wc -l | tr -d ' ')
+[[ "$n" == 7 ]] || fail "a long history: want 7 hibernated, got $n"
+reads=$(wc -l < "$work/jq-closed" | tr -d ' ')
+[[ "$reads" -le 8 ]] || fail "a long history: jq read $reads closed records, want at most 8 (7 hibernated and bad)"
+rm -f "$PANES/closed/bad.json"
+for n in $(seq 1 200); do rm -f "$PANES/closed/gone$n.json"; done
+ok "list: a long history is not read record by record"
+
 # --- wake -------------------------------------------------------------------------------
 out=$("$HB" wake w:old 2>/dev/null) || fail "wake w:old failed"
 IFS=$'\037' read -r s i wid made <<<"$out"
