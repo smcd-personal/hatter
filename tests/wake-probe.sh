@@ -173,6 +173,70 @@ WATCH_PROBE_AT=0; WAKE=$(( WAKE + 5 )); watch_wake_tick > /dev/null
 expect "wake_probe off: no probe" "$([[ "$WATCH_PROBE_AT" == 0 && "$WATCH_WAKE_AT" != 0 ]] && echo y || echo n)"
 write_config
 
+# --- a long step does not hold back the wake (#352) --------------------------
+# The Mac sleeps in the middle of a restore and wakes again: the probe must
+# run while the step is still going, not after it. The step runs in the
+# background, so the wake time comes from a file it can change.
+mac_wake_time() { cat "$work/waketime"; }
+awake_reset() {
+    reset; WATCH_PROBE_AT=0
+    echo ok > "$work/mux-tmux-dev.sock"; echo hang > "$work/mux-tmux-ops.sock"
+    echo 1000 > "$work/waketime"
+    WATCH_TICK=$(date +%s); WATCH_WAKE_SEEN=1000; WATCH_WAKE_PENDING=0; WATCH_WAKE_DARK_AT=0
+    rm -f "$work/step"
+}
+# step <wake?>: maybe wake 1s in, run on for 5s more (past a probe round: the
+# hanging master's cap and the new connection), note whether the master was
+# dropped by then, and fail with 7 so the status is seen to come back.
+step() {
+    sleep 1
+    [[ "${1:-}" != wake ]] || echo 2000 > "$work/waketime"
+    sleep 5
+    if [[ -n "$(exits)" ]]; then echo dropped > "$work/step"; else echo kept > "$work/step"; fi
+    return 7
+}
+
+awake_reset
+rc=0; watch_awake step wake 2>> "$work/log" || rc=$?
+expect "a wake during a long step is seen while it runs" \
+    "$(grep -q 'the Mac woke' "$work/log" && echo y || echo n)"
+expect "...and the half-open master is dropped before the step ends" \
+    "$([[ "$(cat "$work/step")" == dropped && "$(exits)" == "$C/tmux-ops.sock" ]] && echo y || echo n)"
+expect "...the wake stays seen in the watcher's shell, so the next round is no new wake" \
+    "$([[ "$WATCH_WAKE_SEEN" == 2000 && "$WATCH_WAKE_PENDING" == 0 ]] && echo y || echo n)"
+expect "...and the step's status comes back" "$([[ "$rc" == 7 ]] && echo y || echo n)"
+
+awake_reset
+rc=0; watch_awake step 2>> "$work/log" || rc=$?
+expect "no wake during a long step: no probe, nothing dropped" \
+    "$([[ "$(cat "$work/step")" == kept && -z "$(exits)" && "$WATCH_PROBE_AT" == 0 ]] \
+        && ! grep -q 'the Mac woke' "$work/log" && echo y || echo n)"
+expect "...and the step's status still comes back" "$([[ "$rc" == 7 ]] && echo y || echo n)"
+# Both callers go through it: a reattach of a workspace cmux closed (through
+# watch_closed, which must keep the wake it saw), and a sign-in restore.
+awake_reset
+cmux_json() { jq -n '{windows: [{workspaces: [{title: "dev-api"}]}]}'; }
+hat_live_sessions() { echo ops-main; }
+rm -f "$AUTOSAVE_DIR/reattached" "$AUTOSAVE_DIR/reattach-retry"
+watch_reattach_one() { sleep 1; echo 3000 > "$work/waketime"; sleep 5; echo "reattach $1" >&2; }
+watch_closed "ops-main"$'\t'"lost" >> "$work/log" 2>&1
+unset -f watch_reattach_one; source <(sed -n '/^watch_reattach_one() {/,/^}/p' "$lib")
+expect "a wake during a reattach is seen, and stays seen after watch_closed" \
+    "$([[ "$WATCH_WAKE_SEEN" == 3000 && "$(exits)" == "$C/tmux-ops.sock" ]] && grep -q 'reattach ops-main' "$work/log" && echo y || echo n)"
+
+awake_reset
+printf '#!/usr/bin/env bash\nsleep 1; echo 4000 > "%s/waketime"; sleep 5; echo "restored $2"\n' "$work" > "$work/self"
+chmod +x "$work/self"
+cmux_json() { jq -n '{windows: [{workspaces: [{title: "Sign in to me@ops.example.com"}]}]}'; }
+watch_signin_place() { :; }; access_gate() { :; }
+( unset HATTER_WATCH_DRY; WATCH_SELF="$work/self" WATCH_SIGNIN_LAST=0
+  watch_signin > "$work/signin" 2>&1
+  echo "$WATCH_WAKE_SEEN" > "$work/seen"; exits > "$work/dropped" )
+expect "a wake during a sign-in restore is seen while it runs, and the restore is logged" \
+    "$([[ "$(cat "$work/seen")" == 4000 && "$(cat "$work/dropped")" == "$C/tmux-ops.sock" ]] \
+        && grep -q '  restored ops' "$work/signin" && echo y || echo n)"
+mac_wake_time() { echo "$WAKE"; }
+
 # --- ready waits for an answer -----------------------------------------------
 cmux_json() { jq -n '{windows: [{workspaces: [{title: "dev-api"}, {title: "ops-main"}]}]}'; }
 cmux_attached() { return 0; }
