@@ -100,6 +100,7 @@ A tab is a tmux window.
 | `pinned` | boolean | The tab is pinned |
 | `snoozed` | object or null | `{"until": <epoch seconds or null>}` when the tab is snoozed. `until` is null when only the tab's record says it is snoozed |
 | `hibernated` | object or null | `{"since": <epoch seconds or null>}` when the session is hibernated and has no window. A hibernated session wakes only when you wake it, so it has no wake time |
+| `active` | number or null | When the agent last said anything, or you did: the last message in its transcript, in epoch seconds. The same moment `agent.idle` counts from. Null for a shell tab, a saved tab, or when nothing is known |
 | `agent` | object or null | The [agent fields](#agent). Null for a saved tab |
 
 ## Agent
