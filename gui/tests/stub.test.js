@@ -44,7 +44,7 @@ async function page(search, before = () => {}) {
   const rejected = [];
   const window = {
     __SHOT_FIXTURES__: JSON.parse(JSON.stringify(fixtures)),
-    location: { search },
+    location: { search }, Date,
     addEventListener(t, f) { if (t === "load") loads.push(f); },
   };
   const ctx = {
@@ -69,20 +69,31 @@ async function page(search, before = () => {}) {
   return { ctx, window, document, rejected };
 }
 
+// The stub alone, with the fixtures, a document and a Date to replace.
+function bare() {
+  const document = makeDocument();
+  document.body = document.createElement("body");
+  const ctx = {
+    window: { __SHOT_FIXTURES__: JSON.parse(JSON.stringify(fixtures)), location: { search: "" },
+              addEventListener() {}, Date },
+    document, URLSearchParams,
+  };
+  vm.runInNewContext(stubSrc, ctx);
+  return ctx;
+}
+
 const tests = [];
 const test = (name, f) => tests.push([name, f]);
 
 test("the stub answers every command the app defines", () => {
-  const ctx = { window: { location: { search: "" }, addEventListener() {} }, URLSearchParams };
-  vm.runInNewContext(stubSrc, ctx);
+  const ctx = bare();
   const answered = ctx.window.__SHOT__.commands;
   const missing = appCommands().filter(c => !answered.includes(c));
   assert.deepStrictEqual(missing, [], "add these to gui/shot/stub.js: " + missing.join(", "));
 });
 
 test("the stub answers every command the page calls", () => {
-  const ctx = { window: { location: { search: "" }, addEventListener() {} }, URLSearchParams };
-  vm.runInNewContext(stubSrc, ctx);
+  const ctx = bare();
   const answered = ctx.window.__SHOT__.commands;
   const calls = pageCommands();
   assert(calls.includes("state") && calls.includes("creds"), "found the page's invoke calls");
@@ -91,9 +102,18 @@ test("the stub answers every command the page calls", () => {
 });
 
 test("an unknown command is refused with its name, not answered", async () => {
-  const ctx = { window: { location: { search: "" }, addEventListener() {} }, URLSearchParams };
-  vm.runInNewContext(stubSrc, ctx);
+  const ctx = bare();
+  assert.strictEqual(ctx.document.body.children.length, 0, "no banner before");
   await assert.rejects(ctx.window.__TAURI__.core.invoke("no_such"), /no_such/);
+  assert(ctx.document.body.textContent.includes("does not answer no_such"), "a banner says so");
+});
+
+test("the clock stands at the fixture's time; a given time is kept", () => {
+  const ctx = bare();
+  const D = ctx.window.Date;
+  assert.strictEqual(D.now(), fixtures.state.generated * 1000);
+  assert.strictEqual(new D().getTime(), fixtures.state.generated * 1000);
+  assert.strictEqual(new D(5000).getTime(), 5000);
 });
 
 test("with no query the page draws the fixture's hats, closed, with no refusal", async () => {
@@ -143,8 +163,7 @@ test("dialog=settings opens the settings dialog; mac=1 makes the window-button r
 });
 
 test("goto and set_settings are recorded, not done", async () => {
-  const ctx = { window: { location: { search: "" }, addEventListener() {} }, URLSearchParams };
-  vm.runInNewContext(stubSrc, ctx);
+  const ctx = bare();
   const inv = ctx.window.__TAURI__.core.invoke;
   await inv("goto", { hat: "dev", window: "@1" });
   const s = { refresh_seconds: 5 };

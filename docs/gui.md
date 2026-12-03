@@ -145,7 +145,9 @@ moves, so it can run while someone works at the machine.
 It needs no app: `gui/shot/stub.js` stands in for it, answering each command
 from the example fixtures in `gui/src-tauri/tests/fixtures`, and the URL picks
 what to show (`?open=all`, `?filters=needs`, `?view=creds`,
-`?dialog=settings`). CI runs it on macOS and keeps the shots as the
+`?dialog=settings`, `?mac=1`). The clock stands at the fixtures' time, the
+toolbar leaves no room for the macOS window buttons unless asked, and a
+command the stub can't answer puts a red banner across the shot. CI runs it on macOS and keeps the shots as the
 `gui-shots` artifact. The pictures in this doc are its light shots.
 
 The shots are Chromium's drawing, which is what Windows uses (WebView2).

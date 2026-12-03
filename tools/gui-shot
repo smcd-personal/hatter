@@ -16,6 +16,7 @@ Writes DIR/<name>-<scheme>.png for each shot in SHOTS and prints each path.
 import argparse
 import json
 import os
+import pathlib
 import shutil
 import subprocess
 import sys
@@ -85,10 +86,13 @@ def build_page(dest):
 
 def shoot(browser, page_dir, profile, name, scheme, scale, out):
     page, query, w, h = SHOTS[name]
-    url = "file://" + os.path.join(page_dir, page).replace(os.sep, "/")
+    url = pathlib.Path(page_dir, page).as_uri()
     if query:
         url += "?" + query
     png = os.path.join(out, "%s-%s.png" % (name, scheme))
+    # A shot left from an earlier run must not pass for this one.
+    if os.path.exists(png):
+        os.remove(png)
     cmd = [
         browser, "--headless=new", "--disable-gpu", "--hide-scrollbars",
         "--no-first-run", "--no-default-browser-check", "--user-data-dir=" + profile,
@@ -101,7 +105,10 @@ def shoot(browser, page_dir, profile, name, scheme, scale, out):
         "--virtual-time-budget=3000",
         "--screenshot=" + png, url,
     ]
-    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+    except subprocess.TimeoutExpired:
+        sys.exit("gui-shot: %s (%s): the browser took over 60s" % (name, scheme))
     if r.returncode != 0 or not os.path.exists(png):
         sys.stderr.write(r.stderr.decode("utf-8", "replace")[-2000:])
         sys.exit("gui-shot: %s (%s) failed" % (name, scheme))
