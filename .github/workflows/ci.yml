@@ -67,7 +67,7 @@ jobs:
       - name: Tests
         run: cargo test --locked
       - name: Page tests
-        run: node ../tests/refresh.test.js
+        run: node ../tests/page.test.js
       - name: Release build
         run: cargo build --release --locked
 
