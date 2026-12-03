@@ -113,6 +113,9 @@ Three guides, depending on which terminal you have:
   `hatter` opens a picker of your hats and their workspaces. Home-screen
   shortcuts, a tmux-friendly key row, and mosh if you want it.
 
+A desktop app that shows every hat at a glance is in progress: see
+[docs/gui.md](docs/gui.md).
+
 The short version, once your terminal is sorted:
 
 ```sh
