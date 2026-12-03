@@ -115,7 +115,15 @@
 
   function show(s) {
     current = s;
-    inputs.refresh[0].value = String(s.refresh_seconds);
+    const sel = inputs.refresh[0];
+    // A value set by hand in the file that the list does not have is shown
+    // as it is, so the form never sends a value the app did not give it.
+    if (![...sel.querySelectorAll("option")].some(o => o.value === String(s.refresh_seconds))) {
+      const o = el("option", "custom", s.refresh_seconds + " seconds");
+      o.value = String(s.refresh_seconds);
+      sel.append(o);
+    }
+    sel.value = String(s.refresh_seconds);
     ["theme", "sort", "expand"].forEach(n => inputs[n].forEach(i => { i.checked = i.value === s[n]; }));
     inputs.filters.forEach(i => { i.checked = s.filters.includes(i.value); });
     inputs.tray[0].checked = !!s.close_to_tray;
@@ -124,7 +132,7 @@
   function read() {
     const pick = n => (inputs[n].find(i => i.checked) || {}).value || current[n];
     return {
-      refresh_seconds: Number(inputs.refresh[0].value),
+      refresh_seconds: Number(inputs.refresh[0].value) || current.refresh_seconds,
       theme: pick("theme"),
       sort: pick("sort"),
       expand: pick("expand"),
@@ -133,12 +141,19 @@
     };
   }
 
+  // Only the newest save's answer is shown: an older one arriving late would
+  // put back a choice the person has since changed.
+  let seq = 0;
   async function save() {
     if (!current) return;
+    const mine = ++seq;
     try {
-      show(await invoke("set_settings", { settings: read() }));
+      const s = await invoke("set_settings", { settings: read() });
+      if (mine !== seq) return;
+      show(s);
       inputs.msg.textContent = "Saved.";
     } catch (e) {
+      if (mine !== seq) return;
       // Back to what the app holds, so the form never shows a setting that
       // is not in force.
       show(current);

@@ -279,6 +279,20 @@ test("the name order setting keeps the document's order", async () => {
   assert.deepStrictEqual(hatOrder(t), ["dev", "ops", "build"], "a settings change redraws at once");
 });
 
+test("while the pointer is over the tree a refresh keeps the hats where they are", async () => {
+  const t = await load();
+  const doc = threeHats();
+  t.answer(doc); await t.settle();
+  assert.deepStrictEqual(hatOrder(t), ["dev", "ops", "build"]);
+  t.tree.listeners.mouseenter();
+  const newer = copy(doc);
+  allTabsOf(newer.hats[2]).forEach(x => { if (x.active !== null) x.active = newer.generated + 10; });
+  t.click(); t.answer(newer); await t.settle();
+  assert.deepStrictEqual(hatOrder(t), ["dev", "ops", "build"], "held while the pointer is in");
+  t.tree.listeners.mouseleave();
+  assert.deepStrictEqual(hatOrder(t), ["ops", "dev", "build"], "in order once it leaves");
+});
+
 function allTabsOf(h) {
   return h.groups.flatMap(g => g.workspaces).concat(h.ungrouped).flatMap(w => w.tabs);
 }

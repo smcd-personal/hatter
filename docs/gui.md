@@ -120,18 +120,17 @@ black version in the menu bar, which it tints to suit the bar.
 - The page calls a fixed list of commands in `gui/src-tauri/src/lib.rs`. Each
   runs `hatter` with arguments written there:
   - `state` runs `hatter state --json`.
-  - `goto` runs `hatter ps <hat> --window <id> --go`.
+  - `goto` runs `hatter ps <hat> --window <id> --go`. The two values come
+    from the page, so they are checked first: a hat name that is not empty,
+    does not start with `-` and has no control characters, and a window id
+    of `@` and digits. Anything else is refused without running hatter. Each
+    is passed as one argument, never through a shell.
   - `get_settings` and `set_settings` read and keep the settings. They run
     nothing. `set_settings` takes a whole settings object and checks every
     field against the table above before it keeps any: an unknown key, a
     value of the wrong type or out of range, refuses the lot. There is no
     setting for which `hatter` to run; that stays `HATTER_BIN`, so the page
     can't change what program the app starts.
-  - `open_settings` opens the Settings window. The two values come from
-    the page, so they are checked first: a hat name that is not empty, does
-    not start with `-` and has no control characters, and a window id of `@`
-    and digits. Anything else is refused without running hatter. Each is
-    passed as one argument, never through a shell.
 - Nothing listens on a port, so no other program or web page can drive it.
 - The windows are granted only three of Tauri's own permissions
   (`gui/src-tauri/capabilities/default.json`): to listen for the app's

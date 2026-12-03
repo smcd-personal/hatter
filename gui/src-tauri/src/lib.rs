@@ -286,27 +286,27 @@ fn set_settings(app: AppHandle, prefs: tauri::State<'_, Prefs>, settings: Value)
     Ok(s.to_json())
 }
 
-/// The Settings window: opened, or brought forward if it is open.
+/// The Settings window: opened, or brought forward if it is open. Built on a
+/// thread of its own: building a window from a menu or tray handler, which
+/// runs on the main thread, can deadlock on Windows.
 fn open_settings_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("settings") {
         let _ = w.show();
         let _ = w.set_focus();
         return;
     }
-    let theme = theme_of(&app.state::<Prefs>().now.lock().expect("settings lock"));
-    let _ = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("settings.html".into()))
-        .title("Settings")
-        .inner_size(560.0, 600.0)
-        .resizable(false)
-        .minimizable(false)
-        .maximizable(false)
-        .theme(theme)
-        .build();
-}
-
-#[tauri::command]
-fn open_settings(app: AppHandle) {
-    open_settings_window(&app);
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let theme = theme_of(&app.state::<Prefs>().now.lock().expect("settings lock"));
+        let _ = WebviewWindowBuilder::new(&app, "settings", WebviewUrl::App("settings.html".into()))
+            .title("Settings")
+            .inner_size(560.0, 600.0)
+            .resizable(false)
+            .minimizable(false)
+            .maximizable(false)
+            .theme(theme)
+            .build();
+    });
 }
 
 fn show_main(app: &AppHandle) {
@@ -380,8 +380,7 @@ pub fn run() {
             state,
             goto,
             get_settings,
-            set_settings,
-            open_settings
+            set_settings
         ])
         .setup(|app| {
             let file = app.path().app_config_dir()?.join("settings.json");
@@ -395,7 +394,7 @@ pub fn run() {
                 app.on_menu_event(|app, event| match event.id.as_ref() {
                     "settings" => open_settings_window(app),
                     "refresh" => {
-                        let _ = app.emit_to("main", "refresh", ());
+                        let _ = app.emit("refresh", ());
                     }
                     _ => {}
                 });

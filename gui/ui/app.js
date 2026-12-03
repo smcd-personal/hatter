@@ -91,7 +91,7 @@ function activity(hat) {
 
 // Hats newest activity first; hats with none after them; ties by name.
 // "name" keeps the document's order, which is by name.
-function ordered(hats) {
+function byActivity(hats) {
   if (settings.sort !== "activity") return hats.slice();
   const name = (a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
   return hats.map(h => [h, activity(h)]).sort(([a, x], [b, y]) => {
@@ -100,6 +100,20 @@ function ordered(hats) {
     if (y === null) return -1;
     return y - x;
   }).map(([h]) => h);
+}
+
+// While the pointer is over the tree the hats keep the order they had, so a
+// refresh can't move another hat under a click. A hat that is new goes after
+// them. Leaving the tree puts them in order again.
+let pointerIn = false;
+let shown = [];
+function ordered(hats) {
+  const fresh = byActivity(hats);
+  if (!pointerIn || !shown.length) return (shown = fresh.map(h => h.name), fresh);
+  const at = n => { const i = shown.indexOf(n); return i < 0 ? shown.length : i; };
+  const kept = fresh.map((h, i) => [h, at(h.name), i]).sort((a, b) => a[1] - b[1] || a[2] - b[2]).map(x => x[0]);
+  shown = kept.map(h => h.name);
+  return kept;
 }
 
 // --- open and closed hats ----------------------------------------------------
@@ -302,6 +316,9 @@ function render() {
   const next = now.find(b => b.dataset.key === focused) || now[Math.min(at, now.length - 1)];
   if (next) next.focus({ preventScroll: true }); else tree.focus({ preventScroll: true });
 }
+
+tree.addEventListener("mouseenter", () => { pointerIn = true; });
+tree.addEventListener("mouseleave", () => { pointerIn = false; render(); });
 
 function toggleHat(name, open) {
   opened.set(name, open);

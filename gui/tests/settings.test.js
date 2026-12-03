@@ -13,7 +13,7 @@ const DEFAULTS = { refresh_seconds: 5, theme: "system", sort: "activity", expand
 
 // set_settings answers with what `reply` returns for the object sent: the
 // settings back, or a thrown refusal.
-async function load(reply = s => s, problem = null) {
+async function load(reply = s => s, problem = null, held = DEFAULTS) {
   const calls = [];
   const events = {};
   const document = makeDocument();
@@ -21,7 +21,7 @@ async function load(reply = s => s, problem = null) {
     window: { __TAURI__: {
       core: { invoke(cmd, args) {
         calls.push([cmd, args]);
-        if (cmd === "get_settings") return Promise.resolve({ settings: DEFAULTS, problem });
+        if (cmd === "get_settings") return Promise.resolve({ settings: held, problem });
         if (cmd === "set_settings") {
           try { return Promise.resolve(reply(JSON.parse(JSON.stringify(args.settings)))); }
           catch (e) { return Promise.reject(e.message); }
@@ -97,6 +97,28 @@ test("a change made in the other window shows here", async () => {
 test("a settings file that could not be used is reported", async () => {
   const t = await load(s => s, "settings file ignored, using defaults: unknown setting");
   assert.match(t.msg.textContent, /settings file ignored/);
+});
+
+test("a refresh time set by hand that the list lacks is shown and kept", async () => {
+  const t = await load(s => s, null, Object.assign({}, DEFAULTS, { refresh_seconds: 7 }));
+  assert.strictEqual(t.select.value, "7");
+  assert.ok([...t.select.querySelectorAll("option")].some(o => o.textContent === "7 seconds"));
+  t.radio("sort", "name").checked = true;
+  t.radio("sort", "activity").checked = false;
+  t.radio("sort", "name").listeners.change();
+  await t.settle();
+  assert.strictEqual(t.sent()[0].refresh_seconds, 7, "another change does not lose it");
+});
+
+test("only the newest save's answer is shown", async () => {
+  const replies = [];
+  const t = await load(s => new Promise(r => replies.push(() => r(s))));
+  const pick = (n, v, off) => { t.radio(n, v).checked = true; t.radio(n, off).checked = false; t.radio(n, v).listeners.change(); };
+  pick("theme", "dark", "system");
+  pick("theme", "light", "dark");
+  replies[1](); await t.settle();
+  replies[0](); await t.settle();
+  assert.ok(t.radio("theme", "light").checked, "the late answer for dark did not win");
 });
 
 (async () => {
