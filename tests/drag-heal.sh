@@ -40,6 +40,13 @@ case "$*" in
     # STUB_TWOWIN: dev-b is in a second window, as for two hats on one
     # server that each have a window (#259).
     split='},{"id":"ws-b"'; [[ "${STUB_TWOWIN:-}" ]] && split='}]},{"id":"W2","workspaces":[{"id":"ws-b"'
+    # STUB_GONE: dev-a's only tab was dragged out, so cmux closed dev-a's
+    # workspace (#351). With STUB_TWOWIN, dev-a's window is left empty.
+    if [[ "${STUB_GONE:-}" ]]; then
+      w1='{"id":"W1","workspaces":['; [[ "${STUB_TWOWIN:-}" ]] && w1='{"id":"W1","workspaces":[]},{"id":"W2","workspaces":['
+      echo '{"windows":['"$w1"'{"id":"ws-b","title":"dev-b","panes":[{"surfaces":[{"id":"s-3","title":"three","type":"terminal"}]}'"$b_drop"']}]}]}'
+      exit 0
+    fi
     echo '{"windows":[{"id":"W1","workspaces":[
       {"id":"ws-a","title":"dev-a","panes":'"$a_panes"''"$split"',"title":"dev-b","panes":[{"surfaces":[{"id":"s-3","title":"three","type":"terminal"}]}'"$b_drop"']}'"$local_ws"']}]}' ;;
   *"workspace list"*)
@@ -130,6 +137,17 @@ case "$cmd" in
       exit 0
     fi
     wid=@2; [[ "${STUB_SECOND:-}" == newid && -f "$STUB_DIR/pass2" ]] && wid=@5
+    # STUB_GONE: dev-a is shown nowhere. "one": its only window is "two";
+    # "two": it has another; "snooze": "two" is in hatter's own snooze box.
+    if [[ "${STUB_GONE:-}" && ! -f "$STUB_DIR/moved" ]]; then
+      case "$STUB_GONE" in
+        two)    printf 'S\tdev-a\nW\tdev-a\t@1\tone\t/\t\nW\tdev-a\t@2\ttwo\t/\t\n' ;;
+        snooze) printf 'S\thatter-snooze\nW\thatter-snooze\t@2\ttwo\t/\t\n' ;;
+        *)      printf 'S\tdev-a\nW\tdev-a\t@2\ttwo\t/\t\n' ;;
+      esac
+      printf 'S\tdev-b\nW\tdev-b\t@3\tthree\t/\t\n'
+      exit 0
+    fi
     if [[ -f "$STUB_DIR/moved" ]]; then
       printf 'S\tdev-a\nS\tdev-b\nW\tdev-a\t@1\tone\t/\t\nW\tdev-b\t@3\tthree\t/\t\nW\tdev-b\t@2\ttwo\t/\t\n'
     elif [[ "${STUB_LAST:-}" ]]; then
@@ -338,6 +356,24 @@ expect "a drop between windows of two servers: nothing moves" \
 expect "a drop between windows of two servers: the log says the tab is blank and how to look" \
     "$(grep -q "the tab 'two' dropped into 'dev-b' is blank, and hatter could not tell which tmux window it shows on other@example.org" \
         "$work/run-twohost-event/out" && echo y)"
+# A workspace's only tab dragged out (#351): cmux closed the emptied workspace,
+# so its session is no longer mirrored. The window still moves, though it is
+# the session's last; a last tab whose workspace is still shown stays put
+# (the "last window" case above).
+log=$(TWO_HATS=same HATTER_CMD="_drag-heal '' once ws-b s-new" run gone-event unavailable STUB_TWOWIN=1 STUB_GONE=one)
+expect "a workspace's only tab dragged to another window: its window is moved, ending the unshown session" \
+    "$(grep -q "^move .*'=dev-a:@2' .*'=dev-b:'" <<<"$log" \
+        && grep -q '^close .*--surface s-new --workspace ws-b --window W2' <<<"$log" && echo y)"
+log=$(run gone-timer unavailable STUB_GONE=one)
+expect "a workspace's only tab dragged out, found without an event: healed" \
+    "$(grep -q "^move .*'=dev-a:@2' .*'=dev-b:'" <<<"$log" && grep -q '^close .*--surface s-new ' <<<"$log" && echo y)"
+log=$(run gone-two unavailable STUB_GONE=two)
+expect "an unshown session with more than one window is not taken for a drag's source" \
+    "$(! grep -qE '^(move|close)' <<<"$log" && echo y)"
+log=$(HATTER_CMD="_drag-heal dev report ws-b s-new" run gone-snooze unavailable STUB_GONE=snooze)
+expect "hatter's own unshown sessions are never a drag's source" \
+    "$(! grep -qE '^(move|close)' <<<"$log" && echo y)"
+
 log=$(HATTER_CMD="_drag-heal dev report ws-gone s-new" run event-nows blank)
 expect "a drop event for a workspace in no window moves nothing" "$(! grep -qE '^(move|close)' <<<"$log" && echo y)"
 

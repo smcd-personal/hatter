@@ -7037,10 +7037,19 @@ $listing
 # not every unmapped tab is dragged, since a mirrored workspace can also hold a
 # local shell, titled "Terminal" or by whatever runs in it.
 #
+# Dragging a workspace's only tab empties it, and cmux closes the workspace,
+# which detaches its session: no map is left to find the window by (#351). So a
+# session no cmux window shows, with exactly one window, is a source too (gone).
+# Moving that window ends the session, but cmux has already closed its
+# workspace, so the tab dropped elsewhere is the only place it is seen.
+# hatter's own sessions (hatter-snooze, hatter-hop-*) are never sources.
+#
 # The plan reads one JSON object on stdin:
 #   workspaces  [{id, title, surfaces: [{id, title, type}]}]  the hat's window
 #   surfaces    [id]                  every surface cmux has, in any window
 #   maps        {session: [{surface_id, window_id}]}   mirrored sessions only
+#   sessions    [name]                every tmux session on the server
+#   shown       [title]               every workspace title, in any window
 #   windows     [{session, id, name}]                  tmux on the hat's server
 # and prints a line per finding, tab separated:
 #   move    surface workspace to-session from-session window-id name
@@ -7061,18 +7070,25 @@ DRAG_PLAN_JQ='
       | select($win[$w].session == $s)
       | {session: $s, window: $w, name: ($win[$w].name // "")}] as $hidden
   | (.sessions // []) as $sessions
+  | (.shown // []) as $shown
+  | [.windows | group_by(.session)[] | select(length == 1) | .[0]
+      | .session as $s
+      | select($maps[$s] == null and ($shown | index([$s]) | not)
+               and ($s | startswith("hatter-") | not))
+      | {session: $s, window: .id, name: (.name // "")}] as $gone
   | [.workspaces[] | .title as $t
       | select($t != null and $maps[$t] == null and ($sessions | index([$t]) | not))
       | .id as $ws
       | .surfaces[]? | select(.type == "terminal")
       | select(.id as $x | [$maps[][].surface_id] | index([$x]) | not)
       | {surface: .id, ws: $ws, wstitle: $t, title: (.title // "")}] as $locals
-  | def named($t; $not):
-      [$hidden[] | select(.session != $not
-                          and (if .name == "" then "tmux window" else .name end) == $t)];
+  | def named_in($t; $not; $among):
+      [$among[] | select(.session != $not
+                         and (if .name == "" then "tmux window" else .name end) == $t)];
+    def named($t; $not): named_in($t; $not; $hidden);
     def twins($t; $among): [$among[] | select(.title == $t)] | length;
     ($orphans[] as $o
-     | named($o.title; $o.session) as $named
+     | named_in($o.title; $o.session; $hidden + $gone) as $named
      | (if ($named | length) == 1 and twins($o.title; $orphans) == 1 then $named[0] else null end) as $h
      | if $h == null then ["orphan", $o.surface, $o.ws, $o.session, $o.title]
        else ["move", $o.surface, $o.ws, $o.session, $h.session, $h.window, $h.name] end),
@@ -7116,6 +7132,7 @@ drag_facts() {
         workspaces: [$t.windows[]? | select(.id as $i | $ws | index([$i])) | .workspaces[]?
             | {id, title, surfaces: [.panes[]?.surfaces[]? | {id, ref, title, type}]}],
         surfaces: [$t.windows[]?.workspaces[]?.panes[]?.surfaces[]?.id],
+        shown: [$t.windows[]?.workspaces[]?.title // empty],
         maps: $m,
         sessions: [$st | split("\n")[] | select(startswith("S\t")) | split("\t")[1]],
         windows: [$st | split("\n")[] | select(startswith("W\t")) | split("\t")
@@ -7127,16 +7144,26 @@ drag_facts() {
 # windows? A drag always leaves its source workspace one short. A local shell
 # in a workspace, or a window split into panes, only ever adds tabs. <windows>
 # is one per line, as for drag_facts: the short workspace can be in another
-# window than the one the tab was dropped into.
+# window than the one the tab was dropped into. A drag of a workspace's only
+# tab leaves no short workspace, since cmux closes it (#351): then the sign is
+# a one-window session no window shows, whose window's name is some tab's title.
 drag_suspect() {
     local wins="$1" tree="$2" state="$3"
     printf '%s' "$tree" | jq -e --arg w "$wins" --arg st "$state" '
         . as $t | ($w | split("\n")) as $ws
-        | ([$st | split("\n")[] | select(startswith("W\t")) | split("\t")[1]]
-            | group_by(.) | map({key: .[0], value: length}) | from_entries) as $n
-        | any($t.windows[]? | select(.id as $i | $ws | index([$i])) | .workspaces[]?;
+        | [$st | split("\n")[] | select(startswith("W\t")) | split("\t")] as $wl
+        | ([$wl[][1]] | group_by(.) | map({key: .[0], value: length}) | from_entries) as $n
+        | [$t.windows[]?.workspaces[]?.title // empty] as $shown
+        | [$t.windows[]? | select(.id as $i | $ws | index([$i])) | .workspaces[]?] as $mine
+        | any($mine[];
               $n[.title] != null
-              and $n[.title] > ([.panes[]?.surfaces[]? | select(.type == "terminal")] | length))' \
+              and $n[.title] > ([.panes[]?.surfaces[]? | select(.type == "terminal")] | length))
+          or ([$mine[].panes[]?.surfaces[]? | select(.type == "terminal") | .title // ""] as $titles
+              | any($wl[]; .[1] as $s
+                    | $n[$s] == 1 and ($shown | index([$s]) | not)
+                      and ($s | startswith("hatter-") | not)
+                      and ((if (.[3] // "") == "" then "tmux window" else .[3] end) as $nm
+                           | $titles | index([$nm]))))' \
         >/dev/null 2>&1
 }
 
@@ -7305,8 +7332,10 @@ heal_hat_drags() {
             continue
         fi
         # Moving a session's last window ends the session. The drag asked for
-        # that, but it is too much to do unasked.
-        if [[ "$(AWK_S="$from" awk -F '\t' '$1 == "W" && ($2 "") == (ENVIRON["AWK_S"] "")' <<<"$state" | wc -l | tr -d ' ')" -le 1 ]]; then
+        # that, but it is too much to do unasked - unless cmux already closed
+        # the session's workspace because the drag emptied it (#351).
+        if [[ "$(AWK_S="$from" awk -F '\t' '$1 == "W" && ($2 "") == (ENVIRON["AWK_S"] "")' <<<"$state" | wc -l | tr -d ' ')" -le 1 ]] \
+            && tree_shows_session "$tree" "$from"; then
             drag_refuse "$report" held "$host" "$orphan" "$to" "$from" "$wid" "$name" \
                 "it is the last tab of '$from'"
             continue
@@ -7320,6 +7349,12 @@ heal_hat_drags() {
     [[ "$moved" == 0 ]] || remote_sh "$host" \
         'h="$HOME/.local/bin/hat-restore"; [ -x "$h" ] && "$h" --backfill' >/dev/null 2>&1 || true
     return 0
+}
+
+# tree_shows_session <tree> <session> - succeed when some cmux window shows a
+# workspace of that title.
+tree_shows_session() {
+    jq -e --arg s "$2" 'any(.windows[]?.workspaces[]?; .title == $s)' <<<"$1" >/dev/null 2>&1
 }
 
 # tree_workspace_window <tree> <workspace> - the cmux window holding a
