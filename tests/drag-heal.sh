@@ -40,6 +40,18 @@ case "$*" in
     # STUB_TWOWIN: dev-b is in a second window, as for two hats on one
     # server that each have a window (#259).
     split='},{"id":"ws-b"'; [[ "${STUB_TWOWIN:-}" ]] && split='}]},{"id":"W2","workspaces":[{"id":"ws-b"'
+    # STUB_GONE: dev-a's only tab was dragged out, so cmux closed dev-a's
+    # workspace (#351). With STUB_TWOWIN, dev-a's window is left empty.
+    # "late": cmux still shows the emptied workspace on the first look.
+    if [[ "${STUB_GONE:-}" == late && ! -f "$STUB_DIR/pass2" ]]; then
+      echo '{"windows":[{"id":"W1","workspaces":[{"id":"ws-a","title":"dev-a","panes":[]},{"id":"ws-b","title":"dev-b","panes":[{"surfaces":[{"id":"s-3","title":"three","type":"terminal"}]}'"$b_drop"']}]}]}'
+      exit 0
+    fi
+    if [[ "${STUB_GONE:-}" ]]; then
+      w1='{"id":"W1","workspaces":['; [[ "${STUB_TWOWIN:-}" ]] && w1='{"id":"W1","workspaces":[]},{"id":"W2","workspaces":['
+      echo '{"windows":['"$w1"'{"id":"ws-b","title":"dev-b","panes":[{"surfaces":[{"id":"s-3","title":"three","type":"terminal"}]}'"$b_drop"']}]}]}'
+      exit 0
+    fi
     echo '{"windows":[{"id":"W1","workspaces":[
       {"id":"ws-a","title":"dev-a","panes":'"$a_panes"''"$split"',"title":"dev-b","panes":[{"surfaces":[{"id":"s-3","title":"three","type":"terminal"}]}'"$b_drop"']}'"$local_ws"']}]}' ;;
   *"workspace list"*)
@@ -54,7 +66,8 @@ case "$*" in
     wid=@2; [[ "${STUB_SECOND:-}" == newid && -f "$STUB_DIR/pass2" ]] && wid=@5
     case "$*" in
       *'"dev-c"'*) echo '{"mirrored":false}' ;;
-      *'"dev-a"'*) if [[ -f "$STUB_DIR/hopped" && -z "${STUB_NOSHOW:-}" ]]; then
+      *'"dev-a"'*) if [[ "${STUB_GONE:-}" ]]; then echo '{"mirrored":false}'
+                   elif [[ -f "$STUB_DIR/hopped" && -z "${STUB_NOSHOW:-}" ]]; then
                      echo '{"mirrored":true,"panes":[{"surface_id":"s-1","window_id":"@1"},{"surface_id":"s-back","window_id":"@2"}]}'
                    elif [[ -f "$STUB_DIR/moved" ]]; then
                      echo '{"mirrored":true,"panes":[{"surface_id":"s-1","window_id":"@1"}]}'
@@ -130,6 +143,20 @@ case "$cmd" in
       exit 0
     fi
     wid=@2; [[ "${STUB_SECOND:-}" == newid && -f "$STUB_DIR/pass2" ]] && wid=@5
+    # STUB_GONE: dev-a is shown nowhere. "one": its only window is "two";
+    # "two": it has another; "snooze": "two" is in hatter's own snooze box;
+    # "stray": "two" is the only window of dev-x, which no hat records (a tab
+    # dragged in from another server).
+    if [[ "${STUB_GONE:-}" && ! -f "$STUB_DIR/moved" ]]; then
+      case "$STUB_GONE" in
+        two)    printf 'S\tdev-a\nW\tdev-a\t@1\tone\t/\t\nW\tdev-a\t@2\ttwo\t/\t\n' ;;
+        snooze) printf 'S\thatter-snooze\nW\thatter-snooze\t@2\ttwo\t/\t\n' ;;
+        stray)  printf 'S\tdev-x\nW\tdev-x\t@2\ttwo\t/\t\n' ;;
+        *)      printf 'S\tdev-a\nW\tdev-a\t@2\ttwo\t/\t\n' ;;
+      esac
+      printf 'S\tdev-b\nW\tdev-b\t@3\tthree\t/\t\n'
+      exit 0
+    fi
     if [[ -f "$STUB_DIR/moved" ]]; then
       printf 'S\tdev-a\nS\tdev-b\nW\tdev-a\t@1\tone\t/\t\nW\tdev-b\t@3\tthree\t/\t\nW\tdev-b\t@2\ttwo\t/\t\n'
     elif [[ "${STUB_LAST:-}" ]]; then
@@ -137,7 +164,10 @@ case "$cmd" in
     else
       printf 'S\tdev-a\nS\tdev-b\nW\tdev-a\t@1\tone\t/\t\nW\tdev-a\t%s\ttwo\t/\t\nW\tdev-b\t@3\tthree\t/\t\n' "$wid"
     fi
-    [[ "${STUB_DEVC:-}" ]] && printf 'S\tdev-c\nW\tdev-c\t@9\tnine\t/\t\n'
+    # STUB_DEVC: an unshown one-window session; "two" names its window as
+    # the dragged tab is titled.
+    devc=nine; [[ "${STUB_DEVC:-}" == two ]] && devc=two
+    [[ "${STUB_DEVC:-}" ]] && printf 'S\tdev-c\nW\tdev-c\t@9\t%s\t/\t\n' "$devc"
     [[ "${STUB_SRC_EXTRA:-}" ]] && printf 'W\tdev-a\t@7\tseven\t/\t\n'
     true ;;
   # repair's look at the server: lines of content in the session.
@@ -338,6 +368,42 @@ expect "a drop between windows of two servers: nothing moves" \
 expect "a drop between windows of two servers: the log says the tab is blank and how to look" \
     "$(grep -q "the tab 'two' dropped into 'dev-b' is blank, and hatter could not tell which tmux window it shows on other@example.org" \
         "$work/run-twohost-event/out" && echo y)"
+# A workspace's only tab dragged out (#351): cmux closed the emptied workspace,
+# so its session is no longer mirrored. The window still moves, though it is
+# the session's last; a last tab whose workspace is still shown stays put
+# (the "last window" case above).
+log=$(TWO_HATS=same HATTER_CMD="_drag-heal '' once ws-b s-new" run gone-event unavailable STUB_TWOWIN=1 STUB_GONE=one)
+expect "a workspace's only tab dragged to another window: its window is moved, ending the unshown session" \
+    "$(grep -q "^move .*'=dev-a:@2' .*'=dev-b:'" <<<"$log" \
+        && grep -q '^close .*--surface s-new --workspace ws-b --window W2' <<<"$log" && echo y)"
+log=$(HATTER_CMD="_drag-heal dev report ws-b s-new" run gone-late unavailable STUB_GONE=late)
+expect "a drop event that comes before cmux closes the emptied workspace: healed on the second look" \
+    "$(grep -q "^move .*'=dev-a:@2' .*'=dev-b:'" <<<"$log" && grep -q '^close .*--surface s-new ' <<<"$log" && echo y)"
+# Without an event, an unshown session is no evidence of a drag.
+log=$(run gone-timer unavailable STUB_GONE=one)
+expect "an unshown one-window session, found without an event, is left alone" \
+    "$(! grep -qE '^(move|close)' <<<"$log" && echo y)"
+log=$(HATTER_CMD="_drag-heal dev report ws-a s-old" run last-event blank STUB_LAST=1)
+expect "a drop event: a last tab whose workspace stays shown is still refused" \
+    "$(! grep -qE '^(move|close)' <<<"$log" && echo y)"
+# An unshown session whose window shares the dragged tab's title does not
+# make an ordinary drag ambiguous: the hidden window wins.
+log=$(HATTER_CMD="_drag-heal dev report ws-b s-new" run gone-twin unavailable STUB_DEVC=two)
+expect "an ordinary drag still heals beside an unshown session of the same window name" \
+    "$(grep -q "^move .*'=dev-a:@2' .*'=dev-b:'" <<<"$log" && ! grep -q 'dev-c' <<<"$log" && echo y)"
+log=$(run gone-twin-timer unavailable STUB_DEVC=two)
+expect "...and without an event too" \
+    "$(grep -q "^move .*'=dev-a:@2' .*'=dev-b:'" <<<"$log" && echo y)"
+log=$(HATTER_CMD="_drag-heal dev report ws-b s-new" run gone-two unavailable STUB_GONE=two)
+expect "an unshown session with more than one window is not taken for a drag's source" \
+    "$(! grep -qE '^(move|close)' <<<"$log" && echo y)"
+log=$(HATTER_CMD="_drag-heal dev report ws-b s-new" run gone-stray unavailable STUB_GONE=stray)
+expect "an unshown session no hat records is never a drag's source" \
+    "$(! grep -qE '^(move|close)' <<<"$log" && echo y)"
+log=$(HATTER_CMD="_drag-heal dev report ws-b s-new" run gone-snooze unavailable STUB_GONE=snooze)
+expect "hatter's own unshown sessions are never a drag's source" \
+    "$(! grep -qE '^(move|close)' <<<"$log" && echo y)"
+
 log=$(HATTER_CMD="_drag-heal dev report ws-gone s-new" run event-nows blank)
 expect "a drop event for a workspace in no window moves nothing" "$(! grep -qE '^(move|close)' <<<"$log" && echo y)"
 
