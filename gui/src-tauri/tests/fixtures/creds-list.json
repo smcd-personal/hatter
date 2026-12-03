@@ -1,0 +1,115 @@
+{
+ "schema": 1,
+ "generated": 1767268800,
+ "cswap": true,
+ "logins": [
+  {
+   "agent": "claude",
+   "letter": "a",
+   "slot": "1",
+   "email": "alice@example.com",
+   "org": "org-1",
+   "role": "personal",
+   "label": null,
+   "windows": {
+    "five_hour": {
+     "state": "ok",
+     "left": 82,
+     "resets_in": 7200
+    },
+    "seven_day": {
+     "state": "ok",
+     "left": 64,
+     "resets_in": 259200
+    }
+   },
+   "health": "ok",
+   "active": true,
+   "best": true,
+   "hats": [
+    "dev"
+   ]
+  },
+  {
+   "agent": "claude",
+   "letter": "b",
+   "slot": "2",
+   "email": "alice@example.org",
+   "org": "org-2",
+   "role": "team",
+   "label": "Example Co",
+   "windows": {
+    "five_hour": {
+     "state": "spent",
+     "left": 0,
+     "resets_in": 2700
+    },
+    "seven_day": {
+     "state": "low",
+     "left": 31,
+     "resets_in": 86400
+    }
+   },
+   "health": "spent",
+   "active": false,
+   "best": false,
+   "hats": [
+    "build"
+   ]
+  },
+  {
+   "agent": "codex",
+   "letter": "c",
+   "slot": "work",
+   "email": "alice@example.com",
+   "org": "ws-1",
+   "role": "personal",
+   "label": "plus",
+   "windows": {
+    "five_hour": {
+     "state": "on_hat",
+     "left": null,
+     "resets_in": null
+    },
+    "seven_day": {
+     "state": "on_hat",
+     "left": null,
+     "resets_in": null
+    }
+   },
+   "health": "unknown",
+   "active": false,
+   "best": false,
+   "hats": [
+    "dev"
+   ]
+  }
+ ],
+ "hats": [
+  {
+   "name": "dev",
+   "ssh": "alice@dev.example.com",
+   "claude": {
+    "email": "alice@example.com",
+    "org": "org-1",
+    "pushed_at": null
+   },
+   "codex": {
+    "email": "alice@example.com",
+    "home": "work",
+    "workspace": "ws-1",
+    "pushed_at": null
+   }
+  },
+  {
+   "name": "build",
+   "ssh": "ci@build.example.com",
+   "claude": {
+    "email": "alice@example.org",
+    "org": "org-2",
+    "pushed_at": null
+   },
+   "codex": null
+  }
+ ]
+}
