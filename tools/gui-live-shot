@@ -40,7 +40,7 @@ def fake_hatter(tmp):
     """A hatter that answers the page's reads from the fixtures and logs any
     other call, so a shot that ran an action fails."""
     log = os.path.join(tmp, "other-calls.log")
-    cases = "".join('  %s) exec cat %s ;;\n' % (shlex.quote(args), shlex.quote(os.path.join(FIXTURES, name)))
+    cases = "".join('  %s) exec /bin/cat %s ;;\n' % (shlex.quote(args), shlex.quote(os.path.join(FIXTURES, name)))
                     for args, name in READS.items())
     path = os.path.join(tmp, "hatter")
     with open(path, "w", encoding="utf-8") as f:
@@ -70,6 +70,9 @@ def shoot(app, fake, tmp, scheme, out):
         r = subprocess.run(cmd, timeout=TIMEOUT, **kw)
     except subprocess.TimeoutExpired:
         sys.exit("gui-live-shot: %s: the app took over %ds" % (scheme, TIMEOUT))
+    finally:
+        if "stdout" in kw:
+            kw["stdout"].close()
     if r.returncode != 0 or not os.path.exists(png) or os.path.getsize(png) == 0:
         if os.path.exists(err):
             with open(err, encoding="utf-8", errors="replace") as f:

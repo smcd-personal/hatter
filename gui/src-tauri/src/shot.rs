@@ -52,25 +52,28 @@ pub fn from_env() -> Result<Option<Shot>, String> {
     parse(std::env::var_os("HATTER_GUI_SHOT"), std::env::var("HATTER_GUI_SHOT_THEME").ok())
 }
 
-/// Told once the page's first `state` has its answer.
-static READY: OnceLock<SyncSender<()>> = OnceLock::new();
+/// Told once the page's first `state` has its answer: Err when hatter
+/// failed, so a picture of an error banner never passes for a good shot.
+static READY: OnceLock<SyncSender<Result<(), String>>> = OnceLock::new();
 
 /// Called by the `state` command when it has answered. Does nothing outside
 /// shot mode.
-pub fn state_answered() {
+pub fn state_answered<T>(r: &Result<T, String>) {
     if let Some(tx) = READY.get() {
-        let _ = tx.try_send(());
+        let _ = tx.try_send(r.as_ref().map(|_| ()).map_err(|e| e.clone()));
     }
 }
 
-fn ready_channel() -> Receiver<()> {
+fn ready_channel() -> Receiver<Result<(), String>> {
     let (tx, rx) = sync_channel(1);
     let _ = READY.set(tx);
     rx
 }
 
 /// Wait for the page, take the picture, quit: 0 when the PNG is written, 1
-/// otherwise, with the reason on stderr.
+/// otherwise (hatter's state failed, or no picture), with the reason on
+/// stderr. The page draws within SETTLE of its answer; nothing tells Rust
+/// when it has.
 pub fn start(app: &AppHandle, shot: Shot) {
     let rx = ready_channel();
     std::thread::spawn(|| {
@@ -80,10 +83,18 @@ pub fn start(app: &AppHandle, shot: Shot) {
     });
     let app = app.clone();
     std::thread::spawn(move || {
-        if rx.recv_timeout(READY_WAIT).is_err() {
-            eprintln!("hatter shot: the page never got hatter's state");
-            app.exit(1);
-            return;
+        match rx.recv_timeout(READY_WAIT) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                eprintln!("hatter shot: hatter's state failed: {e}");
+                app.exit(1);
+                return;
+            }
+            Err(_) => {
+                eprintln!("hatter shot: the page never got hatter's state");
+                app.exit(1);
+                return;
+            }
         }
         std::thread::sleep(SETTLE);
         let Some(w) = app.get_webview_window("main") else {

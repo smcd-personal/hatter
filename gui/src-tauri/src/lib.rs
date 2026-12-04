@@ -336,8 +336,7 @@ async fn state() -> Result<Value, String> {
     })
     .await
     .map_err(|e| format!("the state task failed: {e}"))?;
-    // An error is an answer too: the page draws it.
-    shot::state_answered();
+    shot::state_answered(&r);
     r
 }
 
