@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Screenshots of the real macOS app, with its window never on screen (#374).
+
+The app runs in shot mode (gui/src-tauri/src/shot.rs): its window stays
+hidden, it has no Dock or tray icon, and once the page has drawn hatter's
+state WebKit writes the page to a PNG and the app quits. A stand-in hatter
+answers from the example fixtures, so the picture is the real app (Rust,
+WebKit and the page) with no real hatter behind it. A bundle is started
+with `open -g`, so focus never moves; a bare binary is run directly, which
+is how CI runs it.
+
+    tools/gui-live-shot --out DIR [--app PATH] [--scheme light|dark|both]
+
+Writes DIR/live-hats-<scheme>.png and prints each path. Build the bundle
+first: `cargo tauri build --bundles app` in gui/src-tauri.
+"""
+import argparse
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+FIXTURES = os.path.join(ROOT, "gui", "src-tauri", "tests", "fixtures")
+DEFAULT_APP = os.path.join(ROOT, "gui", "src-tauri", "target", "release", "bundle", "macos", "hatter.app")
+
+# The app quits by itself within a minute (shot.rs); this is the cap on top.
+TIMEOUT = 90
+
+READS = {
+    "state --json": "state.json",
+    "creds list --json": "creds-list.json",
+    "creds status --json": "creds-status.json",
+}
+
+
+def fake_hatter(tmp):
+    """A hatter that answers the page's reads from the fixtures and logs any
+    other call, so a shot that ran an action fails."""
+    log = os.path.join(tmp, "other-calls.log")
+    cases = "".join('  %s) exec /bin/cat %s ;;\n' % (shlex.quote(args), shlex.quote(os.path.join(FIXTURES, name)))
+                    for args, name in READS.items())
+    path = os.path.join(tmp, "hatter")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write('#!/bin/sh\ncase "$*" in\n%sesac\nprintf \'%%s\\n\' "$*" >> %s\nexit 1\n'
+                % (cases, shlex.quote(log)))
+    os.chmod(path, 0o755)
+    return path, log
+
+
+def shoot(app, fake, tmp, scheme, out):
+    png = os.path.join(out, "live-hats-%s.png" % scheme)
+    # A shot left from an earlier run must not pass for this one.
+    if os.path.exists(png):
+        os.remove(png)
+    err = os.path.join(tmp, "app-%s.err" % scheme)
+    env = {"HATTER_BIN": fake, "HATTER_GUI_SHOT": png, "HATTER_GUI_SHOT_THEME": scheme}
+    if app.endswith(".app"):
+        cmd = ["open", "-g", "-n", "-W", "--stdout", err, "--stderr", err]
+        for k, v in env.items():
+            cmd += ["--env", "%s=%s" % (k, v)]
+        cmd.append(app)
+        kw = {}
+    else:
+        cmd = [app]
+        kw = {"env": dict(os.environ, **env), "stdout": open(err, "w"), "stderr": subprocess.STDOUT}
+    try:
+        r = subprocess.run(cmd, timeout=TIMEOUT, **kw)
+    except subprocess.TimeoutExpired:
+        sys.exit("gui-live-shot: %s: the app took over %ds" % (scheme, TIMEOUT))
+    finally:
+        if "stdout" in kw:
+            kw["stdout"].close()
+    if r.returncode != 0 or not os.path.exists(png) or os.path.getsize(png) == 0:
+        if os.path.exists(err):
+            with open(err, encoding="utf-8", errors="replace") as f:
+                sys.stderr.write(f.read()[-2000:])
+        sys.exit("gui-live-shot: %s failed" % scheme)
+    return png
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--out", required=True, help="directory for the PNGs")
+    ap.add_argument("--app", default=DEFAULT_APP, help="hatter.app, or the bare binary (default: the release bundle)")
+    ap.add_argument("--scheme", choices=["light", "dark", "both"], default="both")
+    a = ap.parse_args()
+    if sys.platform != "darwin":
+        sys.exit("gui-live-shot: macOS only; tools/gui-shot draws the page anywhere")
+    app = os.path.abspath(a.app.rstrip("/"))
+    if not os.path.exists(app):
+        sys.exit("gui-live-shot: no app at %s; build it with `cargo tauri build --bundles app`" % app)
+    os.makedirs(a.out, exist_ok=True)
+    out = os.path.abspath(a.out)
+    tmp = tempfile.mkdtemp(prefix="gui-live-shot-")
+    try:
+        fake, log = fake_hatter(tmp)
+        for scheme in (["light", "dark"] if a.scheme == "both" else [a.scheme]):
+            print(shoot(app, fake, tmp, scheme, out))
+        if os.path.exists(log):
+            with open(log, encoding="utf-8") as f:
+                sys.exit("gui-live-shot: the app ran more than reads:\n" + f.read())
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -81,6 +81,17 @@ jobs:
           path: gui-shots/
       - name: Release build
         run: cargo build --release --locked
+      # The real app's page, drawn by WebKit with the window never shown
+      # (#374).
+      - name: Live screenshots
+        if: runner.os == 'macOS'
+        run: python3 ../../tools/gui-live-shot --app target/release/hatter-gui --out ../../gui-live-shots
+      - name: Keep the live screenshots
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v7
+        with:
+          name: gui-live-shots
+          path: gui-live-shots/
 
   # The Android client: the real installer inside a real Termux userland,
   # which has no /tmp and a long TMPDIR. The hat it reaches is Termux's own

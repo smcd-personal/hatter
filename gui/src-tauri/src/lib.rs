@@ -18,6 +18,7 @@ use tauri::{AppHandle, Emitter, Manager, Theme, WebviewUrl, WebviewWindowBuilder
 
 pub mod actions;
 pub mod settings;
+pub mod shot;
 use settings::Settings;
 
 /// The `state --json` schema this app understands (docs/state-json.md).
@@ -327,14 +328,16 @@ fn locate() -> Result<(PathBuf, OsString), String> {
 /// The whole tree, and how long hatter took to make it.
 #[tauri::command]
 async fn state() -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(|| {
+    let r = tauri::async_runtime::spawn_blocking(|| {
         let (bin, path) = locate()?;
         let start = Instant::now();
         let doc = run_state(&bin, &path, STATE_TIMEOUT)?;
         Ok(json!({ "ms": start.elapsed().as_millis() as u64, "doc": doc }))
     })
     .await
-    .map_err(|e| format!("the state task failed: {e}"))?
+    .map_err(|e| format!("the state task failed: {e}"))?;
+    shot::state_answered(&r);
+    r
 }
 
 /// The logins, for the Credentials tab.
@@ -534,6 +537,10 @@ pub fn run() {
             run_action
         ])
         .setup(|app| {
+            let shot = shot::from_env().unwrap_or_else(|e| {
+                eprintln!("hatter shot: {e}");
+                std::process::exit(2);
+            });
             let file = app.path().app_config_dir()?.join("settings.json");
             let (now, problem) = settings::load(&file);
             apply_theme(app.handle(), &now);
@@ -549,6 +556,21 @@ pub fn run() {
                     }
                     _ => {}
                 });
+            }
+
+            // The main window starts hidden (tauri.conf.json): shown here,
+            // or in shot mode never shown, with no Dock or tray icon.
+            if let Some(shot) = shot {
+                #[cfg(target_os = "macos")]
+                app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                if let (Some(theme), Some(w)) = (shot.theme, app.get_webview_window("main")) {
+                    let _ = w.set_theme(Some(theme));
+                }
+                shot::start(app.handle(), shot);
+                return Ok(());
+            }
+            if let Some(w) = app.get_webview_window("main") {
+                w.show()?;
             }
 
             let show = MenuItem::with_id(app, "show", "Show hatter", true, None::<&str>)?;
