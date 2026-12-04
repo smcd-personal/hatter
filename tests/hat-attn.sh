@@ -32,6 +32,14 @@ grep -q '^# hat-attn' "$work/hat-attn" || fail "could not extract hat-attn from 
 out=$(printf '{"hook_event_name":"Stop"}' | env -u TMUX -u TMUX_PANE "$work/hat-attn") \
     || fail "hat-attn outside tmux exited non-zero"
 [[ -z "$out" ]] || fail "hat-attn wrote to stdout: $out"
+# ... except to answer a /snooze, which outside tmux cannot run but must not
+# reach the model either (#375). Any other prompt passes as before.
+out=$(printf '%s' '{"hook_event_name":"UserPromptSubmit","prompt":"/snooze 4h"}' | env -u TMUX -u TMUX_PANE "$work/hat-attn") \
+    || fail "hat-attn outside tmux exited non-zero on /snooze"
+[[ "$(printf '%s' "$out" | jq -r .decision)" == block && "$out" == *"not in a tab hatter manages"* ]] \
+    || fail "/snooze outside tmux: '$out'"
+out=$(printf '%s' '{"hook_event_name":"UserPromptSubmit","prompt":"go"}' | env -u TMUX -u TMUX_PANE "$work/hat-attn")
+[[ -z "$out" ]] || fail "a plain prompt outside tmux got: $out"
 
 # --- hat-attn against a real tmux --------------------------------------------
 if command -v tmux >/dev/null 2>&1; then
@@ -239,12 +247,11 @@ RUN
     ups() {  # ups <prompt> [nested]: a UserPromptSubmit carrying <prompt>
         hook "$(jq -nc --arg p "$1" '{hook_event_name: "UserPromptSubmit", prompt: $p}')" ${2:-}
     }
-    # No hat-snooze on the box: the skill's job, so the prompt goes through.
+    # No hat-snooze on the box: still answered, never the model (#375).
     hook '{"hook_event_name":"Stop"}' >/dev/null
     out=$(ups '/snooze 4h'); settle
-    [[ -z "$out" ]] || fail "/snooze with no hat-snooze was blocked: $out"
-    [[ -n "$(working)" ]] || fail "/snooze with no hat-snooze did not open a turn"
-    hook '{"hook_event_name":"Stop"}' >/dev/null
+    [[ "$(reason "$out")" == "No hat-snooze on this server"* ]] || fail "/snooze with no hat-snooze: '$out'"
+    [[ -z "$(working)" ]] || fail "/snooze with no hat-snooze opened a turn"
 
     mkdir -p "${hs%/*}"
     cat > "$hs" <<STUB
@@ -282,7 +289,7 @@ STUB
 
     # Bare /snooze: say what to type, run nothing.
     out=$(ups '/snooze'); settle
-    [[ "$(reason "$out")" == "Say when:"* && -z "$(snoozes)" ]] || fail "bare /snooze: '$out', ran '$(snoozes)'"
+    [[ "$(reason "$out")" == "Say when."* && -z "$(snoozes)" ]] || fail "bare /snooze: '$out', ran '$(snoozes)'"
 
     # hat-snooze says no: still blocked (a model would only repeat it), with
     # its message.
@@ -296,9 +303,26 @@ STUB
     [[ "$(reason "$out")" == "hat-snooze failed (exit 3) and said nothing" ]] || fail "silent failing hat-snooze: '$out'"
     cp "$work/hs-real" "$hs"
 
-    # Everything else goes to the model, and opens a turn as before.
-    for p in 'go' 'please /snooze 4h' $'/snooze 4h\nthen fix the test' '/snoozer 4h' \
-             '/hatter continue at 5' '/hatter list all' '/hatter'; do
+    # A /snooze or /hatter that cannot run is answered with what is wrong,
+    # and nothing runs: no turn, no transcript sent (#375). The tab's state
+    # is left alone.
+    tmux -L "$k" set-option -w -t "$pane" @hatter-waiting question
+    for c in $'/snooze 4h\nthen fix the test|/snooze takes one line' \
+             '/hatter continue at 5|/hatter knows snooze <when> and list, not '"'continue'" \
+             '/hatter snoze 4h|/hatter knows snooze <when> and list, not '"'snoze'" \
+             '/hatter list all|/hatter list takes nothing after it' \
+             '/hatter|/hatter snooze <when> or /hatter list' \
+             '/hatter snooze|Say when.'; do
+        p=${c%%|*} want=${c#*|}
+        out=$(ups "$p"); settle
+        [[ "$(reason "$out")" == "$want"* ]] || fail "'$p': reason '$(reason "$out")', want '$want...' ($out)"
+        [[ -z "$(snoozes)" && -z "$(working)" ]] || fail "'$p' ran '$(snoozes)' or opened a turn"
+        [[ "$(waiting)" == question ]] || fail "'$p' changed @hatter-waiting to '$(waiting)'"
+    done
+
+    # A prompt that is not a /snooze or /hatter goes to the model, and opens a
+    # turn as before.
+    for p in 'go' 'please /snooze 4h' '/snoozer 4h' '/hatterly' $'see below\n/snooze 4h'; do
         out=$(ups "$p"); settle
         [[ -z "$out" && -z "$(snoozes)" ]] || fail "'$p' was taken: '$out', ran '$(snoozes)'"
         [[ -n "$(working)" ]] || fail "'$p' did not open a turn"

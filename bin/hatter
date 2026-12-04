@@ -3953,8 +3953,9 @@ cat > "$HOME/.local/bin/hat-attn" <<'HATATTN'
 #   done             any other Stop (the turn ended): @hatter-waiting only, no ring
 #   (cleared)        UserPromptSubmit
 #
-# A prompt that is /snooze or /hatter snooze is not a turn at all: hat-attn
-# runs hat-snooze and blocks the prompt, so no model sees it (#371, below).
+# A prompt that starts with /snooze or /hatter is not a turn at all: hat-attn
+# runs it, or says what is wrong, and blocks the prompt, so no model sees it
+# (#371, #375, below).
 #
 # hat-snooze sets a fifth value, woken, with the wake time in @hatter-woke-at;
 # any of the above replaces it, and clears the time.
@@ -3975,10 +3976,95 @@ set -uo pipefail
 
 payload=$(cat 2>/dev/null) || payload=""
 
-[ -n "${TMUX:-}" ] || exit 0
-[ -n "${TMUX_PANE:-}" ] || exit 0
-command -v tmux >/dev/null 2>&1 || exit 0
-command -v jq   >/dev/null 2>&1 || exit 0
+# /snooze and /hatter, answered here with no model turn (#371, #375). As a
+# skill each costs a whole turn, and the turn sends the whole conversation to
+# the model: in an old session, its cache gone, that is the full transcript at
+# full price, for one command or, worse, a typo in one. So any prompt whose
+# first word is /snooze or /hatter belongs to the hook: it runs hat-snooze, or
+# says what is wrong, and blocks the prompt. Claude Code shows the reason to
+# the human and sends nothing to the model. It hands the hook the prompt as
+# typed ("/snooze 4h"), not the expanded skill. The skills stay, for Codex
+# ($snooze, which this leaves alone) and for a Claude without this hook.
+# No Stop follows a blocked prompt, so this never sets @hatter-working.
+#
+# own_parse: is the prompt ours? Sets own_act (snooze, list or error) and
+# own_args (the words of <when>) or own_msg (the error).
+own_usage="/snooze <when>, e.g. /snooze 4h, /snooze tomorrow 9am, /snooze fri at 2pm. /snooze list shows the snoozed tabs."
+own_parse() {
+    local p first
+    own_act="" own_msg="" own_args=()
+    p=$(printf '%s' "$payload" | jq -r '.prompt // empty | tostring | gsub("^\\s+|\\s+$"; "")' 2>/dev/null) || return 1
+    first=${p%%[[:space:]]*}
+    case "$first" in /snooze|/hatter) ;; *) return 1 ;; esac
+    case "$p" in
+        *$'\n'*|*$'\r'*)
+            own_act=error own_msg="$first takes one line with nothing after it, so nothing was sent. $own_usage"
+            return 0 ;;
+    esac
+    read -r -a own_args <<EOF
+$p
+EOF
+    if [ "$first" = /hatter ]; then
+        case "${own_args[1]:-}" in
+            snooze) own_args=("${own_args[@]:1}") ;;
+            list) [ "${#own_args[@]}" -eq 2 ] && own_args=(/snooze list) \
+                    || { own_act=error own_msg="/hatter list takes nothing after it. $own_usage"; return 0; } ;;
+            "") own_act=error own_msg="/hatter snooze <when> or /hatter list. $own_usage"; return 0 ;;
+            *) own_act=error own_msg="/hatter knows snooze <when> and list, not '${own_args[1]}'. $own_usage"; return 0 ;;
+        esac
+    fi
+    own_args=("${own_args[@]:1}")
+    if [ "${#own_args[@]}" -eq 0 ]; then
+        own_act=error own_msg="Say when. $own_usage"
+    elif [ "${#own_args[@]}" -eq 1 ] && [ "${own_args[0]}" = list ]; then
+        own_act=list
+    else
+        own_act=snooze
+    fi
+    return 0
+}
+own_block() {  # The one thing hat-attn writes on stdout: the hook's answer.
+    jq -nc --arg r "$1" '{decision: "block", reason: $r}'
+}
+own_answer() {
+    local hs out rc=0
+    [ "$own_act" != error ] || { own_block "$own_msg"; return 0; }
+    hs="$HOME/.local/bin/hat-snooze"
+    [ -x "$hs" ] || { own_block "No hat-snooze on this server, so nothing was snoozed. Run hatter provision for this hat on your computer."; return 0; }
+    if [ "$own_act" = list ]; then
+        out=$(hatsnooze "$hs" list --text 2>&1) || rc=$?
+    else
+        out=$(hatsnooze "$hs" snooze -- "${own_args[@]}" 2>&1) || rc=$?
+        if [ "$rc" -eq 0 ]; then
+            # Where the turn that ran the skill would have left it: done.
+            tmux set-option -w -t "$TMUX_PANE" @hatter-waiting done 2>/dev/null
+            tmux set-option -wu -t "$TMUX_PANE" @hatter-woke-at 2>/dev/null
+        fi
+    fi
+    if [ -z "$out" ]; then
+        case "$rc" in
+            0) out="hat-snooze printed nothing" ;;
+            124) out="hat-snooze took over 30s and was stopped; the tab may or may not be snoozed (check: /snooze list)" ;;
+            *) out="hat-snooze failed (exit $rc) and said nothing" ;;
+        esac
+    fi
+    own_block "$out"
+}
+hatsnooze() {  # a stuck tmux must not hang the session; the hook limit is 60s
+    if command -v timeout >/dev/null 2>&1; then timeout 30 "$@"; else "$@"; fi
+}
+
+command -v jq >/dev/null 2>&1 || exit 0
+# Outside tmux there is no tab to flag or snooze. A /snooze still gets its
+# answer rather than a model turn. (No nested-agent check here: it needs the
+# pane, and an agent's own /snooze outside tmux is refused either way.)
+if [ -z "${TMUX:-}" ] || [ -z "${TMUX_PANE:-}" ] || ! command -v tmux >/dev/null 2>&1; then
+    if [ "$(printf '%s' "$payload" | jq -r '.hook_event_name // empty' 2>/dev/null)" = UserPromptSubmit ] \
+        && own_parse; then
+        own_block "This session is not in a tab hatter manages (no tmux here), so it cannot be snoozed. Nothing was sent."
+    fi
+    exit 0
+fi
 
 # Split on \037, not a tab: tab is IFS whitespace, so `read` would fold an
 # empty middle field away and shift the tool name into the wrong variable.
@@ -4057,61 +4143,9 @@ while [ "${pid:-0}" -gt 1 ] 2>/dev/null && [ "$n" -lt 40 ]; do
     n=$((n + 1))
 done
 
-# /snooze and /hatter snooze, done here with no model turn (#371). As a skill
-# they cost a whole turn, and the turn sends the whole conversation to the
-# model: in an old session, with its cache gone, that is the full transcript
-# at full price to run one command. Instead the hook runs hat-snooze itself
-# and blocks the prompt, which shows the reason to the human and sends nothing
-# to the model. Claude Code hands the hook the prompt as typed ("/snooze 4h"),
-# not the expanded skill. Anything it is not sure of goes to the model as
-# before, where the skill does the same: more than one line, other /hatter
-# words, no hat-snooze here. Codex's form is $snooze, which this leaves alone.
-# No Stop follows a blocked prompt, so this must not set @hatter-working.
-own_command() {
-    local p w hs out rc=0
-    p=$(printf '%s' "$payload" | jq -r '.prompt // empty | tostring | gsub("^\\s+|\\s+$"; "")' 2>/dev/null) || return 1
-    case "$p" in ""|*$'\n'*|*$'\r'*) return 1 ;; esac
-    read -r -a w <<EOF
-$p
-EOF
-    case "${w[0]:-}" in
-        /snooze) w=("${w[@]:1}") ;;
-        /hatter)
-            case "${w[1]:-}" in
-                snooze) w=("${w[@]:2}") ;;
-                list) [ "${#w[@]}" -eq 2 ] || return 1; w=(list) ;;
-                *) return 1 ;;
-            esac ;;
-        *) return 1 ;;
-    esac
-    hs="$HOME/.local/bin/hat-snooze"
-    [ -x "$hs" ] || return 1
-    tmux set-option -w -t "$TMUX_PANE" @hatter-waiting done 2>/dev/null
-    tmux set-option -wu -t "$TMUX_PANE" @hatter-woke-at 2>/dev/null
-    if [ "${#w[@]}" -eq 0 ]; then
-        out="Say when: /snooze 4h, /snooze tomorrow 9am, /snooze fri at 2pm. /snooze list shows the snoozed tabs."
-    elif [ "${#w[@]}" -eq 1 ] && [ "${w[0]}" = list ]; then
-        out=$(hatsnooze "$hs" list --text 2>&1) || rc=$?
-    else
-        out=$(hatsnooze "$hs" snooze -- "${w[@]}" 2>&1) || rc=$?
-    fi
-    if [ -z "$out" ]; then
-        case "$rc" in
-            0) out="hat-snooze printed nothing" ;;
-            124) out="hat-snooze took over 30s and was stopped; the tab may or may not be snoozed (check: /snooze list)" ;;
-            *) out="hat-snooze failed (exit $rc) and said nothing" ;;
-        esac
-    fi
-    # The one thing hat-attn writes on stdout: the hook's answer.
-    jq -nc --arg r "$out" '{decision: "block", reason: $r}'
-}
-hatsnooze() {  # a stuck tmux must not hang the session; the hook limit is 60s
-    if command -v timeout >/dev/null 2>&1; then timeout 30 "$@"; else "$@"; fi
-}
-
 case "$ev" in
     UserPromptSubmit)
-        own_command && exit 0
+        own_parse && { own_answer; exit 0; }
         tmux set-option -wu -t "$TMUX_PANE" @hatter-waiting 2>/dev/null
         tmux set-option -wu -t "$TMUX_PANE" @hatter-woke-at 2>/dev/null
         tmux set-option -w -t "$TMUX_PANE" @hatter-working "$(date +%s)" 2>/dev/null
@@ -18589,10 +18623,11 @@ the Mac being involved at all:
                  Code's skills folder where claude is installed, and in
                  ~/.agents/skills where codex is. Rewritten on each provision;
                  a SKILL.md there that hatter did not write is left alone.
-                 In Claude Code, hat-attn catches a one-line /snooze <when>,
-                 /snooze list, /hatter snooze <when> or /hatter list and runs
-                 it with no model turn, so nothing is sent to the model; the
-                 skill handles anything else.
+                 In Claude Code, hat-attn answers any prompt that starts
+                 with /snooze or /hatter itself, with no model turn: it runs
+                 it, or says what is wrong (a typo, a second line, no tmux),
+                 so nothing is sent to the model. The skill is for Codex and
+                 for a Claude without the hook.
   - hat-restore  replays the registry at boot: sessions, windows, names, working
                  directories, and `claude --resume <id>` in each pane.
                  --dry-run prints the plan; --no-agents rebuilds plain shells;
