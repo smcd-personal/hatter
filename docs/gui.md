@@ -234,9 +234,26 @@ command the stub can't answer puts a red banner across the shot. CI runs it on m
 
 The shots are Chromium's drawing, which is what Windows uses (WebView2).
 macOS draws the app with WebKit, so its fonts and form controls differ a
-little. What only the real app shows still needs it: the title bar and window
-buttons, the menus, the tray, the About panel, and anything that crosses into
-Rust (a command, an event, a permission).
+little.
+
+`tools/gui-live-shot --out DIR` takes the real macOS app instead, also
+without a window on screen: it writes `live-hats-light.png` and
+`live-hats-dark.png` of the starting view, drawn by WebKit from what the Rust
+side read from a stand-in hatter that answers from the same fixtures. It runs
+the app in shot mode (`HATTER_GUI_SHOT=<file.png>`, with
+`HATTER_GUI_SHOT_THEME=light` or `dark`): the window is never shown, there is
+no Dock or tray icon, and once the page has hatter's state WebKit writes its
+own picture of the page and the app quits. A capture of the window from
+outside (`screencapture -l`) can't do this: macOS stops drawing a window that
+is hidden or covered, so it comes out blank. `--app` takes a bundle (started
+with `open -g`, so focus never moves; the default is the release bundle from
+`cargo tauri build --bundles app`) or the bare binary (run directly, as CI
+does). The stand-in fails the run if the app asks hatter for anything but
+the three reads.
+
+What neither tool shows still needs the window in front: the title bar and
+window buttons, the menus, the tray, the About panel, and clicks that go
+through to hatter.
 
 ## The logo
 
