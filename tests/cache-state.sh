@@ -136,14 +136,20 @@ out=$(facts '{}' '{"ctx":160000,"used_pct":40,"env":{"idle_min":"150000"}}')
 expect "a lower idle threshold: 160K compacts" "$(is "$(f "$out" '[.idle_compacts, .band] | map(tostring) | join(" ")')" "true idle")"
 out=$(facts '{}' '{"ctx":120000,"used_pct":30,"env":{"idle_min":"5000"}}')
 expect "an idle threshold under 100K counts as 100K" "$(is "$(f "$out" '.idle_compacts')" "true")"
+out=$(facts '{}' '{"version":"2.1.337-beta.1","ctx":250000,"used_pct":63}')
+expect "a version with a suffix reads as its numbers" "$(is "$(f "$out" '[.idle_compacts, .window] | map(tostring) | join(" ")')" "true 400000")"
 out=$(facts '{}' '{"version":"2.1.280","ctx":250000,"used_pct":25}')
 expect "before 2.1.290 there is no idle compaction" "$(is "$(f "$out" '.idle_compacts')" "false")"
 
 # Trust.
-out=$(facts "{\"last\":$((NOW - 400))}" "$big")
-expect "transcript 200s past the record: stale, no deadline" "$(is "$(f "$out" "$pick")" "unknown stale null false null null null idle")"
-out=$(facts "{\"last\":$((NOW - 480))}" "$big")
-expect "transcript 120s past the record: still trusted" "$(is "$(f "$out" '.state')" "warm")"
+out=$(facts '{}' "$big" '{}' "{\"assistant\":$((NOW - 400))}")
+expect "an assistant line 200s past the record: stale, no deadline" "$(is "$(f "$out" "$pick")" "unknown stale null false null null null idle")"
+out=$(facts '{}' "$big" '{}' "{\"assistant\":$((NOW - 480))}")
+expect "an assistant line 120s past the record: still trusted" "$(is "$(f "$out" '.state')" "warm")"
+# A prompt, /context or a long tool call moves the transcript but runs no
+# status line: not stale, and the deadline holds.
+out=$(facts "{\"last\":$((NOW - 60))}" "$big" '{}' "{\"assistant\":$((NOW - 600))}")
+expect "a user line past the record is not stale" "$(is "$(f "$out" '[.state, .deadline_in] | map(tostring) | join(" ")')" "warm 2700")"
 out=$(facts "{\"last\":$((NOW - 7200))}" "{\"observed\":$((NOW - 7200)),\"expires_at\":$((NOW - 3600))}")
 expect "past expiry: cold, no deadline" "$(is "$(f "$out" "$pick")" "cold null null false null null null light")"
 out=$(facts '{}' '{"expires_at":null}')
@@ -187,6 +193,16 @@ out=$(run_sl "not json")
 expect "hat-statusline: bad input still runs the kept status line" "$(is "$out" "mine:")"
 out=$(run_sl '{"session_id":"../x"}')
 expect "hat-statusline: a session id that is not a name writes nothing" "$(is "$(ls "$st/cache" | tr '\n' ' ')" "abc-123.json ")"
+# A kept command that is hat-statusline again runs once, not forever.
+printf '%s' "$sl" > "$st/statusline-inner"
+out=$(printf '%s' "$input" | env -i HOME="$sh_home" PATH="$PATH" perl -e 'alarm 10; exec @ARGV' "$sl"; echo "rc=$?")
+expect "hat-statusline: a kept command that is itself ends at once" "$(is "$out" "rc=0")"
+# XDG_STATE_HOME moves both the record and the kept command, as provision writes it.
+xdg="$work/xdg"; mkdir -p "$xdg/hatter"
+printf '%s' 'printf xdg' > "$xdg/hatter/statusline-inner"
+out=$(printf '%s' "$input" | env -i HOME="$sh_home" XDG_STATE_HOME="$xdg" PATH="$PATH" "$sl")
+expect "hat-statusline: XDG_STATE_HOME holds the kept command and the record" \
+    "$(is "$out $(ls "$xdg/hatter/cache")" "xdg abc-123.json")"
 nojq="$work/nojq"; mkdir -p "$nojq"
 for c in sh cat date mkdir mv rm find printf tr; do p=$(command -v "$c") && ln -sf "$p" "$nojq/$c"; done
 printf '%s' 'printf kept' > "$st/statusline-inner"
@@ -217,6 +233,17 @@ jq '.statusLine.command = "my-new-line"' "$wh/.claude/settings.json" > "$work/s"
 wire
 expect "wiring: a status line set since is wrapped again" \
     "$(is "$(jq -r .statusLine.command "$wh/.claude/settings.json") $(cat "$wh/.local/state/hatter/statusline-inner")" "$wh/.local/bin/hat-statusline my-new-line")"
+printf '%s' 'kept-line' > "$wh/.local/state/hatter/statusline-inner"
+jq '.statusLine.command = "~/.local/bin/hat-statusline"' "$wh/.claude/settings.json" > "$work/s" && cat "$work/s" > "$wh/.claude/settings.json"
+wire
+expect "wiring: another spelling of hat-statusline is pointed here, never kept" \
+    "$(is "$(jq -r .statusLine.command "$wh/.claude/settings.json") $(cat "$wh/.local/state/hatter/statusline-inner")" "$wh/.local/bin/hat-statusline kept-line")"
+mkdir -p "$work/xdgw"
+HOME="$wh" XDG_STATE_HOME="$work/xdgw" claude_settings="$wh/.claude/settings.json" bash "$wiring" >/dev/null 2>&1
+jq '.statusLine.command = "xdg-line"' "$wh/.claude/settings.json" > "$work/s" && cat "$work/s" > "$wh/.claude/settings.json"
+HOME="$wh" XDG_STATE_HOME="$work/xdgw" claude_settings="$wh/.claude/settings.json" bash "$wiring" >/dev/null 2>&1
+expect "wiring: with XDG_STATE_HOME the command is kept where hat-statusline reads it" \
+    "$(is "$(cat "$work/xdgw/hatter/statusline-inner")" "xdg-line")"
 echo '{"model": "opus"}' > "$wh/.claude/settings.json"
 wire
 want_sl=$(jq -nc --arg c "$wh/.local/bin/hat-statusline" '{type: "command", command: $c}')

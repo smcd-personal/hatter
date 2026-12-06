@@ -5984,7 +5984,9 @@ fi
 # does, so hatter's helper becomes the status line command and runs the one
 # that was there before, on the same input. ps and state read the files it
 # writes, on the ssh they already make.
-cat > "$HOME/.local/bin/hat-statusline" <<'HATSTATUSLINE'
+# Written whole and moved over: Claude Code runs it on every reply, and one
+# run must never read half a file.
+cat > "$HOME/.local/bin/hat-statusline.new" <<'HATSTATUSLINE'
 #!/bin/sh
 # hat-statusline - Claude Code's status line command, put in place by
 # `hatter provision`.
@@ -6039,24 +6041,38 @@ if command -v jq >/dev/null 2>&1; then
         fi
     ) >/dev/null 2>&1 </dev/null
 fi
+# A kept command that comes back here would run forever: once is enough.
+[ -z "${HAT_STATUSLINE_INNER:-}" ] || exit 0
 inner=$(cat "$st/statusline-inner" 2>/dev/null) || inner=""
 [ -n "$inner" ] || exit 0
+HAT_STATUSLINE_INNER=1; export HAT_STATUSLINE_INNER
 printf '%s' "$input" | exec /bin/sh -c "$inner"
 HATSTATUSLINE
-chmod +x "$HOME/.local/bin/hat-statusline"
+chmod +x "$HOME/.local/bin/hat-statusline.new"
+mv -f "$HOME/.local/bin/hat-statusline.new" "$HOME/.local/bin/hat-statusline"
 
 # >>> hat-statusline wiring >>>
 # statusLine.command becomes hat-statusline, and the command it replaces is
 # kept for it to run. Only the command changes: padding and refreshInterval
 # stay. Already hat-statusline: nothing to do. Anything else, a status line
 # set since the last provision included, is kept and wrapped again.
-statusline_inner="$HOME/.local/state/hatter/statusline-inner"
+statusline_inner="${XDG_STATE_HOME:-$HOME/.local/state}/hatter/statusline-inner"   # where hat-statusline reads it
 statusline_cmd="$HOME/.local/bin/hat-statusline"
 if [ -f "$claude_settings" ] && command -v jq >/dev/null 2>&1; then
     if ! cur_sl=$(jq -r '.statusLine.command // "" | strings' "$claude_settings" 2>/dev/null); then
         echo "WARNING: could not read $claude_settings - status line left alone" >&2
     elif [ "$cur_sl" = "$statusline_cmd" ]; then
         echo "hat-statusline already in $claude_settings"
+    elif case "$cur_sl" in *hat-statusline*) true ;; *) false ;; esac; then
+        # Another spelling of it (~/.local/bin/..., a synced settings file):
+        # kept, it would run itself. Pointed at this one, the kept command stays.
+        if jq --arg c "$statusline_cmd" '.statusLine.command = $c' "$claude_settings" > "$claude_settings.hatter.new" \
+            && cat "$claude_settings.hatter.new" > "$claude_settings"; then
+            echo "hat-statusline in $claude_settings pointed at $statusline_cmd"
+        else
+            echo "WARNING: could not update $claude_settings - left unchanged" >&2
+        fi
+        rm -f "$claude_settings.hatter.new"
     else
         mkdir -p "$(dirname "$statusline_inner")"
         [ -e "$claude_settings.hatter.bak" ] || cp "$claude_settings" "$claude_settings.hatter.bak"
@@ -9393,7 +9409,8 @@ cmd_find() {
 #  22 cache: one line of JSON for a Claude session, empty otherwise (#383):
 #     {"now": <the server's clock>, "set": <compaction settings>,
 #      "obs": <hat-statusline's record, or null>, "compacted": <epoch or
-#      null>, "trigger": <"auto", "manual", ... or "">}
+#      null>, "trigger": <"auto", "manual", ... or "">, "assistant": <the
+#      last assistant line, epoch or null>}
 #
 # Then one "@@hatter-sess <name>\037<clients>\037<control-mode clients>" per
 # tmux session. Times are epoch seconds, empty when unknown. "@@hatter-err
@@ -9433,15 +9450,17 @@ NOW="${HAT_NOW:-$(date +%s)}"
 claude_set=$(jq -c '{idle: .idleCompaction, auto: .autoCompactEnabled, window: .autoCompactWindow}' \
     "$cfg/settings.json" 2>/dev/null) || claude_set=""
 [ -n "$claude_set" ] || claude_set='{}'
-# cache_field <session id> <compaction "<epoch> <trigger>">: one line of JSON.
+# cache_field <session id> <compaction "<epoch> <trigger>"> <last assistant
+# line>: one line of JSON.
 cache_field() {
-    local obs="" at="${2%% *}" trig=""
+    local obs="" at="${2%% *}" trig="" la="${3:-}"
     case "$1" in ""|*[!A-Za-z0-9_-]*) ;; *) obs=$(tr -d '\n\037' < "$CACHE/$1.json" 2>/dev/null) || obs="" ;; esac
     case "$2" in *" "*) trig=${2#* } ;; esac
     case "$at" in ""|*[!0-9]*) at=null ;; esac
     case "$trig" in *[!a-z]*) trig="" ;; esac
-    printf '{"now":%s,"set":%s,"obs":%s,"compacted":%s,"trigger":"%s"}' \
-        "$NOW" "$claude_set" "${obs:-null}" "$at" "$trig"
+    case "$la" in ""|*[!0-9]*) la=null ;; esac
+    printf '{"now":%s,"set":%s,"obs":%s,"compacted":%s,"trigger":"%s","assistant":%s}' \
+        "$NOW" "$claude_set" "${obs:-null}" "$at" "$trig" "$la"
 }
 
 slug() { printf '%s' "$1" | tr -c 'A-Za-z0-9_.@-' '_'; }
@@ -9460,7 +9479,8 @@ first_said() {
 
 # From the transcript's last 4 MB: model, model asked for, context in use,
 # last said, oldest open tool call, last compaction ("<epoch> <trigger>",
-# from Claude Code's compact_boundary marker), last prompt. A cut first line is skipped
+# from Claude Code's compact_boundary marker), the last assistant line (what
+# runs the status line), last prompt. A cut first line is skipped
 # by fromjson?. The open tool calls follow hat-hibernate's `said`: one is open
 # until a tool_result names it, and a new prompt starts over. Context is the
 # last real turn's whole input: uncached, cache read and cache written.
@@ -9475,7 +9495,7 @@ tail_facts() {
                         else [.[]? | objects | select(.type == "text") | .text | strings] | join(" ") end
                      else "" end;
             reduce (inputs | fromjson? | objects) as $l
-                ({m: "", rm: "", ctx: "", last: "", p: {}, lp: "", up: "", cb: ""};
+                ({m: "", rm: "", ctx: "", last: "", p: {}, lp: "", up: "", cb: "", la: ""};
                  if $l.type == "last-prompt" then .lp = ($l.lastPrompt // .lp | tostring)
                  elif $l.type == "system" then
                    if $l.subtype == "compact_boundary" and ($l.isSidechain // false | not) then
@@ -9487,6 +9507,7 @@ tail_facts() {
                    (first(($l.timestamp | strings | sub("\\.[0-9]+"; "") | fromdateiso8601?), null)) as $t
                    | [$l.message.content | arrays | .[] | objects] as $items
                    | (if $t != null then .last = $t else . end)
+                   | (if $t != null and $l.type == "assistant" then .la = $t else . end)
                    | if $l.type == "assistant" then
                        (if ($l.message.model // "<synthetic>") != "<synthetic>" then
                           .m = $l.message.model
@@ -9507,7 +9528,7 @@ tail_facts() {
                          then .p = {} | .up = $x else . end
                      end
                  end)
-            | [.m, .rm, (.ctx | tostring), (.last | tostring), ([.p[]] | min // 0 | tostring), .cb,
+            | [.m, .rm, (.ctx | tostring), (.last | tostring), ([.p[]] | min // 0 | tostring), .cb, (.la | tostring),
                (if .up != "" then .up else .lp end)]
             | map(gsub("[\u001f\t\r\n]"; " ")) | join("\u001f")' 2>/dev/null
 }
@@ -9578,14 +9599,14 @@ EOF
         facts=$(tail_facts "$t")
         first=$(first_said "$t")
     fi
-    IFS="$US" read -r m rm ctx last pend cb prompt <<EOF
+    IFS="$US" read -r m rm ctx last pend cb la prompt <<EOF
 $facts
 EOF
     printf 'live\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037\037%s\n' \
         "$s" "$i" "$w" "$(printf '%s' "$n" | clean)" "$pin" "$snz" "$wait" "$akind" \
         "$( [ -n "$akind" ] && printf '%s' "${sid:-}")" "${m:-}" "${rm:-}" "${ctx:-}" "$first" "${last:-}" "${pend:-}" \
         "$astart" "$(printf '%s' "$cwd" | clean)" "$(printf '%s' "${prompt:-}" | cut -c1-300)" "$cmd" \
-        "$( [ "$akind" = claude ] && cache_field "${sid:-}" "${cb:-}")"
+        "$( [ "$akind" = claude ] && cache_field "${sid:-}" "${cb:-}" "${la:-}")"
     ) > "$out/$(printf '%05d' "$k")" &
 done <<WINS
 $(printf '%s\n' "$wins" | tr '\t' '\037')
@@ -9617,12 +9638,12 @@ EOF
     [ -n "${sid:-}" ] || continue
     facts="" first=""
     if t=$(transcript "$sid"); then facts=$(tail_facts "$t"); first=$(first_said "$t"); fi
-    IFS="$US" read -r m rm ctx last pend cb prompt <<EOF
+    IFS="$US" read -r m rm ctx last pend cb la prompt <<EOF
 $facts
 EOF
     printf 'asleep\037%s\037%s\037\037%s\037\037\037\037\037%s\037%s\037%s\037%s\037%s\037%s\0370\037\037%s\037%s\037\037%s\037%s\n' \
         "$from" "$idx" "$name" "$sid" "${m:-}" "${rm:-}" "${ctx:-}" "$first" "${last:-}" "$cwd" \
-        "$(printf '%s' "${prompt:-}" | cut -c1-300)" "${since:-}" "$(cache_field "$sid" "${cb:-}")"
+        "$(printf '%s' "${prompt:-}" | cut -c1-300)" "${since:-}" "$(cache_field "$sid" "${cb:-}" "${la:-}")"
 done <<EOF
 $hib
 EOF
@@ -9714,10 +9735,11 @@ def CACHE_LIGHT: 150000;       # under this a session is light
 def CACHE_NEAR: 30000;         # this close to the limit, it is at the limit
 def CACHE_IDLE_MIN: 200000;    # CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS when unset
 def CACHE_IDLE_FLOOR: 100000;  # the lowest that variable is taken as
-def CACHE_STALE: 120;          # a transcript this far past the record means it is behind
+def CACHE_STALE: 120;          # an assistant line this far past the record means it is behind
 def cnum: if type == "number" then . elif type == "string" then (tonumber? // null) else null end;
 # 2.1.337 -> 2001337; anything else 0, which is older than every version.
-def vnum: if type == "string" then (split(".") | map(tonumber? // 0) | .[0] * 1000000 + (.[1] // 0) * 1000 + (.[2] // 0))
+def vnum: if type == "string" then (split(".") | map((capture("^(?<n>[0-9]+)").n // "0") | tonumber)
+                                     | .[0] * 1000000 + (.[1] // 0) * 1000 + (.[2] // 0))
           else 0 end;
 def env_on: . != null and . != "" and . != "0" and (ascii_downcase != "false");
 # The auto-compact window this session runs with. Claude Code 2.1.336 and
@@ -9759,7 +9781,7 @@ def cache_facts:
      else null end) as $cmp
   | (if $o == null then "no status line data"
      elif $ttl == null then "no cache data"
-     elif .last != null and $obs != null and .last > $obs + CACHE_STALE then "stale"
+     elif ($c.assistant | cnum) as $la | $la != null and $obs != null and $la > $obs + CACHE_STALE then "stale"
      else null end) as $why
   | (if $exp != null and $ttl != null then $exp - $ttl else null end) as $lastreq
   | (if $why != null or $now == null then "unknown"
