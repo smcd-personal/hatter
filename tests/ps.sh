@@ -158,9 +158,10 @@ want main group Atlas
 want main tab "* main"      # pinned
 want sh model -
 want main cwd /srv/a        # in --json, though not in the table
-# The keys, in the order ps --json has always printed them (#210 rebuilt it).
+# The keys, in the order ps --json has always printed them (#210 rebuilt it),
+# then cache (#383) at the end.
 keys=$(jq -r '.[0] | keys_unsorted | join(" ")' <<<"$out")
-[ "$keys" = "hat status group workspace tab model ctx idle age cwd last_prompt session_id window_id" ] \
+[ "$keys" = "hat status group workspace tab model ctx idle age cwd last_prompt session_id window_id cache" ] \
     || fail "--json keys: $keys"
 
 # --- a hat whose server is not reached: a warning, and nothing listed ---------

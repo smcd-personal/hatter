@@ -110,8 +110,8 @@ and in each row of `hatter ps --json`, with the same values. A `ps --json`
 row also has `hat`, `group`, `workspace`, `tab` (the title, with `* ` in
 front when pinned) and `window_id`.
 
-Every value is a string. A value that is not known is `-`, except
-`session_id`, which is empty.
+Every value is a string, except `cache`. A value that is not known is `-`,
+except `session_id`, which is empty.
 
 | Field | Meaning |
 |---|---|
@@ -123,3 +123,45 @@ Every value is a string. A value that is not known is `-`, except
 | `cwd` | The working directory, with the home directory shown as `~` |
 | `last_prompt` | The last thing you typed, cut to 300 characters |
 | `session_id` | The Claude session id. Empty when no agent runs |
+| `cache` | The session's [prompt cache](#cache): an object, or null for a shell tab and a Codex tab |
+
+## Cache
+
+How long a Claude session's prompt cache has before it goes cold, or before
+Claude Code compacts the session while it sits idle, and what is lost then.
+It comes from Claude Code's status line input, which `hatter provision` taps
+with `hat-statusline` (see `hatter help provision`). A session that has not
+run the status line since, or a status line set in a project's settings,
+shows `unknown`.
+
+Numbers are whole numbers or null. Every time is epoch seconds by the
+hat's own clock, and every `*_in` is seconds from `now`, also the hat's
+clock: count down from when you read the document, and the clocks of
+different machines never need to agree.
+
+| Field | Meaning |
+|---|---|
+| `state` | `warm`: cached, with a deadline. `cold`: past expiry, or nothing cached; no deadline. `unknown`: no claim, and no deadline |
+| `why` | Why `unknown`: `no status line data`, `no cache data` (the session has had no response, or Claude Code is older than 2.1.251), or `stale` (the transcript has a reply from the agent more than 2 minutes newer than the status line's last run, so a request went unrecorded; a prompt or a long tool call alone does not count). Null otherwise |
+| `now` | The hat's clock when the document was made |
+| `observed` | When the status line last ran. An old value is fine: an idle session's status line does not run, and what it recorded still holds |
+| `age` | `now - observed` |
+| `ttl` | The cache lifetime in force: 3600 or 300 |
+| `last_request` | When the cache was last written or read: its expiry less `ttl` |
+| `expires_in` | Seconds until the cache goes cold. Null unless `warm` |
+| `idle_compacts` | Claude Code will compact the session at `idle_compacts_in`: the turn has ended (status `waiting`, never `approval` or `question`), the agent runs, the cache lives an hour, context is at least the idle threshold, and auto-compaction and idle compaction are on. False once that moment passes with no compaction seen: the deadline is then the expiry again |
+| `idle_compacts_in` | Seconds until idle compaction, 55 minutes after `last_request`. Null unless `idle_compacts` |
+| `deadline_in` | The earlier of `idle_compacts_in` and `expires_in`. Null unless `warm` |
+| `loss` | What is lost at the deadline: `context` (compacted) or `money` (the next prompt writes `recache_tokens` to the cache again). Null unless `warm` |
+| `recache_tokens` | Tokens the next prompt writes again if the cache is cold by then |
+| `ctx` | Context in use, in tokens: from the status line, else from the transcript |
+| `window` | The auto-compact window this session runs with. Read from the session itself on Claude Code 2.1.336 and later, so a session resumed past 400K shows its 1M window |
+| `limit` | Where the session compacts by size: `window` less 33K (about 367K on 400K, 967K on 1M). With auto-compaction off, the model's window, where it stops instead |
+| `band` | `light` (under 150K), `heavy` (150K up to the idle threshold), `idle` (at least the idle threshold, with idle compaction on), `limit` (within 30K of `limit`) |
+| `compacted` | `{"at": <epoch>, "trigger": "auto", "manual" or null}`: the last compaction the transcript records. Null when it records none. A compaction is never inferred from the clock |
+
+The idle threshold is 200K, or `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` (at
+least 100K) in the environment Claude Code runs with. `idleCompaction` and
+`autoCompactEnabled` are read from the user settings file Claude Code reads
+on the hat; `DISABLE_AUTO_COMPACT` and `DISABLE_COMPACT` from Claude Code's
+environment.
