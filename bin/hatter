@@ -10311,6 +10311,327 @@ cmd_state() {
     return 0
 }
 
+
+# ---------------------------------------------------------------------- next
+# hatter next --list | --json (#384): the queue of Claude sessions to attend
+# to before their prompt cache goes cold or they are compacted, built from the
+# cache facts state --json carries (#383).
+#
+# Reading it never waits on ssh. queue_refresh reads state once and keeps
+# each session's facts in a snapshot; the autosave timer runs it every minute,
+# and --list starts one in the background when the snapshot is getting old.
+# The queue itself is worked out at read time from the snapshot and the
+# clock, by queue_plan, a pure function the tests drive directly.
+#
+# Files, all under QUEUE_DIR:
+#   snapshot.json  {fetched, entries: [...], lost: [...]}, from queue_refresh
+#   passed         "<session id> <epoch>" lines: sessions passed over with
+#                  Next; each counts until the session's next request
+#   visit-seconds  the measured length of a visit; 180 until there is one
+QUEUE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/hatter/queue"
+QUEUE_SCHEMA=1
+# A snapshot this old says nothing: no session in it is offered.
+QUEUE_STALE=180
+# --list refreshes in the background once the snapshot is this old.
+QUEUE_REFRESH_AFTER=50
+# A lost session's line stays this long.
+QUEUE_LOST_KEEP=900
+
+# shellcheck disable=SC2016
+QUEUE_JQ='
+# The rules, every threshold here and nowhere else.
+def Q_ROOM: 900;      # nearness and passed-over order only while every slack stays over this
+def Q_HEADSUP: 900;   # steps, from slack
+def Q_SOON: 300;
+def Q_NOW: 120;
+def Q_NEEDS: ["approval", "question", "waiting", "idle"];
+
+# The step for a slack and a time left.
+def q_step($slack; $left):
+    if $left <= 0 then "lost"
+    elif $slack <= Q_NOW then "now"
+    elif $slack <= Q_SOON then "soon"
+    elif $slack <= Q_HEADSUP then "heads-up"
+    else "calm" end;
+
+# Earliest deadline first; ties to context loss before money, then the larger.
+def q_edf: [.left, (if .loss == "context" then 0 else 1 end), -(.ctx // 0), .session_id];
+# What losing it costs, for choosing what to give up: context weighs three times money.
+def q_value: if .loss == "context" then 3 * (.ctx // 0) else (.recache_tokens // .ctx // 0) end;
+# Slack at each place of an ordered list: time left, less the visits ahead, less its own.
+def q_slacks($v): . as $l | [range(length) as $i | $l[$i].left - ($i + 1) * $v];
+def q_roomy($v): all(q_slacks($v)[]; . > Q_ROOM);
+# How close to where the user is: 0 same workspace, 1 same group, 2 same hat,
+# 3 elsewhere. Workspace and group are compared within one hat.
+def q_near($here):
+    if $here == null or $here.hat == null or .hat != $here.hat then 3
+    elif $here.workspace != null and .workspace == $here.workspace then 0
+    elif $here.group != null and .group == $here.group then 1
+    else 2 end;
+def q_pref($here): [(if .passed then 1 else 0 end), q_near($here)] + q_edf;
+def q_near_why($n): ["same workspace", "same group", "same hat"][$n];
+
+# Is a session a candidate: warm, needing the user, with a deadline.
+def q_candidate: .state == "warm" and .left != null and (.status as $s | any(Q_NEEDS[]; . == $s));
+
+# Every session to give up so the rest can be reached, walking in deadline
+# order: when one cannot be reached, the least valuable so far goes. Input is
+# in deadline order; out comes {keep, drop}, keep still in that order.
+def q_reachable($v):
+    reduce .[] as $e ({keep: [], drop: []};
+        .keep += [$e]
+        | if $e.left - (.keep | length) * $v < 0 then
+            (.keep | min_by([q_value, -.left])) as $m
+            | .drop += [$m | .why = "cannot be reached with the others in time; least to lose"]
+            | .keep |= map(select(.session_id != $m.session_id))
+          else . end);
+
+# The order of the sessions that can all be reached. Deadline order, unless
+# every slack stays over Q_ROOM: then, place by place, the most preferred
+# session (not passed over, then nearest) whose choice still leaves every
+# slack over Q_ROOM with the rest in deadline order.
+def q_order($v; $here):
+    sort_by(q_edf) as $edf
+    | if ($edf | q_roomy($v)) | not then
+        $edf | map(.why = (if .passed then "passed over, but time is short: deadline order"
+                           else "earliest deadline" end))
+      else
+        {placed: [], rest: $edf}
+        | until(.rest | length == 0;
+            . as $st
+            | ($st.rest | sort_by(q_pref($here))) as $prefs
+            | first($prefs[] as $c
+                    | ($st.placed + [$c] + ($st.rest | map(select(.session_id != $c.session_id))))
+                    | select(q_roomy($v)) | $c) as $c
+            | ($c | q_near($here)) as $n
+            | .placed += [$c | .why = (
+                if $c.session_id != $prefs[0].session_id then
+                    (if $c.passed then "passed over, back in front: its time is short"
+                     else "earliest deadline: a nearer one would leave too little slack" end)
+                elif $c.passed then "passed over"
+                elif $n < 3 and $c.session_id != $st.rest[0].session_id then q_near_why($n)
+                else "earliest deadline" end)]
+            | .rest |= map(select(.session_id != $c.session_id)))
+        | .placed
+      end;
+
+def q_lost_why:
+    if .loss == "context" then "context compacted at \(.ctx | tok)"
+    else "cache gone cold: the next prompt writes \((.recache_tokens // .ctx) | tok) again" end;
+
+# queue_plan: the queue, worked out from the entries (input) at one moment.
+#   $here    {session_id, hat, group, workspace}, any of them null, or null
+#   $passed  [{session_id, at}]: passed over with Next at local time at
+#   $v       the visit length, seconds
+#   $quiet   true: a session on a 5 minute cache is shown, never queued
+# Each entry: session_id, hat, group, workspace, tab, status, state, ttl,
+# loss, ctx, recache_tokens, left (seconds to its deadline now, null without
+# one) and last_request (local clock).
+def queue_plan($here; $passed; $v; $quiet):
+    ($here.session_id // null) as $me
+    | (if $me == null then null else first(.[] | select(.session_id == $me)) // null end) as $cur
+    | map(select($me == null or .session_id != $me) | select(q_candidate)
+          | .session_id as $s | .last_request as $lr
+          | .passed = any($passed[]; .session_id == $s and ($lr == null or $lr <= .at)))
+    | map(select(.left <= 0) | .step = "lost" | .why = q_lost_why) as $lost
+    | map(select(.left > 0))
+    | map(select($quiet and .ttl == 300) | .step = q_step(.left; .left)
+          | .why = "5 minute cache: too short to queue") as $short
+    | map(select(($quiet and .ttl == 300) | not))
+    | (sort_by(q_edf) | q_reachable($v)) as $r
+    | ($r.keep | q_order($v; $here)) as $q
+    | {queue: [$q | to_entries[] | .value + {position: (.key + 1), slack: (.value.left - (.key + 1) * $v)}
+               | .step = q_step(.slack; .left)],
+       give_up: [$r.drop[] | .slack = (.left - $v) | .step = q_step(.slack; .left)],
+       overload: ($r.drop | length > 0),
+       lost: $lost,
+       short: $short,
+       current: (if $cur == null then null
+                 elif $cur.state == "warm" and $cur.left != null then
+                     $cur + {step: q_step($cur.left; $cur.left), slack: null}
+                 else $cur + {step: null, slack: null} end)};
+
+# queue_entries($fetched): a state document (input) as entries, times moved
+# to the local clock: the server reported its own, so the deadline goes with
+# it and the local fetch time stands for the server one.
+def queue_entries($fetched):
+    [.hats[] | .name as $h
+     | ((.groups[] | .name as $g | .workspaces[] | {g: $g, w: .}), (.ungrouped[] | {g: null, w: .}))
+     | .g as $g | .w.name as $ws
+     | .w.tabs[] | select(.agent != null and .agent.cache != null) | .title as $tab | .window_id as $wid
+     | .agent as $a | $a.cache as $c
+     | ($fetched - ($c.now // $fetched)) as $skew
+     | {session_id: $a.session_id, hat: $h, group: $g, workspace: $ws, tab: $tab, window_id: $wid,
+        status: $a.status, state: $c.state, ttl: $c.ttl, loss: $c.loss, ctx: $c.ctx,
+        recache_tokens: $c.recache_tokens,
+        deadline: (if $c.deadline_in == null then null else $fetched + $c.deadline_in end),
+        last_request: (if $c.last_request == null then null else $c.last_request + $skew end),
+        compacted: (if $c.compacted.at == null then null else $c.compacted.at + $skew end)}
+     | select(.session_id != null and .session_id != "-" and .session_id != "")];
+
+# Entries at a moment: each one'"'"'s time left.
+def q_at($now): map(.left = (if .deadline == null then null else .deadline - $now end));
+
+# queue_lost($old; $now): which of the old candidates (an array of entries)
+# have been lost by now, given the new entries (input). Past its deadline, a
+# session was lost if it was compacted after its last request, or has had no
+# request since its deadline went by, or its cache is cold. A request before
+# the deadline saved it.
+def queue_lost($old; $now; $quiet):
+    . as $new
+    | [$old | q_at($now)[] | select(q_candidate and .left <= 0 and (($quiet and .ttl == 300) | not))
+       | . as $o
+       | (first($new[] | select(.session_id == $o.session_id)) // null) as $n
+       | select($n != null and $n.state != "unknown")
+       | select(($n.compacted != null and ($o.last_request == null or $n.compacted > $o.last_request))
+                or $n.state == "cold"
+                or ($n.last_request != null and $n.last_request >= $o.deadline)
+                or ($n.last_request != null and $o.last_request != null and $n.last_request <= $o.last_request))
+       | .loss = (if $n.compacted != null and ($o.last_request == null or $n.compacted > $o.last_request)
+                  then "context" else .loss end)
+       | .step = "lost" | .why = q_lost_why | .lost_at = $now];
+'
+
+# queue_refresh: read state once and write the snapshot. One at a time: a
+# second caller finds the lock and leaves it to the first.
+queue_refresh() {
+    local fetched doc tmp quiet
+    mkdir -p "$QUEUE_DIR" 2>/dev/null || return 1
+    if ! mkdir "$QUEUE_DIR/.lock" 2>/dev/null; then
+        # A refresh that died leaves its lock; state is capped at PS_CAP.
+        (( $(date +%s) - $(lock_mtime "$QUEUE_DIR/.lock") > PS_CAP * 3 )) || return 0
+        rm -rf "$QUEUE_DIR/.lock"
+        mkdir "$QUEUE_DIR/.lock" 2>/dev/null || return 0
+    fi
+    fetched=$(date +%s)
+    doc="$QUEUE_DIR/.state.$$"; tmp="$QUEUE_DIR/.snapshot.$$"
+    quiet=true; [[ "$(cfg '.prefs.short_cache_quiet // "on"' 2>/dev/null)" != off ]] || quiet=false
+    if ( cmd_state --json ) > "$doc" 2>/dev/null \
+       && jq -c --argjson fetched "$fetched" --argjson keep "$QUEUE_LOST_KEEP" --argjson quiet "$quiet" \
+            --slurpfile old <(cat "$QUEUE_DIR/snapshot.json" 2>/dev/null || true) \
+            "$PS_JQ_LIB$QUEUE_JQ"'
+            ($old[0] // {}) as $o
+            | queue_entries($fetched) as $new
+            | {fetched: $fetched, entries: $new,
+               lost: ((($o.lost // []) | map(select(.lost_at > $fetched - $keep)))
+                      + ($new | queue_lost($o.entries // []; $fetched; $quiet))
+                      | unique_by(.session_id))}' < "$doc" > "$tmp"; then
+        mv -f "$tmp" "$QUEUE_DIR/snapshot.json"
+    else
+        rm -f "$tmp"
+    fi
+    rm -f "$doc"
+    rmdir "$QUEUE_DIR/.lock" 2>/dev/null || true
+    return 0
+}
+
+# queue_here: where the user is, as {session_id, hat, group, workspace}, from
+# what cmux has focused, matched against the snapshot's entries; null when
+# cmux cannot say or the focused tab is not one of hatter's.
+queue_here() {
+    local snap="$1" f win ws sf tree facts
+    have_cmux || { echo null; return 0; }
+    f=$(focus_now) || { echo null; return 0; }
+    IFS='|' read -r win ws _ sf <<<"$f"
+    tree=$(cmux_json tree --all </dev/null 2>/dev/null) || { echo null; return 0; }
+    facts=$(jq -c --arg ws "$(upper "$ws")" --arg sf "$(upper "$sf")" '
+        first(.windows[]?.workspaces[]? | select((.id | ascii_upcase) == $ws)
+              | {workspace: (.title // ""),
+                 tab: (first(.panes[]?.surfaces[]? | select((.id | ascii_upcase) == $sf) | .title // "") // null)})
+        // null' <<<"$tree" 2>/dev/null) || facts=null
+    [[ -n "$facts" && "$facts" != null ]] || { echo null; return 0; }
+    # A workspace name two hats share is told apart by the window it is in.
+    jq -c --argjson f "$facts" --arg win "$win" '
+        [.entries[]? | select(.workspace == $f.workspace)] as $in
+        | ($in | map(.hat) | unique) as $hats
+        | if ($hats | length) != 1 then null
+          else (first($in[] | select($f.tab != null and .tab == $f.tab)) // null) as $t
+               | {session_id: ($t.session_id // null), hat: $hats[0],
+                  group: ($in[0].group), workspace: $f.workspace} end' < "$snap" 2>/dev/null || echo null
+}
+
+cmd_next() {
+    local mode="" refresh=0 here="" now age visit quiet passed snap
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --list) mode=list; shift ;;
+            --json) mode=json; shift ;;
+            --refresh) refresh=1; shift ;;
+            --here) [[ -n "${2:-}" ]] || die "--here needs a session id"
+                    here=$(jq -nc --arg s "$2" '{session_id: $s}'); shift 2 ;;
+            -h|--help) usage_cmd next; return 0 ;;
+            *) die "unknown argument: $1  (try: hatter help next)" ;;
+        esac
+    done
+    [[ -n "$mode" ]] || die "hatter next --list shows the queue (--json for programs).
+  Going to the head of the queue is not built yet."
+
+    snap="$QUEUE_DIR/snapshot.json"
+    if [[ "$refresh" == 1 ]]; then
+        queue_refresh
+    else
+        now=$(date +%s)
+        age=$(( now - $(lock_mtime "$snap") ))
+        # In the background, so this read never waits on a server.
+        if [[ ! -s "$snap" ]] || (( age > QUEUE_REFRESH_AFTER )); then
+            ( queue_refresh </dev/null >/dev/null 2>&1 & ) || true
+        fi
+    fi
+    now=$(date +%s)
+    [[ -s "$snap" ]] && jq -e . "$snap" >/dev/null 2>&1 || snap=/dev/null
+
+    visit=$(cat "$QUEUE_DIR/visit-seconds" 2>/dev/null || true)
+    [[ "$visit" =~ ^[0-9]+$ ]] && (( visit >= 30 )) || visit=180
+    quiet=true; [[ "$(cfg '.prefs.short_cache_quiet // "on"' 2>/dev/null)" != off ]] || quiet=false
+    passed=$(awk 'NF == 2 && $2 ~ /^[0-9]+$/ { printf "%s{\"session_id\":\"%s\",\"at\":%s}", (n++ ? "," : ""), $1, $2 }
+                  BEGIN { printf "[" } END { print "]" }' "$QUEUE_DIR/passed" 2>/dev/null) || passed='[]'
+    jq -e 'type == "array"' <<<"$passed" >/dev/null 2>&1 || passed='[]'
+    if [[ -z "$here" ]]; then
+        if [[ "$snap" == /dev/null ]]; then here=null; else here=$(queue_here "$snap"); fi
+    fi
+    [[ -n "$here" ]] || here=null
+
+    jq -nr --slurpfile snap "$snap" --argjson now "$now" --argjson here "$here" --argjson passed "$passed" \
+        --argjson visit "$visit" --argjson quiet "$quiet" --argjson stale "$QUEUE_STALE" \
+        --argjson schema "$QUEUE_SCHEMA" --argjson keep "$QUEUE_LOST_KEEP" --arg mode "$mode" \
+        "$PS_JQ_LIB$QUEUE_JQ"'
+        ($snap[0] // null) as $s
+        | ($s.fetched // null) as $f
+        | ($f == null or $now - $f > $stale) as $old
+        | (if $old then [] else ($s.entries // []) | q_at($now) end) as $es
+        # Given only a session id (--here), the rest comes from its entry.
+        | (if $here == null or $here.hat != null then $here
+           else (first(($s.entries // [])[] | select(.session_id == $here.session_id)) // null) as $e
+                | if $e == null then $here
+                  else {session_id: $here.session_id, hat: $e.hat, group: $e.group, workspace: $e.workspace} end
+           end) as $h
+        | ($es | queue_plan($h; $passed; $visit; $quiet)) as $p
+        | def pick: {session_id, hat, group, workspace, tab, window_id, status, left, slack, step,
+                     loss, ctx, recache_tokens, ttl, passed: (.passed // false), why};
+          {schema: $schema, now: $now, fetched: $f, age: (if $f == null then null else $now - $f end),
+           stale: $old, visit: $visit, here: $h,
+           current: (if $p.current == null then null else $p.current | pick end),
+           queue: [$p.queue[] | pick + {position}],
+           overload: $p.overload,
+           give_up: [$p.give_up[] | pick],
+           lost: ([$p.lost[] | pick]
+                  + [($s.lost // [])[] | select($old | not) | select(.lost_at > $now - $keep) | pick + {left: null, slack: null}]
+                  | unique_by(.session_id)),
+           short: [$p.short[] | pick]}
+        | if $mode == "json" then . else
+            def where: [.hat, .group, .workspace, .tab] | map(select(. != null and . != "")) | join(" / ");
+            def left: if .left == null then "-" else (.left | dur) end;
+            (if .fetched == null then "No queue yet: reading the hats in the background. Try again in a moment."
+             elif .stale then "The queue is stale (read \(.age | dur) ago), so no session is offered. Refreshing in the background."
+             elif (.queue | length) == 0 then "Nothing to attend to: no warm session is waiting on you."
+             else "\(.queue | length) to attend to, most urgent first (a visit counts \(.visit | dur); read \(.age | dur) ago):" end),
+            (.queue[] | "  \(.position). \(.step | ascii_upcase)  \(where)  \(.status), \(left) left, go within \(.slack | if . < 0 then "0s" else dur end), loses \(if .loss == "context" then "context" else "\((.recache_tokens // .ctx) | tok) of cache" end)  (\(.why))"),
+            (if .overload then "Not every deadline can be met. Give up:", (.give_up[] | "  \(where)  \(left) left  (\(.why))") else empty end),
+            (if (.lost | length) > 0 then "Lost:", (.lost[] | "  \(where): \(.why)") else empty end),
+            (if (.short | length) > 0 then "On a 5 minute cache, not queued:", (.short[] | "  \(where)  \(left) left") else empty end),
+            (if .current != null and .current.step != null then "This session: \(.current.step), \(.current | left) left" else empty end)
+          end'
+}
 # The Termux widget lists the scripts under ~/.shortcuts as home-screen buttons.
 # One per hat, which opens the workspace picker, and one per recorded
 # workspace. A workspace is named "<hat> <rest of its name>": a space sorts
@@ -15419,6 +15740,10 @@ cmd_autosave() {
             # they were dropped.
             autosave_heal autosave
             autosave_sync autosave "snapshotting anyway"
+            # The queue hatter next reads (#384), so reading it never waits
+            # on a server. Outside the config lock: it reads no config file
+            # it would write, and can take as long as a slow server.
+            [[ "$(cfg '.prefs.next_queue // "on"' 2>/dev/null)" == off ]] || queue_refresh || true
             hatter_lock 0 || return 0          # a command is mid-write; try next minute
             local f
             f=$(autosave_snapshot) || true
@@ -18090,6 +18415,7 @@ Commands:
   find <terms>...        Find the Claude session working on something, and go to it
   ps [<hat>|--all]       Every tab on a hat: agent status, model, context, idle, age
   state --json           Every hat, group, workspace and tab with its status, as JSON
+  next --list            The Claude sessions to attend to before their cache goes cold
   history [--json]       What the watcher and autosave did, and cmux events, newest first
   panel [list|reattach|dismiss]  Events waiting in the desktop app, and their choices
   login [hat]            Log in to Cloudflare Access for hats whose ssh goes through it
@@ -18859,6 +19185,40 @@ https://github.com/smcd-personal/hatter/blob/main/docs/state-json.md
 For people: hatter list, hatter ps, or the rack.
 USAGE
     ;;
+    next) cat <<'USAGE'
+hatter next --list | --json [--refresh] [--here <session id>]
+
+The queue of Claude sessions to attend to before their prompt cache goes cold
+or Claude Code compacts them: warm sessions waiting on you (an approval, a
+question, or a turn that ended), most urgent first. A working session keeps
+itself warm and is not in it, nor is a cold, snoozed or stale one.
+
+Each line says how long the session has, and how soon to go to it: its time
+left, less a visit for each session ahead of it and one for itself, since it
+is only safe once a request is sent. A visit counts 3 minutes until hatter
+has measured yours. Nearer sessions (same workspace, then group, then hat)
+come first only while every session keeps over 15 minutes. The step (calm,
+heads-up, soon, now) comes from that slack. When not every deadline can be
+met, it names the sessions to give up so the rest can be reached.
+
+The queue is kept current in the background: the autosave timer reads the
+hats every minute (off with "prefs": {"next_queue": "off"}), and --list
+starts a read when its copy is getting old. It never waits on a server, so
+it can be a minute behind. A copy older than 3 minutes offers nothing.
+
+A session on a 5 minute cache is shown with its time left but never queued;
+"prefs": {"short_cache_quiet": "off"} queues it like the rest.
+
+  --list         the queue, for people
+  --json         the queue as JSON, for programs (docs/next-json.md)
+  --refresh      read the hats first and wait for it
+  --here <id>    count this Claude session as the one you are in, rather
+                 than the tab cmux has focused
+
+The JSON is described in docs/next-json.md:
+https://github.com/smcd-personal/hatter/blob/main/docs/next-json.md
+USAGE
+    ;;
     find) cat <<'USAGE'
 hatter find [--all] [--days N] [--hat <hat>] [--limit N] [--go | --no-go] <term>...
 
@@ -19624,6 +19984,7 @@ case "$cmd" in
     find)      cmd_find "$@" ;;
     ps)        cmd_ps "$@" ;;
     state)     cmd_state "$@" ;;
+    next)      cmd_next "$@" ;;
     history)   cmd_history "$@" ;;
     panel)     cmd_panel "$@" ;;
     login)     cmd_login "$@" ;;
