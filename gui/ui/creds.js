@@ -134,6 +134,8 @@ window.HatterCreds = (function () {
     if (!s) { td.append(el("span", "muted", "–")); return td; }
     td.append(pill(TOKEN[s.state] || ["?", s.state, "quiet"]));
     if (s.state === "ok" && s.expires_in !== null) td.append(el("span", "muted", "for " + dur(s.expires_in)));
+    // Which file the hat read (#367): it moves with CLAUDE_CONFIG_DIR.
+    if (s.path) td.title = "Read from " + s.path;
     return td;
   }
 
