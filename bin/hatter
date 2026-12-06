@@ -14932,6 +14932,76 @@ cmd_history() {
                 print line } }'
 }
 
+# autosave_health_json: the timer's and the watcher's health as one document
+# (#216), for the desktop app: whether each is installed and running, when
+# each last did something, the last sync and backup, and each problem with
+# the command that fixes it. The timer runs every 60s, so one that has not
+# run for AUTOSAVE_STALE seconds is stale. Times are epoch seconds or null.
+AUTOSAVE_STALE=300
+autosave_health_json() {
+    local uid timer=false wloaded=false wpid="" last_run="" last_event="" seq="$AUTOSAVE_DIR/watch.seq"
+    local sst="$AUTOSAVE_DIR/sync-state" bst="$AUTOSAVE_DIR/backup-state" s_state="" s_at="" s_err=""
+    local b_mode=on b_state="" b_at="" b_detail="" last_action="null" f
+    uid=$(id -u)
+    if launchctl print "gui/$uid/$AUTOSAVE_LABEL" >/dev/null 2>&1; then timer=true; fi
+    if launchctl print "gui/$uid/$WATCH_LABEL" >/dev/null 2>&1; then
+        wloaded=true
+        wpid=$(launchctl print "gui/$uid/$WATCH_LABEL" 2>/dev/null | awk '$1 == "pid" { print $3; exit }')
+    fi
+    last_run=$(sed -n 1p "$AUTOSAVE_DIR/last-run" 2>/dev/null) || last_run=""
+    if [[ -f "$seq" ]]; then
+        last_event=$(stat -f %m "$seq" 2>/dev/null || stat -c %Y "$seq" 2>/dev/null) || last_event=""
+    fi
+    if [[ -s "$sst" ]]; then
+        s_state=$(sed -n 1p "$sst"); s_err=$(sed -n 3p "$sst")
+        s_at=$(date -j -f '%Y-%m-%d %H:%M:%S' "$(sed -n 2p "$sst")" +%s 2>/dev/null \
+            || date -d "$(sed -n 2p "$sst")" +%s 2>/dev/null) || s_at=""
+    fi
+    if [[ "$(cfg '.prefs.auto_backup // "on"' 2>/dev/null)" == off ]]; then
+        b_mode=off
+    elif [[ -s "$bst" ]]; then
+        b_state=$(sed -n 1p "$bst"); b_at=$(sed -n 2p "$bst"); b_detail=$(sed -n 4p "$bst")
+    fi
+    if [[ -f "$AUTOSAVE_DIR/history.jsonl" || -f "$AUTOSAVE_DIR/history.1.jsonl" ]]; then
+        # Only the files there: a missing one would fail the pipe.
+        last_action=$(for f in "$AUTOSAVE_DIR/history.1.jsonl" "$AUTOSAVE_DIR/history.jsonl"; do
+                [[ ! -f "$f" ]] || cat "$f"
+            done 2>/dev/null | jq -cRn '[inputs | fromjson? | objects | select(.source == "watch")] | last
+                | if . == null then null else {time, kind, outcome, workspace, reason} end' 2>/dev/null) || last_action="null"
+        [[ -n "$last_action" ]] || last_action="null"
+    fi
+    jq -n --argjson now "$(date +%s)" --argjson stale "$AUTOSAVE_STALE" \
+        --argjson timer "$timer" --argjson wloaded "$wloaded" --arg wpid "$wpid" \
+        --arg last_run "$last_run" --arg last_event "$last_event" --argjson last_action "$last_action" \
+        --arg s_state "$s_state" --arg s_at "$s_at" --arg s_err "$s_err" \
+        --arg b_mode "$b_mode" --arg b_state "$b_state" --arg b_at "$b_at" --arg b_detail "$b_detail" \
+        --argjson snaps "$(autosave_files | wc -l | tr -d ' ')" --argjson keep "$AUTOSAVE_KEEP" '
+        def num: if test("^[0-9]+$") then tonumber else null end;
+        def nul: if . == "" then null else . end;
+        ($last_run | num) as $run
+        | ($timer and ($run == null or $now - $run > $stale)) as $is_stale
+        | {schema: 1, generated: $now,
+           timer: {installed: $timer, interval: 60, last_run: $run, stale: $is_stale},
+           watcher: {installed: $wloaded, running: ($wpid != ""), pid: ($wpid | num),
+                     last_event: ($last_event | num), last_action: $last_action},
+           sync: (if $s_state == "" then null
+                  else {state: $s_state, at: ($s_at | num), error: ($s_err | nul)} end),
+           backup: (if $b_mode == "off" then {state: "off", at: null, detail: null}
+                    elif $b_state == "" then null
+                    else {state: $b_state, at: ($b_at | num), detail: ($b_detail | nul)} end),
+           snapshots: {count: $snaps, keep: $keep}}
+        | .problems = [
+            (if $timer | not then {id: "timer.missing", what: "The autosave timer is not installed, so nothing is saved or synced each minute.", fix: "hatter autosave install"}
+             elif $is_stale then {id: "timer.stale", what: (if $run == null then "The autosave timer is loaded but has not run yet."
+                                  else "The autosave timer has not run for \(($now - $run) / 60 | floor) minutes." end), fix: "hatter autosave install"}
+             else empty end),
+            (if $wloaded | not then {id: "watcher.missing", what: "The watcher is not installed, so closed workspaces and dragged tabs are not handled as they happen.", fix: "hatter autosave install"}
+             elif $wpid == "" then {id: "watcher.stopped", what: "The watcher is installed but not running.", fix: "hatter autosave install"}
+             else empty end),
+            (if $s_state == "failed" then {id: "sync.failed", what: "The last sync failed: \($s_err)", fix: "hatter sync"} else empty end),
+            (if $b_state == "failed" then {id: "backup.failed", what: "The last auto backup failed: \($b_detail)", fix: "hatter backup"} else empty end)]'
+}
+
 cmd_autosave() {
     local sub="${1:-run}"; [[ $# -gt 0 ]] && shift || true
     case "$sub" in
@@ -14941,6 +15011,8 @@ cmd_autosave() {
             # sync takes the config lock itself, only for its final write; the
             # lock is held below just for the snapshot.
             mkdir -p "$AUTOSAVE_DIR" 2>/dev/null || true
+            # When it last ran, for status: a timer that stops is a problem.
+            date +%s > "$AUTOSAVE_DIR/last-run" 2>/dev/null || true
             # Tabs dragged between workspaces first, so the sync records where
             # they were dropped.
             autosave_heal autosave
@@ -15004,6 +15076,8 @@ cmd_autosave() {
         install)   autosave_install ;;
         uninstall) autosave_uninstall ;;
         status)
+            if [[ "${1:-}" == --json ]]; then autosave_health_json; return 0; fi
+            [[ $# -eq 0 ]] || die "unknown argument: $1  (try: hatter help autosave)"
             if launchctl print "gui/$(id -u)/$AUTOSAVE_LABEL" >/dev/null 2>&1; then
                 info "Timer: loaded, every 60s"
             else
@@ -17757,6 +17831,8 @@ Snapshots of config.json, kept separately from git.
   uninstall          Remove both, keeping the snapshots
   status             Are the timer and watcher loaded, how many snapshots
                      exist, and the last auto backup
+  status --json      The same for programs, with when each last ran and each
+                     problem with the command that fixes it (docs/gui.md)
 
 The watcher reacts at once but only to what cmux reports: renames and group
 changes send no event, so the timer still catches those within a minute, and

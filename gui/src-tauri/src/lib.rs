@@ -284,6 +284,81 @@ pub fn run_creds_status(bin: &Path, path: &OsString, timeout: Duration) -> Resul
     run_doc(bin, path, &["creds", "status", "--json"], CREDS_SCHEMA, timeout)
 }
 
+/// The `autosave status --json` and `history --json` schemas this app reads
+/// (docs/gui.md, Health and history).
+const HEALTH_SCHEMA: u64 = 1;
+const HISTORY_SCHEMA: u64 = 1;
+
+/// Neither reaches a server: health asks launchd, history reads local files.
+const LOCAL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// `hatter autosave status --json`: are the timer and the watcher running,
+/// when each last did something, and each problem with its fix.
+pub fn run_health(bin: &Path, path: &OsString, timeout: Duration) -> Result<Value, String> {
+    run_doc(bin, path, &["autosave", "status", "--json"], HEALTH_SCHEMA, timeout)
+}
+
+/// A `--since` hatter reads: 30m, 2h, 3d, a date, or a date and a time.
+pub fn valid_since(s: &str) -> bool {
+    let b = s.as_bytes();
+    let digits = |r: std::ops::Range<usize>| b.get(r.clone()).is_some_and(|x| x.iter().all(u8::is_ascii_digit));
+    let rel = s.len() >= 2 && s.len() <= 6 && digits(0..s.len() - 1) && matches!(b[s.len() - 1], b'm' | b'h' | b'd');
+    let date = s.len() >= 10 && digits(0..4) && b[4] == b'-' && digits(5..7) && b[7] == b'-' && digits(8..10);
+    let time = match s.len() {
+        10 => true,
+        16 => b[10] == b' ' && digits(11..13) && b[13] == b':' && digits(14..16),
+        19 => b[10] == b' ' && digits(11..13) && b[13] == b':' && digits(14..16) && b[16] == b':' && digits(17..19),
+        _ => false,
+    };
+    rel || (date && time)
+}
+
+/// The arguments of `hatter history --json` for the page's filters. Each
+/// filter is one argument after its option, checked first; a filter that is
+/// not on this list, or a value that fails its check, refuses the lot.
+pub fn history_args(filters: &serde_json::Map<String, Value>) -> Result<Vec<String>, String> {
+    let mut argv = vec!["history".to_string(), "--json".to_string()];
+    for (k, v) in filters {
+        if v.is_null() {
+            continue;
+        }
+        let opt = match k.as_str() {
+            "hat" | "workspace" | "tab" | "kind" | "since" => format!("--{k}"),
+            "limit" => {
+                let n = v.as_u64().filter(|n| *n <= 100_000).ok_or_else(|| format!("not a limit: {v}"))?;
+                argv.extend(["--limit".to_string(), n.to_string()]);
+                continue;
+            }
+            _ => return Err(format!("not a history filter: {k:?}")),
+        };
+        let s = v.as_str().ok_or_else(|| format!("{k} is not text: {v}"))?;
+        if s.is_empty() {
+            continue;
+        }
+        if !valid_hat(s) {
+            return Err(format!("not a {k}: {s:?}"));
+        }
+        if k == "since" && !valid_since(s) {
+            return Err(format!("not a time hatter reads: {s:?} (try 30m, 2h, 3d or 2026-01-02)"));
+        }
+        argv.extend([opt, s.to_string()]);
+    }
+    Ok(argv)
+}
+
+/// `hatter history --json` with the page's filters: what the watcher and
+/// autosave did, and the cmux events, newest first.
+pub fn run_history(
+    bin: &Path,
+    path: &OsString,
+    filters: &serde_json::Map<String, Value>,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let argv = history_args(filters)?;
+    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    run_doc(bin, path, &refs, HISTORY_SCHEMA, timeout)
+}
+
 /// A hat name the page may pass. hatter takes any name for a hat, so this
 /// only refuses what could do harm as one argument: nothing, an option
 /// (a leading `-`), or control characters.
@@ -361,6 +436,28 @@ async fn creds_status() -> Result<Value, String> {
     })
     .await
     .map_err(|e| format!("the creds status task failed: {e}"))?
+}
+
+/// The timer's and the watcher's health, for the Health tab.
+#[tauri::command]
+async fn health() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let (bin, path) = locate()?;
+        run_health(&bin, &path, LOCAL_TIMEOUT)
+    })
+    .await
+    .map_err(|e| format!("the health task failed: {e}"))?
+}
+
+/// The history, filtered, for the Health tab.
+#[tauri::command]
+async fn history(filters: serde_json::Map<String, Value>) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (bin, path) = locate()?;
+        run_history(&bin, &path, &filters, LOCAL_TIMEOUT)
+    })
+    .await
+    .map_err(|e| format!("the history task failed: {e}"))?
 }
 
 /// Go to a tab in the client, as `hatter find` would.
@@ -533,6 +630,8 @@ pub fn run() {
             set_settings,
             creds,
             creds_status,
+            health,
+            history,
             plan_action,
             run_action
         ])
@@ -746,6 +845,55 @@ mod tests {
             r#"if read -r x; then exit 4; fi; echo '{"schema":1,"hats":[]}'"#,
         );
         assert!(run_state(&bin, &path, T).is_ok());
+    }
+
+    #[test]
+    fn health_runs_autosave_status_json() {
+        let (bin, path) = fake_hatter(
+            "health",
+            r#"[ "$*" = "autosave status --json" ] || { echo "args: $*" >&2; exit 9; }; echo '{"schema":1,"problems":[]}'"#,
+        );
+        assert_eq!(run_health(&bin, &path, T).unwrap()["problems"], json!([]));
+    }
+
+    #[test]
+    fn history_passes_each_filter_as_one_argument() {
+        let (bin, path) = fake_hatter(
+            "history",
+            r#"[ "$*" = "history --json --hat dev --kind closed --limit 20 --since 2026-01-02 10:05 --workspace web app" ] && [ $# = 12 ] \
+               || { echo "args ($#): $*" >&2; exit 9; }; echo '{"schema":1,"rows":[]}'"#,
+        );
+        let f = obj(json!({"hat": "dev", "workspace": "web app", "tab": "", "kind": "closed",
+                           "since": "2026-01-02 10:05", "limit": 20, "nothing": null}));
+        assert_eq!(run_history(&bin, &path, &f, T).unwrap()["rows"], json!([]));
+    }
+
+    #[test]
+    fn history_refuses_what_it_does_not_know_and_never_runs_hatter() {
+        let (bin, path) = fake_hatter("history-refused", "touch \"$0.ran\"; echo '{\"schema\":1,\"rows\":[]}'");
+        for f in [
+            json!({"hat": "--all"}),
+            json!({"workspace": "a\nb"}),
+            json!({"since": "yesterday"}),
+            json!({"since": "1w"}),
+            json!({"limit": -1}),
+            json!({"limit": "5"}),
+            json!({"kind": 3}),
+            json!({"command": "rm"}),
+        ] {
+            assert!(run_history(&bin, &path, &obj(f.clone()), T).is_err(), "{f}");
+        }
+        assert!(!bin.with_extension("ran").exists() && !Path::new(&format!("{}.ran", bin.display())).exists());
+    }
+
+    #[test]
+    fn since_takes_what_hatter_reads() {
+        for ok in ["30m", "2h", "14d", "2026-01-02", "2026-01-02 10:05", "2026-01-02 10:05:09"] {
+            assert!(valid_since(ok), "{ok}");
+        }
+        for bad in ["", "m", "2", "2w", "2026-1-2", "2026-01-02T10:05", "2026-01-02 10", "today"] {
+            assert!(!valid_since(bad), "{bad}");
+        }
     }
 
     #[test]

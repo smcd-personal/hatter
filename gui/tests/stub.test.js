@@ -15,6 +15,8 @@ const fixtures = {
   state: JSON.parse(read("../src-tauri/tests/fixtures/state.json")),
   creds: JSON.parse(read("../src-tauri/tests/fixtures/creds-list.json")),
   creds_status: JSON.parse(read("../src-tauri/tests/fixtures/creds-status.json")),
+  health: JSON.parse(read("../src-tauri/tests/fixtures/health.json")),
+  history: JSON.parse(read("../src-tauri/tests/fixtures/history.json")),
   actions: actionTable(),
 };
 
@@ -74,7 +76,7 @@ async function page(search, before = () => {}) {
   // Note each refused command, then pass the refusal on as the app would.
   const invoke = window.__TAURI__.core.invoke;
   window.__TAURI__.core.invoke = (cmd, args) => invoke(cmd, args).catch(e => { rejected.push(cmd); throw e; });
-  for (const f of ["creds.js", "actions.js", "app.js"]) vm.runInContext(read("../ui/" + f), ctx);
+  for (const f of ["creds.js", "health.js", "actions.js", "app.js"]) vm.runInContext(read("../ui/" + f), ctx);
   const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r)); };
   await settle();
   before(document);
@@ -162,6 +164,24 @@ test("view=creds shows the Credentials tab with the fixture's logins", async () 
   const text = p.document.getElementById("creds").textContent;
   assert(text.includes(fixtures.creds.logins[0].email), "the first login is listed");
   assert(!/Could not/.test(text), "no read failed");
+});
+
+test("view=health shows the Health tab: the stale timer as a problem, and the history", async () => {
+  const p = await page("?view=health");
+  assert.deepStrictEqual(p.rejected, []);
+  assert.strictEqual(p.document.getElementById("tab-health").getAttribute("aria-selected"), "true");
+  const text = p.document.getElementById("health").textContent;
+  assert(text.includes("hatter autosave install"), "the stale timer's fix is shown");
+  assert(text.includes("webapp-api"), "the history is listed");
+  assert(!/Could not/.test(text), "no read failed");
+});
+
+test("history= follows a row's history link to that workspace's rows only", async () => {
+  const p = await page("?open=all&history=dev/webapp-api");
+  assert.deepStrictEqual(p.rejected, []);
+  assert.strictEqual(p.document.getElementById("tab-health").getAttribute("aria-selected"), "true");
+  const text = p.document.getElementById("health").textContent;
+  assert(text.includes("webapp-api") && !text.includes("journal"), "only webapp-api's rows: " + text.slice(0, 400));
 });
 
 test("dialog=settings opens the settings dialog; mac=1 makes the window-button room", async () => {

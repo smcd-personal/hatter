@@ -155,6 +155,19 @@ function moreButton(what, choices) {
   return b;
 }
 const acts = () => window.HatterActions;
+
+// The clock beside a hat, workspace or tab: its own history, on the Health
+// tab. History is kept on this computer, so a hat that does not answer has
+// one too.
+function historyButton(what, scope) {
+  const b = el("button", "hist icon-button");
+  b.type = "button";
+  b.setAttribute("aria-label", "History of " + what);
+  b.title = "History";
+  b.dataset.scope = JSON.stringify(scope);
+  b.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/></svg>';
+  return b;
+}
 // Acting on a hat's tree needs its server: not for a saved layout.
 const canAct = hat => hat.live && hat.reachable && acts();
 
@@ -190,7 +203,10 @@ function tabRow(hat, ws, tab) {
   if (a && a.ctx !== "-") bits.push(a.ctx + " ctx");
   if (a && a.idle !== "-") bits.push("idle " + a.idle);
   li.append(el("span", "meta", bits.join(" · ")));
-  if (canAct(hat)) li.append(moreButton((tab.title || "untitled tab") + " in " + ws.name, () => acts().forTab(hat, ws, tab)));
+  const tail = el("span", "row-buttons");
+  if (tab.title) tail.append(historyButton((tab.title) + " in " + ws.name, { hat: hat.name, workspace: ws.name, tab: tab.title }));
+  if (canAct(hat)) tail.append(moreButton((tab.title || "untitled tab") + " in " + ws.name, () => acts().forTab(hat, ws, tab)));
+  li.append(tail);
   if (a && a.last_prompt && a.last_prompt !== "-") li.append(el("div", "prompt", a.last_prompt));
   return li;
 }
@@ -207,6 +223,7 @@ function workspaceBlock(hat, ws, on) {
     if (ws.clients) facts.push(ws.clients + (ws.clients === 1 ? " client" : " clients"));
     head.append(el("span", "meta", facts.join(" · ")));
   }
+  head.append(historyButton("workspace " + ws.name, { hat: hat.name, workspace: ws.name }));
   if (canAct(hat)) head.append(moreButton("workspace " + ws.name, () => acts().forWorkspace(hat, ws)));
   li.append(head);
   const ul = el("ul", "tabs");
@@ -265,6 +282,7 @@ function hatBlock(hat, on, open, now) {
   const last = activity(hat);
   toggle.append(el("span", "ago", last === null ? "no activity" : "active " + ago(Math.max(0, now - last))));
   head.append(toggle);
+  head.append(historyButton("hat " + hat.name, { hat: hat.name }));
   if (acts()) head.append(moreButton("hat " + hat.name, () => acts().forHat(hat)));
   sec.append(head);
   if (!open) return sec;
@@ -384,6 +402,11 @@ tree.addEventListener("keydown", e => {
 });
 
 tree.addEventListener("click", async e => {
+  const hb = e.target.closest && e.target.closest("button.hist");
+  if (hb) {
+    showView("health", JSON.parse(hb.dataset.scope));
+    return;
+  }
   const m = e.target.closest && e.target.closest("button.more");
   if (m) {
     const t = targets.get(m.dataset.act);
@@ -468,14 +491,23 @@ function applySettings(s) {
 
 // Refresh reads whichever view is showing.
 function refreshView() {
-  if (view === "creds") window.HatterCreds.refresh(); else refresh();
+  if (view === "creds") window.HatterCreds.refresh();
+  else if (view === "health") window.HatterHealth.refresh();
+  else refresh();
 }
 
-const tabs = { hats: document.getElementById("tab-hats"), creds: document.getElementById("tab-creds") };
-const panels = { hats: document.getElementById("view-hats"), creds: document.getElementById("creds") };
+const tabs = { hats: document.getElementById("tab-hats"), creds: document.getElementById("tab-creds"),
+               health: document.getElementById("tab-health") };
+const panels = { hats: document.getElementById("view-hats"), creds: document.getElementById("creds"),
+                 health: document.getElementById("health") };
+const order = ["hats", "creds", "health"];
 
-function showView(v) {
-  if (v === view) return;
+// scope: a hat, workspace or tab to show the history of (Health only).
+function showView(v, scope) {
+  if (v === view) {
+    if (v === "health" && scope) window.HatterHealth.show(scope);
+    return;
+  }
   view = v;
   for (const k of Object.keys(tabs)) {
     tabs[k].setAttribute("aria-selected", k === v ? "true" : "false");
@@ -485,6 +517,9 @@ function showView(v) {
   if (v === "creds") {
     clearTimeout(timer); timer = null;
     window.HatterCreds.show();
+  } else if (v === "health") {
+    clearTimeout(timer); timer = null;
+    window.HatterHealth.show(scope);
   } else {
     refresh();
   }
@@ -492,12 +527,14 @@ function showView(v) {
 
 tabs.hats.addEventListener("click", () => showView("hats"));
 tabs.creds.addEventListener("click", () => showView("creds"));
-// Left and Right move between the two tabs, as a tab list does.
+tabs.health.addEventListener("click", () => showView("health"));
+// Left and Right move between the tabs, as a tab list does, round the ends.
 for (const k of Object.keys(tabs)) {
   tabs[k].addEventListener("keydown", e => {
     if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
     e.preventDefault();
-    const other = k === "hats" ? "creds" : "hats";
+    const i = order.indexOf(k) + (e.key === "ArrowRight" ? 1 : -1);
+    const other = order[(i + order.length) % order.length];
     showView(other);
     tabs[other].focus();
   });

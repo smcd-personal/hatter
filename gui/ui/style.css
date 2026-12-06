@@ -316,3 +316,33 @@ pre.command.refused { color: var(--attn); background: var(--attn-bg); }
 .action-result.work { color: var(--work); }
 .action-result.attn { color: var(--attn); }
 .creds-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+
+/* --- Health tab (#216) --------------------------------------------------------- */
+.row-buttons { display: inline-flex; align-items: center; gap: 2px; }
+.hist.icon-button { width: 26px; height: 26px; color: var(--muted); }
+.hist.icon-button svg { width: 15px; height: 15px; }
+.ws-head .hist, .group h3 .hist { width: 22px; height: 22px; }
+.hat-head .hist { margin-right: 2px; }
+.pad { padding: 0 var(--sp-4); }
+.health-parts { display: grid; grid-template-columns: repeat(auto-fit, minmax(16em, 1fr)); gap: var(--sp-3);
+  padding: var(--sp-3) var(--sp-4); }
+.health-title { display: flex; align-items: center; gap: var(--sp-2); margin-bottom: var(--sp-2); }
+.health-title h3 { font-size: var(--fs-md, 1em); }
+.facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px var(--sp-3); margin: 0; font-size: var(--fs-sm); }
+.facts dt { color: var(--muted); }
+.facts dd { margin: 0; overflow-wrap: anywhere; }
+.problems { padding: 0 var(--sp-4) var(--sp-3); display: grid; gap: var(--sp-2); }
+.problem { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); font-size: var(--fs-sm); }
+.problem .fix { margin-left: auto; }
+.problem code, .mono { font-family: var(--mono); font-size: var(--fs-sm); }
+.problem code { background: var(--surface-2); padding: 2px 6px; border-radius: var(--r-sm); user-select: all; -webkit-user-select: all; }
+.hist-filters { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-3); padding: var(--sp-3) var(--sp-4); border-bottom: 1px solid var(--line); }
+.hist-field { display: grid; gap: 2px; font-size: var(--fs-sm); }
+.hist-field input { width: 9em; padding: 3px 6px; border: 1px solid var(--line-2); border-radius: var(--r-sm); background: var(--surface); }
+.history td { vertical-align: top; font-size: var(--fs-sm); }
+.history .nowrap { white-space: nowrap; }
+.history .what { color: var(--fg-2); }
+.empty-history { padding-top: var(--sp-3); padding-bottom: var(--sp-3); }
+/* Quiet until the row is in use: one per row would crowd the tree. */
+.tab .hist, .ws-head .hist { opacity: 0.45; }
+.tab:hover .hist, .ws-head:hover .hist, .hist:focus-visible { opacity: 1; }

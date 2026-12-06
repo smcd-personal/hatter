@@ -1,0 +1,98 @@
+{
+ "schema": 1,
+ "generated": 1767268800,
+ "rows": [
+  {
+   "time": "2026-01-01T11:52:10Z",
+   "id": "watch-1767268330",
+   "source": "watch",
+   "kind": "reattach",
+   "outcome": "ok",
+   "hat": "dev",
+   "workspace": "webapp-api",
+   "reason": "'webapp-api' was closed by cmux, not by anyone, while its tmux session still runs; reattached it. To keep it closed, close it again",
+   "ts": 1767268330
+  },
+  {
+   "time": "2026-01-01T11:52:00Z",
+   "id": "watch-1767268320",
+   "source": "watch",
+   "kind": "closed",
+   "outcome": "running",
+   "hat": "dev",
+   "workspace": "webapp-api",
+   "reason": "'webapp-api' closed in cmux while its tmux session still runs; hatter new webapp-api brings it back",
+   "ts": 1767268320
+  },
+  {
+   "time": "2026-01-01T11:51:50Z",
+   "id": "watch-1767268310",
+   "source": "watch",
+   "kind": "wake.done",
+   "outcome": "ready",
+   "reason": "after the wake, everything is back: 5 workspace(s) in 41s",
+   "ts": 1767268310
+  },
+  {
+   "time": "2026-01-01T11:51:09Z",
+   "id": "watch-1767268269",
+   "source": "watch",
+   "kind": "wake",
+   "outcome": "started",
+   "reason": "the Mac woke; watching for everything to come back",
+   "ts": 1767268269
+  },
+  {
+   "time": "2026-01-01T11:41:00Z",
+   "id": "autosave-1767267660",
+   "source": "autosave",
+   "kind": "sync",
+   "outcome": "failed",
+   "reason": "sync failed, snapshotting anyway: cmux is not answering",
+   "ts": 1767267660
+  },
+  {
+   "time": "2026-01-01T11:20:00Z",
+   "id": "autosave-1767266400",
+   "source": "autosave",
+   "kind": "heal",
+   "outcome": "done",
+   "hat": "dev",
+   "workspace": "webapp-docs",
+   "tab": "guide",
+   "reason": "moved tab 'guide' back to webapp-docs",
+   "ts": 1767266400
+  },
+  {
+   "time": "2026-01-01T11:00:00Z",
+   "id": "watch-1767265200",
+   "source": "watch",
+   "kind": "adopt",
+   "outcome": "ok",
+   "hat": "build",
+   "workspace": "packaging",
+   "reason": "made the new workspace 'packaging' a tmux session on hat 'build', in group 'Release', in place of the local shell cmux opened",
+   "ts": 1767265200
+  },
+  {
+   "time": "2026-01-01T10:30:00Z",
+   "id": "autosave-1767263400",
+   "source": "autosave",
+   "kind": "snapshot",
+   "outcome": "ok",
+   "reason": "saved config-20260101T080000Z.json",
+   "ts": 1767263400
+  },
+  {
+   "time": "2026-01-01T10:00:00Z",
+   "id": "watch-1767261600",
+   "source": "watch",
+   "kind": "closed",
+   "outcome": "ended",
+   "hat": "dev",
+   "workspace": "journal",
+   "reason": "'journal' closed in cmux; its tmux session has ended too",
+   "ts": 1767261600
+  }
+ ]
+}

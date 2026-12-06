@@ -35,7 +35,8 @@ async function load(settings = { expand: "all" }, win = {}) {
       } },
       event: { listen(name, f) { events[name] = f; return Promise.resolve(() => {}); } },
     },
-    HatterCreds: { show() { calls.push(["creds.show"]); }, refresh() { calls.push(["creds.refresh"]); } } },
+    HatterCreds: { show() { calls.push(["creds.show"]); }, refresh() { calls.push(["creds.refresh"]); } },
+    HatterHealth: { show(scope) { calls.push(["health.show", scope]); }, refresh() { calls.push(["health.refresh"]); } } },
     document,
     Object, Math, Date, Promise, Set, Map, console, Number, String,
     setTimeout(f, ms) { const id = nextId++; timers.set(id, { f, ms }); return id; },
@@ -385,6 +386,38 @@ test("the menu's Refresh runs hatter", async () => {
   t.answer(fixture); await t.settle();
   t.fire("refresh", null);
   assert.strictEqual(t.states(), 2);
+});
+
+// --- the Health view -------------------------------------------------------------
+test("a row's history button opens Health for that hat, workspace or tab, and stops the tree reads", async () => {
+  const t = await load();
+  t.answer(fixture); await t.settle();
+  const hist = [...t.document.getElementById("tree").querySelectorAll("button.hist")];
+  const by = label => hist.find(b => b.getAttribute("aria-label") === label);
+  for (const [label, scope] of [
+    ["History of hat dev", { hat: "dev" }],
+    ["History of workspace webapp-api", { hat: "dev", workspace: "webapp-api" }],
+    ["History of server in webapp-api", { hat: "dev", workspace: "webapp-api", tab: "server" }],
+  ]) {
+    const b = by(label);
+    assert(b, "no button " + label + " in " + hist.map(x => x.getAttribute("aria-label")).join(", "));
+    t.document.getElementById("tree").listeners.click({ target: { closest: sel => (sel === "button.hist" ? b : null) } });
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(t.calls.filter(c => c[0] === "health.show").pop()[1])), scope);
+  }
+  assert.strictEqual(t.document.getElementById("tab-health").getAttribute("aria-selected"), "true");
+  assert.strictEqual(t.document.getElementById("health").hidden, false);
+  assert.strictEqual(t.timers.size, 0, "no tree reads while Health shows");
+  t.click();
+  assert.ok(t.calls.some(c => c[0] === "health.refresh"), "Refresh reads Health");
+});
+
+test("a hat that does not answer still has its history button", async () => {
+  const t = await load();
+  const down = JSON.parse(JSON.stringify(fixture));
+  down.hats.forEach(h => { h.reachable = false; h.live = false; });
+  t.answer(down); await t.settle();
+  const labels = [...t.document.getElementById("tree").querySelectorAll("button.hist")].map(b => b.getAttribute("aria-label"));
+  assert(labels.includes("History of hat dev"), labels.join(", "));
 });
 
 // --- the Credentials view ------------------------------------------------------
