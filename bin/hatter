@@ -14890,6 +14890,9 @@ cmd_history() {
     done
     # A program asks for what it wants; the default only keeps a table short.
     [[ "$json" == 0 || "$limit_set" == 1 ]] || limit=0
+    # cmux sends many events (a window taking the keyboard is one), which
+    # would bury what hatter did in a table: there they are asked for.
+    [[ "$json" == 1 || -n "$kinds" ]] || kinds="watch,autosave,panel"
     # The journal's days before --since cannot hold a match: skip reading them.
     if [[ -n "$since" ]]; then
         cutoff=$(date -u -r "$since" +%Y-%m-%d 2>/dev/null || date -u -d "@$since" +%Y-%m-%d 2>/dev/null) || cutoff=""
@@ -18396,7 +18399,8 @@ hatter history [--json] [--hat <hat>] [--workspace <ws>] [--tab <tab>]
 
 What the watcher and the autosave timer did, and the cmux events the watcher
 was sent, as one list, newest first. Without --json it is a table of the last
-50 rows; with --json, every row that matches, as {"schema": 1, "generated":
+50 rows of what hatter did (--kind cmux for cmux's events, which are many);
+with --json, every row that matches, as {"schema": 1, "generated":
 <epoch>, "rows": [...]}. The schema number goes up only when a field is
 removed or changes meaning.
 
