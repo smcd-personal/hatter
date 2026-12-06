@@ -10493,9 +10493,9 @@ def queue_lost($old; $now; $quiet):
        | .step = "lost" | .why = q_lost_why | .lost_at = $now];
 '
 
-# queue_refresh [wait]: read state once and write the snapshot. One at a
+# queue_refresh [block]: read state once and write the snapshot. One at a
 # time: a second caller finds the lock and leaves it to the first, or with
-# "wait" waits for the first to finish and then reads afresh.
+# "block" waits for the first to finish and then reads afresh.
 queue_refresh() {
     local fetched doc tmp quiet tries=0
     mkdir -p "$QUEUE_DIR" 2>/dev/null || return 1
@@ -10506,7 +10506,7 @@ queue_refresh() {
             rm -rf "$QUEUE_DIR/.lock"
             continue
         fi
-        [[ "${1:-}" == wait ]] && (( tries++ < PS_CAP + 10 )) || return 0
+        [[ "${1:-}" == block ]] && (( tries++ < PS_CAP + 10 )) || return 0
         sleep 1
     done
     echo "$$" > "$QUEUE_DIR/.lock/pid" 2>/dev/null || true
@@ -10578,7 +10578,7 @@ cmd_next() {
 
     snap="$QUEUE_DIR/snapshot.json"
     if [[ "$refresh" == 1 ]]; then
-        queue_refresh wait
+        queue_refresh block
     else
         now=$(date +%s)
         age=$(( now - $(lock_mtime "$snap") ))
