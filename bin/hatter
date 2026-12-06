@@ -10641,10 +10641,14 @@ backup_auto() {
     if backup_pending; then
         err=$(printf '%s\n' "$out" | grep -v '^==> ' | sed 's/^  !! //' | sed '/^$/d' | tail -n 1)
         [[ -n "$err" ]] || err="push failed with no message"
-        [[ "$prev" == failed ]] || warn "auto backup failed, retrying hourly: $err"
+        if [[ "$prev" != failed ]]; then
+            hist_record autosave backup failed "" "" "" "auto backup failed, retrying hourly: $err"
+            warn "auto backup failed, retrying hourly: $err"
+        fi
         printf 'failed\n%s\n%s\n%s\n' "$now" "$(date '+%Y-%m-%d %H:%M:%S')" "$err" > "$st" 2>/dev/null || true
         return 0
     fi
+    hist_record autosave backup ok "" "" "" "backed up ($reason)"
     echo "$(date '+%Y-%m-%d %H:%M:%S') autosave: backed up ($reason)"
     printf 'ok\n%s\n%s\n%s\n' "$now" "$(date '+%Y-%m-%d %H:%M:%S')" "$reason" > "$st" 2>/dev/null || true
     return 0
@@ -12435,6 +12439,52 @@ watch_keys() {
 
 watch_log() { echo "$(date '+%Y-%m-%d %H:%M:%S') watch: $*"; }
 
+# Run records (#211). watch.log and autosave.log are written for people; the
+# same moments are also kept as one JSON object per line in
+# autosave/history.jsonl, for `hatter history` and the desktop app. Fields:
+# time (UTC), id, source (watch or autosave), kind, outcome, and hat,
+# workspace, tab and reason where they apply; an empty one is left out. The
+# reason is the log's own sentence, with the home directory shortened to ~ and
+# any credential path blanked, so a record never carries a secret or where
+# one lives. Past HISTORY_MAX bytes the file moves to history.1.jsonl, which
+# replaces the one before: the two together hold at most twice that. The
+# autosave directory is never part of a backup.
+HISTORY_MAX=1048576
+HISTORY_SEQ=0
+HISTORY_RECORD_JQ='def clean: (if $home == "" then . else split($home) | join("~") end)
+    | gsub("[^ ]*([.]credentials|auth[.]json|/[.]ssh/|/[.]codex/|/[.]claude/|[.]netrc|[.]pem)[^ ]*"; "[path withheld]")
+    | .[0:300];
+  {time: $time, id: $id, source: $source, kind: $kind, outcome: $outcome,
+   hat: $hat, workspace: $workspace, tab: $tab, reason: ($reason | clean)}
+  | with_entries(select(.value != ""))'
+# hist_record <source> <kind> <outcome> <hat> <workspace> <tab> <reason>
+hist_record() {
+    local f="$AUTOSAVE_DIR/history.jsonl" line size max="${HATTER_HISTORY_MAX:-$HISTORY_MAX}"
+    mkdir -p "$AUTOSAVE_DIR" 2>/dev/null || return 0
+    HISTORY_SEQ=$((HISTORY_SEQ + 1))
+    line=$(jq -nc --arg time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        --arg id "$1-$(date +%s)-$$-$RANDOM-$HISTORY_SEQ" \
+        --arg source "$1" --arg kind "$2" --arg outcome "$3" --arg hat "${4:-}" \
+        --arg workspace "${5:-}" --arg tab "${6:-}" --arg reason "${7:-}" \
+        --arg home "${HOME:-}" "$HISTORY_RECORD_JQ" 2>/dev/null) || return 0
+    [[ -n "$line" ]] || return 0
+    if [[ -f "$f" ]]; then
+        size=$(wc -c < "$f" 2>/dev/null | tr -d ' ') || size=0
+        if [[ "$size" =~ ^[0-9]+$ ]] && (( size + ${#line} >= max )); then
+            mv -f "$f" "$AUTOSAVE_DIR/history.1.jsonl" 2>/dev/null || true
+        fi
+    fi
+    printf '%s\n' "$line" >> "$f" 2>/dev/null || true
+    return 0
+}
+
+# watch_rec <kind> <outcome> <hat> <workspace> <tab> <message>: watch_log the
+# message, and keep it as a run record.
+watch_rec() {
+    hist_record watch "$1" "$2" "${3:-}" "${4:-}" "${5:-}" "$6"
+    watch_log "$6"
+}
+
 # The event journal (#204). cmux keeps its event log in memory only, and agent
 # and notification traffic rolls it over in well under a day, so a workspace
 # lost overnight cannot be traced from it in the morning. The watcher keeps its
@@ -12488,9 +12538,9 @@ watch_resumed() {
     IFS=$'\t' read -r after gap oldest replay reason <<<"$1"
     if [[ "$gap" == true ]]; then
         WATCH_GAP_CHECK=1
-        watch_log "the event stream resumed after event $after, but cmux had kept events only from $oldest on${reason:+ ($reason)}; whatever happened in between was not seen. Replaying $replay"
+        watch_rec stream.resumed gap "" "" "" "the event stream resumed after event $after, but cmux had kept events only from $oldest on${reason:+ ($reason)}; whatever happened in between was not seen. Replaying $replay"
     else
-        watch_log "the event stream resumed after event $after, replaying $replay"
+        watch_rec stream.resumed ok "" "" "" "the event stream resumed after event $after, replaying $replay"
     fi
 }
 
@@ -12507,7 +12557,7 @@ watch_gap_check() {
     kept=$(cut -f 3 "$(watch_retry_file)" 2>/dev/null || true)
     tree=$(cmux_json tree --all 2>/dev/null) || tree=""
     if [[ "$(jq -r '.windows | type' <<<"$tree" 2>/dev/null)" != array ]]; then
-        watch_log "after the gap, cmux's windows could not be read, so nothing was checked"
+        watch_rec gap.check unchecked "" "" "" "after the gap, cmux's windows could not be read, so nothing was checked"
         return 0
     fi
     shown=$(jq -r '.windows[].workspaces[]?.title // empty' <<<"$tree")
@@ -12516,7 +12566,7 @@ watch_gap_check() {
         host=$(hat_ssh "$hat" 2>/dev/null) || continue
         [[ -n "$host" ]] || continue
         if ! live=$(hat_live_sessions "$host" 2>/dev/null); then
-            watch_log "after the gap, $host did not answer, so its workspaces were not checked"
+            watch_rec gap.check unknown "" "" "" "after the gap, $host did not answer, so its workspaces were not checked"
             continue
         fi
         while IFS= read -r s; do
@@ -12528,10 +12578,10 @@ watch_gap_check() {
         done < <(cfg --arg h "$hat" '.groups[]? | select(.hat == $h) | .sessions | keys_unsorted[]?' | awk '!seen[$0]++')
     done < <(hat_names)
     if [[ "$n" == 0 ]]; then
-        watch_log "after the gap, every recorded workspace that still runs is in cmux"
+        watch_rec gap.check ok "" "" "" "after the gap, every recorded workspace that still runs is in cmux"
         return 0
     fi
-    watch_log "after the gap, $n recorded workspace(s) still run but are not in cmux: $missing. If cmux closed them while the watcher was not listening, hatter restore --missing brings them back"
+    watch_rec gap.check missing "" "" "" "after the gap, $n recorded workspace(s) still run but are not in cmux: $missing. If cmux closed them while the watcher was not listening, hatter restore --missing brings them back"
     watch_notify "hatter" "cmux's event log had a gap. Not in cmux, though their sessions still run: $missing. Bring them back: hatter restore --missing"
     return 0
 }
@@ -12692,7 +12742,7 @@ watch_adopt() {
             if (( now - seen < WATCH_ADOPT_GIVEUP )); then
                 WATCH_ADOPT_PENDING+="$id"$'\t'"$made"$'\t'"$seen"$'\n'
             else
-                watch_log "left '$made' a local shell: another hatter command held the config for ${WATCH_ADOPT_GIVEUP}s"
+                watch_rec adopt skipped "" "$made" "" "left '$made' a local shell: another hatter command held the config for ${WATCH_ADOPT_GIVEUP}s"
             fi
         done <<<"$due"
         return 0
@@ -12723,7 +12773,7 @@ watch_adopt_one() {
     IFS=$'\t' read -r verdict win sf name gname <<<"$plan"
     if [[ "$verdict" != go ]]; then
         [[ "$win" == "it is gone" || "$win" == "it is a group anchor" ]] \
-            || watch_log "left '$made' a local shell: $win"
+            || watch_rec adopt skipped "" "$made" "" "left '$made' a local shell: $win"
         return 0
     fi
     hat=$(adopt_hat "$win" "$gname")
@@ -12740,7 +12790,7 @@ watch_adopt_one() {
     rc=0
     screen=$(cmux read-screen --surface "$sf" --workspace "$id" --window "$win" </dev/null 2>/dev/null) || rc=$?
     if [[ "$rc" != 0 ]] || ! adopt_screen_blank "$screen"; then
-        watch_log "left '$name' a local shell: its tab is in use"
+        watch_rec adopt skipped "$hat" "$name" "" "left '$name' a local shell: its tab is in use"
         return 0
     fi
     if [[ -n "$gname" ]]; then
@@ -12769,7 +12819,7 @@ watch_adopt_run() {
     err=$( ( cmd_new "$name" --hat "$hat" ${gkey:+--group "$gkey"} ) 2>&1 >/dev/null </dev/null ) || rc=$?
     if [[ "$rc" != 0 ]]; then
         err=$(printf '%s\n' "$err" | grep -m 1 '^error:' | cut -c 1-160 || true)
-        watch_log "could not make '$name' a tmux session on hat '$hat'${err:+: ${err#error: }}; left it a local shell"
+        watch_rec adopt failed "$hat" "$name" "" "could not make '$name' a tmux session on hat '$hat'${err:+: ${err#error: }}; left it a local shell"
         hatter_unlock
         focus_restore
         return 0
@@ -12798,9 +12848,9 @@ watch_adopt_run() {
         hatter_unlock
         focus_restore
         if [[ -z "$new" ]]; then
-            watch_log "made '$name' a tmux session on hat '$hat', but no workspace for it appeared; left the local shell open"
+            watch_rec adopt partial "$hat" "$name" "" "made '$name' a tmux session on hat '$hat', but no workspace for it appeared; left the local shell open"
         else
-            watch_log "made '$name' a tmux session on hat '$hat'; left the local shell open beside it, as it is in use now"
+            watch_rec adopt partial "$hat" "$name" "" "made '$name' a tmux session on hat '$hat'; left the local shell open beside it, as it is in use now"
         fi
         return 0
     fi
@@ -12813,7 +12863,7 @@ watch_adopt_run() {
         # have the watcher's next restore undo it.
         [[ -z "$HATTER_FOCUS_FILE" ]] || rm -f "$HATTER_FOCUS_FILE"
     fi
-    watch_log "made the new workspace '$name' a tmux session on hat '$hat'${gkey:+, in group '$gkey'}, in place of the local shell cmux opened"
+    watch_rec adopt ok "$hat" "$name" "" "made the new workspace '$name' a tmux session on hat '$hat'${gkey:+, in group '$gkey'}, in place of the local shell cmux opened"
     return 0
 }
 
@@ -12945,10 +12995,10 @@ watch_signin_place() {
                 echo "move $id $target"
             elif cmux_change move-workspace-to-window --workspace "$id" --window "$target" >/dev/null 2>&1 </dev/null; then
                 moved=1
-                watch_log "moved the sign-in for $dest into its hat's window"
+                watch_rec signin.move ok "" "" "" "moved the sign-in for $dest into its hat's window"
             else
                 if [[ $'\n'"$WATCH_SIGNIN_PLACE_FAILED" != *$'\n'"$id"$'\n'* ]]; then
-                    watch_log "could not move the sign-in for $dest into its hat's window; trying again each round"
+                    watch_rec signin.move failed "" "" "" "could not move the sign-in for $dest into its hat's window; trying again each round"
                     WATCH_SIGNIN_PLACE_FAILED+="$id"$'\n'
                 fi
                 continue
@@ -13000,7 +13050,7 @@ watch_signin() {
             [[ -n "$why" ]] || why=$(printf '%s\n' "$err" | grep -v '^[[:space:]]*$' | tail -n 1)
             [[ -n "$why" ]] || why="no answer"
             if [[ $'\n'"$WATCH_SIGNIN_SAID" != *$'\n'"$dest"$'\t'"$why"$'\n'* ]]; then
-                watch_log "cmux gave up reconnecting to $dest; waiting for it to answer ($why)"
+                watch_rec signin.wait waiting "" "" "" "cmux gave up reconnecting to $dest; waiting for it to answer ($why)"
                 WATCH_SIGNIN_SAID+="$dest"$'\t'"$why"$'\n'
                 # On the sign-in workspace's tab: that is the hat that waits.
                 [[ "$why" != *"Cloudflare Access login"* ]] \
@@ -13020,7 +13070,7 @@ watch_signin() {
         WATCH_SIGNIN_DONE+="$dest"$'\t'"$now"$'\n'
         while IFS= read -r hat; do
             [[ -n "$hat" ]] || continue
-            watch_log "cmux gave up reconnecting to $dest; restoring hat '$hat'"
+            watch_rec signin.restore ok "$hat" "" "" "cmux gave up reconnecting to $dest; restoring hat '$hat'"
             if [[ -n "${HATTER_WATCH_DRY:-}" ]]; then echo "restore $hat"; continue; fi
             watch_awake watch_signin_restore "$hat" || true
         done <<<"$hats"
@@ -13173,7 +13223,7 @@ watch_wake_tick() {
     # started after it, or a long round, sees late (#282). The caps still
     # run from WATCH_WAKE_AT, when the watching began.
     (( WATCH_WAKE_FROM > 0 && WATCH_WAKE_FROM <= now )) || WATCH_WAKE_FROM=$now
-    watch_log "the Mac woke; watching for everything to come back"
+    watch_rec wake started "" "" "" "the Mac woke; watching for everything to come back"
     return 0
 }
 
@@ -13830,7 +13880,7 @@ watch_ready() {
     (( now - WATCH_READY_LAST >= WATCH_READY_EVERY )) || return 0
     if (( took >= 2 * WATCH_READY_CAP )); then
         WATCH_WAKE_AT=0; WATCH_WAKE_FROM=0; WATCH_READY_PREV=""; WATCH_MIRRORED_AT=0
-        watch_log "after the wake, could not look at cmux for $(watch_took "$took"); stopped watching for everything to come back"
+        watch_rec wake.done failed "" "" "" "after the wake, could not look at cmux for $(watch_took "$took"); stopped watching for everything to come back"
         return 0
     fi
     # A hatter command is changing cmux; look once it is done.
@@ -13865,14 +13915,14 @@ watch_ready() {
     # What is connected now is the new "before".
     WATCH_MIRRORED_AT=0
     if [[ "$state" == ready && "$n" == 0 ]]; then
-        watch_log "after the wake, there was nothing to wait for"
+        watch_rec wake.done ready "" "" "" "after the wake, there was nothing to wait for"
     elif [[ "$state" == ready ]]; then
-        watch_log "after the wake, everything is back: $n workspace(s) in $(watch_took "$since")"
+        watch_rec wake.done ready "" "" "" "after the wake, everything is back: $n workspace(s) in $(watch_took "$since")"
         watch_notify "hatter: ready" "All $n workspaces are back ($(watch_took "$since") after waking)."
     elif [[ -n "$state" ]]; then
         body="Everything else is back. Click to open the sign-in tab."
         [[ -z "$others" ]] || body+=" Also waiting to sign in: $others."
-        watch_log "after the wake, everything else is back, but cmux waits to sign in to $first${others:+ and $others}"
+        watch_rec wake.done signin "" "" "" "after the wake, everything else is back, but cmux waits to sign in to $first${others:+ and $others}"
         watch_notify "hatter: sign in to $first" "$body" "$fsurf"
     else
         body="$n back after $(watch_took "$since")."
@@ -13880,7 +13930,7 @@ watch_ready() {
         [[ -z "$waits" ]] || body+=" Still missing: $waits."
         [[ -z "$downs" ]] || body+=" Did not answer: $downs."
         [[ -z "$waits" ]] || body+=" Bring them back: hatter restore --missing"
-        watch_log "after the wake, not everything came back in $(watch_took "$since"):${signins:+ waiting to sign in to $(paste -sd, - <<<"$signins");}${waits:+ missing $waits;}${downs:+ no answer from $downs}"
+        watch_rec wake.done incomplete "" "" "" "after the wake, not everything came back in $(watch_took "$since"):${signins:+ waiting to sign in to $(paste -sd, - <<<"$signins");}${waits:+ missing $waits;}${downs:+ no answer from $downs}"
         watch_notify "hatter: not all back" "$body" "$fsurf"
     fi
     return 0
@@ -13916,7 +13966,7 @@ watch_closed() {
     titles=$(printf '%s\n' "$1" | cut -f 1 | awk 'NF && !seen[$0]++' | paste -sd, - | sed 's/,/, /g')
     tree=$(cmux_json tree --all 2>/dev/null) || tree=""
     if [[ "$(jq -r '.windows | type' <<<"$tree" 2>/dev/null)" != array ]]; then
-        [[ -z "$titles" ]] || watch_log "cmux closed $titles, but its windows could not be read, so they were not checked"
+        [[ -z "$titles" ]] || watch_rec closed unchecked "" "" "" "cmux closed $titles, but its windows could not be read, so they were not checked"
         return 0
     fi
     shown=$(jq -r '.windows[].workspaces[]?.title // empty' <<<"$tree")
@@ -13938,7 +13988,7 @@ watch_closed() {
         # is cut off half-way (#229). It waits for the Mac to wake.
         if [[ "$kind" == lost ]] && mac_dark_wake; then
             watch_retry_defer "$s"
-            watch_log "'$s' closed in cmux while the Mac was in a dark wake; looking at it again once the Mac wakes"
+            watch_rec closed deferred "$hat" "$s" "" "'$s' closed in cmux while the Mac was in a dark wake; looking at it again once the Mac wakes"
             continue
         fi
         pairs+="$host"$'\t'"$s"$'\t'"${kind:-user}"$'\t'"$hat"$'\n'
@@ -13962,15 +14012,15 @@ watch_closed() {
             # costs no try: a lid closed for hours, then a network that is
             # slow to come back, never runs the tries out.
             if [[ "$kind" == lost ]] && watch_retry_wait "$s"; then
-                watch_log "'$s' closed in cmux, but $host did not answer, so whether its tmux session still runs is unknown; looking again at $(watch_retry_when "$s")"
+                watch_rec closed unknown "$hat" "$s" "" "'$s' closed in cmux, but $host did not answer, so whether its tmux session still runs is unknown; looking again at $(watch_retry_when "$s")"
             else
-                watch_log "'$s' closed in cmux, but $host did not answer, so whether its tmux session still runs is unknown; left closed"
+                watch_rec closed unknown "$hat" "$s" "" "'$s' closed in cmux, but $host did not answer, so whether its tmux session still runs is unknown; left closed"
             fi
             continue
         fi
         if ! grep -qxF -- "$s" <<<"$live"; then
             watch_retry_clear "$s"
-            watch_log "'$s' closed in cmux; its tmux session has ended too"
+            watch_rec closed ended "$hat" "$s" "" "'$s' closed in cmux; its tmux session has ended too"
             continue
         fi
         if [[ "$kind" == lost ]] && ! watch_reattached_lately "$s"; then
@@ -13986,7 +14036,7 @@ watch_closed() {
         # detaches it again rather than keeping it (#266).
         watch_mirrored_drop "$s"
         cmd="hatter new $(watch_word "$s")"
-        watch_log "'$s' closed in cmux while its tmux session still runs; $cmd brings it back"
+        watch_rec closed running "$hat" "$s" "" "'$s' closed in cmux while its tmux session still runs; $cmd brings it back"
         said+="${said:+, }$s"; n=$((n + 1))
     done < <(printf '%s' "$pairs" | sort -t $'\t' -s -k1,1)
     # Those that did not come back are reported like any other.
@@ -14005,7 +14055,8 @@ watch_closed() {
         while IFS= read -r s; do
             [[ -n "$s" ]] || continue
             cmd="hatter new $(watch_word "$s")"
-            watch_log "'$s' closed in cmux while its tmux session still runs; $cmd brings it back"
+            hat=$(AWK_S="$s" awk -F '\t' '$2 == ENVIRON["AWK_S"] { print $1; exit }' <<<"$back")
+            watch_rec closed running "$hat" "$s" "" "'$s' closed in cmux while its tmux session still runs; $cmd brings it back"
             said+="${said:+, }$s"; n=$((n + 1))
         done <<<"$gone"
     fi
@@ -14178,7 +14229,7 @@ watch_retry_take() {
     while IFS=$'\t' read -r s k; do
         [[ -n "$s" ]] || continue
         if [[ "$k" == drop ]]; then
-            watch_log "'$s': gave up reattaching it after $WATCH_RETRY_MAX tries" >&2
+            watch_rec reattach gave_up "" "$s" "" "'$s': gave up reattaching it after $WATCH_RETRY_MAX tries" >&2
         else
             printf '%s\tlost\n' "$s"
         fi
@@ -14221,7 +14272,7 @@ watch_reattach() {
             while IFS=$'\t' read -r hat s; do
                 [[ -n "$s" ]] || continue
                 if watch_retry_note "$s"; then
-                    watch_log "'$s': trying to reattach it again at $(watch_retry_when "$s")" >&2
+                    watch_rec reattach busy "$hat" "$s" "" "'$s': trying to reattach it again at $(watch_retry_when "$s")" >&2
                 else
                     printf '%s\n' "$s"
                 fi
@@ -14239,7 +14290,7 @@ watch_reattach() {
         # no record of this reattach there is no gap, so no reattach either.
         if ! { { tail -n 199 "$f" 2>/dev/null; printf '%s\t%s\n' "$(date +%s)" "$s"; } > "$f.tmp" \
                 && mv "$f.tmp" "$f"; } 2>/dev/null; then
-            watch_log "cannot record reattaching '$s' in $AUTOSAVE_DIR; not reattaching it" >&2
+            watch_rec reattach failed "$hat" "$s" "" "cannot record reattaching '$s' in $AUTOSAVE_DIR; not reattaching it" >&2
             out+="$s"$'\n'; continue
         fi
         group=$(session_group "$s" "$hat" 2>/dev/null) || group=""
@@ -14252,7 +14303,7 @@ watch_reattach() {
         if [[ "$rc" == 0 ]]; then
             watch_retry_clear "$s"
             [[ -n "${HATTER_WATCH_DRY:-}" ]] \
-                || watch_log "'$s' was closed by cmux, not by anyone, while its tmux session still runs; reattached it. To keep it closed, close it again" >&2
+                || watch_rec reattach ok "$hat" "$s" "" "'$s' was closed by cmux, not by anyone, while its tmux session still runs; reattached it. To keep it closed, close it again" >&2
             continue
         fi
         err=$(printf '%s\n' "$err" | grep -m 1 '^error:' | cut -c 1-160 || true)
@@ -14261,9 +14312,9 @@ watch_reattach() {
         watch_reattach_forget "$s"
         # One try is easily lost: the Mac can go back to sleep half-way (#229).
         if watch_retry_note "$s"; then
-            watch_log "'$s' was closed by cmux while its tmux session still runs, and reattaching it failed${err:+: ${err#error: }}; trying again at $(watch_retry_when "$s")" >&2
+            watch_rec reattach failed "$hat" "$s" "" "'$s' was closed by cmux while its tmux session still runs, and reattaching it failed${err:+: ${err#error: }}; trying again at $(watch_retry_when "$s")" >&2
         else
-            watch_log "'$s' was closed by cmux while its tmux session still runs, and reattaching it failed${err:+: ${err#error: }}; gave up after $WATCH_RETRY_MAX tries" >&2
+            watch_rec reattach gave_up "$hat" "$s" "" "'$s' was closed by cmux while its tmux session still runs, and reattaching it failed${err:+: ${err#error: }}; gave up after $WATCH_RETRY_MAX tries" >&2
             out+="$s"$'\n'
         fi
     done <<<"$list"
@@ -14281,14 +14332,14 @@ watch_reattach() {
             # connected at the last look while awake, and not closed by a
             # person since, is expected back, so it stays.
             if watch_mirrored_expected "$title"; then
-                watch_log "kept '$title': reattaching its host brought it back, and it was connected before cmux closed it" >&2
+                watch_rec reattach kept "" "$title" "" "kept '$title': reattaching its host brought it back, and it was connected before cmux closed it" >&2
                 continue
             fi
             while IFS= read -r h; do
                 [[ -n "$h" ]] || continue
                 cmux_pane_map "$h" "$title" </dev/null 2>/dev/null | jq -e '.mirrored == true' >/dev/null 2>&1 || continue
                 cmux_change close-workspace --force --workspace "$id" >/dev/null 2>&1 \
-                    && watch_log "detached '$title' again: reattaching its host brought it back too" >&2
+                    && watch_rec reattach detached "" "$title" "" "detached '$title' again: reattaching its host brought it back too" >&2
                 break
             done < <(AWK_T="$title" awk -F '\t' '($2 "") == (ENVIRON["AWK_T"] "") { print $1 }' <<<"$lives" | awk '!seen[$0]++')
         done < <(jq -r --argjson b "$before" '
@@ -14464,7 +14515,7 @@ watch_run() {
     local backoff=5 said="" said_stream="" msg rc started streams=0
     if ! have_cmux; then
         # launchd would restart it at once; once a minute is plenty.
-        watch_log "the cmux CLI is not on PATH; the watcher needs it"
+        watch_rec watch.start failed "" "" "" "the cmux CLI is not on PATH; the watcher needs it"
         [[ -n "${HATTER_WATCH_ONCE:-}" ]] || sleep 60
         return 0
     fi
@@ -14473,7 +14524,7 @@ watch_run() {
     trap 'watch_cleanup; exit 130' INT
     WATCH_SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
     WATCH_SELF_MTIME=$(lock_mtime "$WATCH_SELF")
-    watch_log "following cmux events"
+    watch_rec watch.start ok "" "" "" "following cmux events"
     cmux_order_guard watch_log
     while :; do
         CMUX_ALIVE=""
@@ -14666,6 +14717,7 @@ autosave_heal() {
     local who="$1"
     CMUX_ALIVE=""
     ( heal_dragged_tabs "" once "${2:-}" "${3:-}" ) 2>&1 | while IFS= read -r line; do
+        hist_record "$who" heal done "" "" "" "$line"
         echo "$(date '+%Y-%m-%d %H:%M:%S') $who: $line"
     done || true
     # Closing a healed tab can move focus. Put it back now rather than after
@@ -14684,13 +14736,17 @@ autosave_sync() {
     CMUX_ALIVE=""
     if err=$( ( cmd_sync ) 2>&1 >/dev/null ); then
         if [[ "$(sed -n 1p "$state" 2>/dev/null)" != ok ]]; then
-            [[ -s "$state" ]] && echo "$(date '+%Y-%m-%d %H:%M:%S') $who: sync ok again"
+            if [[ -s "$state" ]]; then
+                hist_record "$who" sync ok "" "" "" "sync ok again"
+                echo "$(date '+%Y-%m-%d %H:%M:%S') $who: sync ok again"
+            fi
         fi
         printf 'ok\n%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" > "$state" 2>/dev/null || true
     else
         err=$(printf '%s\n' "$err" | sed -n 's/^error: //p; s/^  !! //p' | head -n 1)
         [[ -n "$err" ]] || err="sync exited non-zero with no message"
         if [[ "$(sed -n 3p "$state" 2>/dev/null)" != "$err" ]]; then
+            hist_record "$who" sync failed "" "" "" "sync failed${note:+, $note}: $err"
             warn "$who: sync failed${note:+, $note}: $err"
         fi
         printf 'failed\n%s\n%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$err" > "$state" 2>/dev/null || true
@@ -14699,6 +14755,128 @@ autosave_sync() {
     # moving a group is not a change cmux_change knows to be safe.
     focus_restore
     return 0
+}
+
+# hatter history (#211): the run records (hist_record) and the event journal
+# (watch_journal) as one stream, newest first. A journal frame becomes a row
+# of source "cmux", its kind the event's name. A frame names its workspace by
+# id only, so the title comes from any frame in the same read that carries
+# both; a row's hat comes from the config when the record does not say.
+HISTORY_JQ='def epoch: (tostring | sub("[.][0-9]+"; "") | try fromdateiso8601 catch null);
+  def str: if . == null then null else tostring end;
+  def low: if . == null then null else ascii_downcase end;
+  [inputs | fromjson? | objects] as $all
+  | ([$all[] | select(.type == "event" and (.workspace_id | type) == "string")
+      | (.payload | objects | (.custom_title // .title)) as $t
+      | select(($t | type) == "string" and $t != "")
+      | {key: (.workspace_id | ascii_downcase), value: $t}] | from_entries) as $titles
+  | [$all[]
+     | if .type == "event" then
+         select((.name | type) == "string")
+         | {time: .occurred_at, id: (if .seq != null then "cmux-\(.seq)" else null end),
+            source: "cmux", kind: .name,
+            workspace: ($titles[(.workspace_id // "" | ascii_downcase)] // null),
+            workspace_id: (.workspace_id | str), surface_id: (.surface_id // .payload.surface_id? | str),
+            reason: (if (.payload | objects | .origin) != null then "origin: \(.payload.origin)" else null end)}
+       elif .source != null and .kind != null then
+         {time, id, source, kind, outcome, hat, workspace, tab, reason}
+       else empty end
+     | .ts = (.time | epoch)
+     | select(.ts != null)
+     | .hat = (.hat // (if .workspace != null then $hats[.workspace] else null end))
+     | with_entries(select(.value != null and .value != ""))
+     | select($since == null or .ts >= $since)
+     | select($hat == null or .hat == $hat)
+     | select($ws == null or .workspace == $ws or (.workspace_id | low) == ($ws | low))
+     | select($tab == null or .tab == $tab or (.surface_id | low) == ($tab | low))
+     | select($kinds == null or (. as $r | any($kinds[] as $k | $k == $r.kind or $k == $r.source
+                                   or ($r.kind | startswith($k + ".")); .)))]
+  | sort_by(.ts) | reverse
+  | if $limit > 0 then .[:$limit] else . end'
+
+# history_since <when>: an epoch from 30m, 2h, 3d, a date, or a date and time.
+history_since() {
+    local w="$1" n
+    if [[ "$w" =~ ^([0-9]+)([mhd])$ ]]; then
+        n=${BASH_REMATCH[1]}
+        case "${BASH_REMATCH[2]}" in
+            m) n=$((n * 60)) ;; h) n=$((n * 3600)) ;; d) n=$((n * 86400)) ;;
+        esac
+        echo $(( $(date +%s) - n ))
+        return 0
+    fi
+    [[ "$w" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && w="$w 00:00:00"
+    w=${w/T/ }
+    [[ "$w" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{2}:[0-9]{2}$ ]] && w="$w:00"
+    [[ "$w" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{2}:[0-9]{2}:[0-9]{2}$ ]] || return 1
+    date -j -f '%Y-%m-%d %H:%M:%S' "$w" +%s 2>/dev/null || date -d "$w" +%s 2>/dev/null
+}
+
+cmd_history() {
+    local json=0 hat="" ws="" tab="" since="" kinds="" limit=50 limit_set=0 f day cutoff=""
+    local -a files=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --json) json=1; shift ;;
+            --hat)  [[ -n "${2:-}" ]] || die "--hat needs a hat"
+                    hat=$(hat_key "$2"); shift 2 ;;
+            --workspace) [[ -n "${2:-}" ]] || die "--workspace needs a workspace"
+                    ws=$2; shift 2 ;;
+            --tab)  [[ -n "${2:-}" ]] || die "--tab needs a tab"
+                    tab=$2; shift 2 ;;
+            --since) [[ -n "${2:-}" ]] || die "--since needs a time: 30m, 2h, 3d, or a date"
+                    since=$(history_since "$2") || die "--since: not a time: $2  (try 30m, 2h, 3d, 2026-01-02 or '2026-01-02 15:04')"
+                    shift 2 ;;
+            --kind) [[ -n "${2:-}" ]] || die "--kind needs a kind"
+                    kinds+="${kinds:+,}$2"; shift 2 ;;
+            --limit) [[ "${2:-}" =~ ^[0-9]+$ ]] || die "--limit needs a number (0 for all)"
+                    limit=$2; limit_set=1; shift 2 ;;
+            -h|--help) usage_cmd history; return 0 ;;
+            *) die "unknown argument: $1  (try: hatter help history)" ;;
+        esac
+    done
+    # A program asks for what it wants; the default only keeps a table short.
+    [[ "$json" == 0 || "$limit_set" == 1 ]] || limit=0
+    # The journal's days before --since cannot hold a match: skip reading them.
+    if [[ -n "$since" ]]; then
+        cutoff=$(date -u -r "$since" +%Y-%m-%d 2>/dev/null || date -u -d "@$since" +%Y-%m-%d 2>/dev/null) || cutoff=""
+    fi
+    for f in "$AUTOSAVE_DIR"/events/*.jsonl; do
+        [[ -f "$f" ]] || continue
+        day=${f##*/}; day=${day%.jsonl}
+        if [[ -n "$cutoff" && "$day" < "$cutoff" ]]; then continue; fi
+        files+=("$f")
+    done
+    for f in "$AUTOSAVE_DIR/history.1.jsonl" "$AUTOSAVE_DIR/history.jsonl"; do
+        if [[ -f "$f" ]]; then files+=("$f"); fi
+    done
+    local hats rows
+    hats=$(cfg '[.groups[]? | .hat as $h | (.sessions // {}) | keys_unsorted[] | {(.): $h}] | add // {}' 2>/dev/null) || hats='{}'
+    [[ "$hats" == "{"* ]] || hats='{}'
+    rows=$(cat ${files[@]+"${files[@]}"} </dev/null 2>/dev/null | jq -nR \
+        --argjson hats "$hats" --argjson limit "$limit" \
+        --argjson since "${since:-null}" \
+        --argjson hat "$(jq -n --arg v "$hat" 'if $v == "" then null else $v end')" \
+        --argjson ws "$(jq -n --arg v "$ws" 'if $v == "" then null else $v end')" \
+        --argjson tab "$(jq -n --arg v "$tab" 'if $v == "" then null else $v end')" \
+        --argjson kinds "$(jq -n --arg v "$kinds" 'if $v == "" then null else ($v | split(",") | map(select(. != ""))) end')" \
+        "$HISTORY_JQ") || die "could not read the history in $AUTOSAVE_DIR"
+    if [[ "$json" == 1 ]]; then
+        printf '%s\n' "$rows"
+        return 0
+    fi
+    if [[ "$(jq 'length' <<<"$rows")" == 0 ]]; then
+        echo "Nothing in the history matches."
+        return 0
+    fi
+    jq -r '["TIME", "SOURCE", "KIND", "HAT", "WORKSPACE", "OUTCOME", "WHAT"],
+        (.[] | [(.ts | strflocaltime("%Y-%m-%d %H:%M:%S")), .source, .kind, (.hat // "-"),
+                (.workspace // .workspace_id // "-"), (.outcome // "-"), (.reason // "")])
+        | @tsv' <<<"$rows" | awk -F '\t' '
+        { for (i = 1; i <= NF; i++) { c[NR, i] = $i; if (i < NF && length($i) > w[i]) w[i] = length($i) } n = NF; r = NR }
+        END { for (j = 1; j <= r; j++) { line = ""
+                for (i = 1; i <= n; i++) line = line (i < n ? sprintf("%-" w[i] "s  ", c[j, i]) : c[j, i])
+                print line } }'
 }
 
 cmd_autosave() {
@@ -14717,7 +14895,10 @@ cmd_autosave() {
             hatter_lock 0 || return 0          # a command is mid-write; try next minute
             local f
             f=$(autosave_snapshot) || true
-            [[ -n "$f" ]] && echo "$(date '+%Y-%m-%d %H:%M:%S') autosave -> $(basename "$f")"
+            if [[ -n "$f" ]]; then
+                hist_record autosave snapshot ok "" "" "" "saved $(basename "$f")"
+                echo "$(date '+%Y-%m-%d %H:%M:%S') autosave -> $(basename "$f")"
+            fi
             # Still under the lock, so nothing writes the config mid-commit.
             backup_auto || true
             return 0 ;;
@@ -17367,6 +17548,7 @@ Commands:
   find <terms>...        Find the Claude session working on something, and go to it
   ps [<hat>|--all]       Every tab on a hat: agent status, model, context, idle, age
   state --json           Every hat, group, workspace and tab with its status, as JSON
+  history [--json]       What the watcher and autosave did, and cmux events, newest first
   login [hat]            Log in to Cloudflare Access for hats whose ssh goes through it
   key add <key> <hat>... Authorise another machine's ssh key on hats
   rename <old> <new>     Rename a session on its server, in cmux and in config
@@ -17610,6 +17792,32 @@ workspace:
 
 The journal's directory carries its own .gitignore, so `hatter backup` never
 commits it.
+
+What the watcher and the timer did is kept as well, as run records: one JSON
+object per line in ~/.config/hatter/autosave/history.jsonl. Past 1 MiB the
+file moves to history.1.jsonl, replacing the one before, so the two hold at
+most 2 MiB. `hatter history` reads the records and the journal as one list,
+and filters it by hat, workspace, tab, time and kind. Each row has:
+
+  time        when, in UTC (ISO 8601)
+  ts          the same, as seconds since 1970 (in hatter history only)
+  id          unique to the row
+  source      watch, autosave, or cmux for a journal event
+  kind        what it was: closed, reattach, adopt, wake, wake.done,
+              stream.resumed, gap.check, signin.move, signin.wait,
+              signin.restore, watch.start, heal, sync, snapshot or backup;
+              for a journal event, cmux's own name (workspace.closed)
+  outcome     how it ended, where that applies: ok, failed, skipped,
+              running (a workspace closed while its tmux session still
+              runs), ended, unknown, gave_up and the like
+  hat, workspace, tab
+              what it was about, where it was about one
+  workspace_id, surface_id
+              cmux's ids, on a journal event
+  reason      the log's own sentence, with the home directory as ~ and any
+              credential path left out
+
+  hatter history --workspace dev-api --since 1d
 
 A notification about a tab that still exists is cmux's own, on that tab, so
 clicking it opens the tab. One with no tab left (a closed workspace) is posted
@@ -18031,6 +18239,26 @@ Sorting:
                     or attached over ssh. Snoozed and hibernated rows are
                     skipped unless --status names them.
                     e.g. hatter ps --status needs --go
+USAGE
+    ;;
+    history) cat <<'USAGE'
+hatter history [--json] [--hat <hat>] [--workspace <ws>] [--tab <tab>]
+               [--since <when>] [--kind <kind>] [--limit N]
+
+What the watcher and the autosave timer did, and the cmux events the watcher
+was sent, as one list, newest first. Without --json it is a table of the last
+50 rows; with --json, a JSON array of every row that matches.
+
+  --hat <hat>        rows for this hat
+  --workspace <ws>   rows for this workspace (its name, or cmux's id for it)
+  --tab <tab>        rows for this tab (its name, or cmux's surface id)
+  --since <when>     30m, 2h, 3d, a date (2026-01-02) or a date and time
+  --kind <kind>      a kind (closed, reattach, workspace.closed), the start of
+                     one (workspace), or a source (watch, autosave, cmux).
+                     Repeat it, or separate with commas, for more than one
+  --limit N          at most N rows; 0 for all
+
+What each row holds, and where the records are kept: hatter help autosave.
 USAGE
     ;;
     state) cat <<'USAGE'
@@ -18758,7 +18986,7 @@ seed_config
 # so on a phone, or any machine that only reaches its hats, it opens the
 # attach picker instead.
 case "$cmd" in
-    provision|creds|cred|credential|credentials|backup|autosave|tab|hat|login|attach|find|ps|state|key|resize|shortcuts|rm|remove|help|-h|--help|_drag-plan|_leftover-plan|_adopt-plan|_adopt-blank) ;;
+    provision|creds|cred|credential|credentials|backup|autosave|history|tab|hat|login|attach|find|ps|state|key|resize|shortcuts|rm|remove|help|-h|--help|_drag-plan|_leftover-plan|_adopt-plan|_adopt-blank|_hist-record) ;;
     "") if ! command -v cmux >/dev/null 2>&1; then
             if [[ -t 0 && -t 1 ]]; then cmd=attach; else usage_main; exit 0; fi
         fi ;;
@@ -18771,7 +18999,7 @@ trap 'hatter_on_exit $?' EXIT
 case "$cmd" in
     # attach ends in exec, which skips the EXIT trap that would unlock.
     # sync takes the lock itself, only for its final write.
-    rack|edit|list|ls|help|""|-h|--help|autosave|attach|find|ps|state|resize|shortcuts|sync|_drag-plan|_leftover-plan|_drag-heal|_adopt-plan|_adopt-blank|_adopt-one|snooze|unsnooze|snoozed|hibernated|wake) ;;
+    rack|edit|list|ls|help|""|-h|--help|autosave|history|attach|find|ps|state|resize|shortcuts|sync|_drag-plan|_leftover-plan|_drag-heal|_adopt-plan|_adopt-blank|_adopt-one|_hist-record|snooze|unsnooze|snoozed|hibernated|wake) ;;
     *) hatter_lock 20 || die "another hatter is writing the config - try again in a moment" ;;
 esac
 
@@ -18809,6 +19037,7 @@ case "$cmd" in
     find)      cmd_find "$@" ;;
     ps)        cmd_ps "$@" ;;
     state)     cmd_state "$@" ;;
+    history)   cmd_history "$@" ;;
     login)     cmd_login "$@" ;;
     key)       cmd_key "$@" ;;
     rename)    [[ $# -gt 0 ]] || { usage_cmd rename; exit 1; };    cmd_rename "$@" ;;
@@ -18842,6 +19071,8 @@ case "$cmd" in
     _adopt-plan) adopt_plan "${1:-}" "${2:-}" "${3:-}" "${4:-}" "${5:-}" ;;
     _adopt-blank) adopt_screen_blank "$(cat)" ;;
     _adopt-one) watch_adopt_one "${1:-}" "${2:-}" ;;
+    # The run-record writer (#211), for the tests.
+    _hist-record) hist_record "${1:-}" "${2:-}" "${3:-}" "${4:-}" "${5:-}" "${6:-}" "${7:-}" ;;
     _drag-heal) heal_dragged_tabs "${1:-}" "${2:-report}" "${3:-}" "${4:-}" ;;
     restore)   cmd_restore "$@" ;;
 

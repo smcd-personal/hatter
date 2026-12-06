@@ -175,6 +175,11 @@ expect "  and notified once, naming the command that brings it back" \
     "$([[ "$(wc -l < "$d/notes" | tr -d ' ')" == 1 ]] && grep -q "'dev-api' closed in cmux.*Bring it back: hatter new dev-api$" "$d/notes" && echo y)" \
     "$(cat "$d/notes")"
 expect "  and still synced" "$(grep -qx sync <<<"$out" && echo y)" "$out"
+hist="$d/config/hatter/autosave/history.jsonl"
+expect "  and kept as a run record: closed, running, with its hat (#211)" \
+    "$(jq -e -s 'any(.[]; .source == "watch" and .kind == "closed" and .outcome == "running"
+                  and .hat == "dev" and .workspace == "dev-api")' "$hist" >/dev/null 2>&1 && echo y)" \
+    "$(cat "$hist" 2>/dev/null)"
 
 d="$work/gone"
 out=$(watch gone <<<"$ack
@@ -189,6 +194,10 @@ notes: $(cat "$d/notes")"
 expect "  but the log says the session has ended (#204)" \
     "$(grep -qx "'dev-old' closed in cmux; its tmux session has ended too" <<<"$out" \
        && ! grep -q "'dev-api' closed in cmux; its tmux session has ended" <<<"$out" && echo y)" "$out"
+hist="$d/config/hatter/autosave/history.jsonl"
+expect "  and each close is a run record with its own outcome (#211)" \
+    "$(jq -e -s '[.[] | select(.kind == "closed") | [.workspace, .outcome]] | sort == [["dev-api","running"],["dev-old","ended"]]' \
+        "$hist" >/dev/null 2>&1 && echo y)" "$(cat "$hist" 2>/dev/null)"
 
 d="$work/unrecorded"
 out=$(watch unrecorded <<<"$ack
