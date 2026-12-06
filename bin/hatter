@@ -2726,8 +2726,9 @@ Codex is installed into $CODEX_HOME, or ~/.codex when that is unset.
 Claude Code's login goes where Claude Code reads it: .credentials.json in
 $CLAUDE_CONFIG_DIR, or in ~/.claude when that is unset. ssh runs this without
 the login profile, which is where CLAUDE_CONFIG_DIR is usually set, so when it
-is not in the environment the account's login shell is asked for it. status
-says which file it read.
+is not in the environment the account's login shell is asked for it (a login
+shell reads ~/.profile or its shell's own, not an interactive-only rc file).
+status says which file it read.
 
 An agent reads the credential when a session starts, so an already-running
 session keeps the account it started with. New sessions pick up the new one.
@@ -2748,22 +2749,34 @@ def claude_config_dir():
     if d is None:
         shell = os.environ.get("SHELL") or "/bin/sh"
         try:
+            # `env | grep` reads the same in sh, bash, zsh, fish and csh,
+            # where ${VAR:-} would not. Only that one line leaves the shell:
+            # the rest of the environment can hold secrets.
             out = subprocess.run(
-                [shell, "-lc", 'printf "HATCFG<%s>" "${CLAUDE_CONFIG_DIR:-}"'],
+                [shell, "-lc", 'env | grep "^CLAUDE_CONFIG_DIR="'],
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, timeout=10).stdout.decode("utf-8", "replace")
-            # A login profile can print; only what is between the marks counts.
-            if "HATCFG<" in out:
-                d = out.rsplit("HATCFG<", 1)[1].split(">", 1)[0]
+            # A login profile can print as well: the last line that is the
+            # variable counts.
+            for line in out.splitlines():
+                if line.startswith("CLAUDE_CONFIG_DIR="):
+                    d = line[len("CLAUDE_CONFIG_DIR="):]
         except (OSError, subprocess.SubprocessError):
             d = None
     return os.path.expanduser(d) if d else None
 
 
-CFG_DIR = claude_config_dir()
-CRED = os.path.join(CFG_DIR or os.path.join(HOME, ".claude"), ".credentials.json")
-# With CLAUDE_CONFIG_DIR set, Claude Code keeps its account file in there too.
-CONF = os.path.join(CFG_DIR, ".claude.json") if CFG_DIR else os.path.join(HOME, ".claude.json")
+CRED = CONF = None
+
+
+def claude_paths():
+    """Where Claude Code's login and account file are. Asked only for Claude:
+    the login shell costs a second or more on a busy profile."""
+    global CRED, CONF
+    d = claude_config_dir()
+    CRED = os.path.join(d or os.path.join(HOME, ".claude"), ".credentials.json")
+    # With CLAUDE_CONFIG_DIR set, Claude Code keeps its account file in there too.
+    CONF = os.path.join(d, ".claude.json") if d else os.path.join(HOME, ".claude.json")
 
 
 def shown(path):
@@ -3034,6 +3047,8 @@ def main():
     }[agent]
     if cmd not in table:
         die("unknown command %r (install|status|clear)" % cmd)
+    if agent == "claude":
+        claude_paths()
     table[cmd]()
 
 
@@ -17646,8 +17661,9 @@ lands 0600 on the server.
   and to a team workspace. A Codex login lands in the hat's ~/.codex (or its
   $CODEX_HOME).
   A Claude login lands in the hat's ~/.claude/.credentials.json, or in
-  $CLAUDE_CONFIG_DIR when the hat's account sets it (the account's login
-  shell is asked, since ssh does not load the profile). A hat can also say
+  $CLAUDE_CONFIG_DIR when the hat's account sets it (its login shell is
+  asked, since ssh does not load the profile; one set only for interactive
+  shells, in ~/.bashrc, is not seen). A hat can also say
   where, in the config: "hats": {"dev": {"claude_config_dir": "~/claude"}}.
   `creds status` names the file it read when it is not the usual one.
 

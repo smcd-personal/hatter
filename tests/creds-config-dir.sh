@@ -27,12 +27,16 @@ sed '/^# -* main$/,$d' "$hatter" > "$work/hatter-lib.sh"
 
 # Login shells for the server's account: one whose profile sets nothing, and
 # one whose profile prints a line and exports CLAUDE_CONFIG_DIR.
+# Each refuses to run as anything but a login shell, so the probe must ask
+# for one.
 cat > "$work/plain-sh" <<'EOF'
 #!/bin/sh
+[ "$1" = -lc ] || { echo "not asked as a login shell: $1" >&2; exit 9; }
 shift; exec /bin/sh -c "$1"
 EOF
 cat > "$work/profile-sh" <<EOF
 #!/bin/sh
+[ "\$1" = -lc ] || { echo "not asked as a login shell: \$1" >&2; exit 9; }
 shift; echo "Welcome to the server"; CLAUDE_CONFIG_DIR="\$HOME/fromprofile"; export CLAUDE_CONFIG_DIR; exec /bin/sh -c "\$1"
 EOF
 chmod +x "$work/plain-sh" "$work/profile-sh"
@@ -60,6 +64,13 @@ st=$(hc SHELL="$work/profile-sh" python3 "$creds" status)
 expect "only the login profile sets it: it is found, past the profile's noise" \
     "$(yes_if jq -e '.path == "~/fromprofile/.credentials.json" and .kind == "none"' <<<"$st")" "$st"
 
+st=$(hc SHELL="$work/profile-sh" CLAUDE_CONFIG_DIR= python3 "$creds" status)
+expect "set but empty: ~/.claude, and the login shell is not asked" \
+    "$(yes_if jq -e '.path == "~/.claude/.credentials.json"' <<<"$st")" "$st"
+st=$(hc SHELL="$work/profile-sh" python3 "$creds" status --agent codex)
+expect "a Codex status does not ask the login shell, or report Claude's path" \
+    "$(yes_if jq -e '.agent == "codex" and (has("path") | not)' <<<"$st")" "$st"
+
 # --- hatter passes a hat's claude_config_dir ----------------------------------------
 # ssh runs the remote command for real, as the server's account, whose login
 # shell sets nothing.
@@ -79,6 +90,7 @@ chmod +x "$work/bin/ssh" "$work/bin/cswap" "$work/bin/cmux"
 cat > "$work/home/.config/hatter/config.json" <<'EOF'
 {"version": 3,
  "hats": {"dev": {"ssh": "dev@dev.example.com", "claude_config_dir": "~/viaconfig"},
+          "odd": {"ssh": "odd@odd.example.com", "claude_config_dir": "~/it's a dir; $(touch pwned)"},
           "ops": {"ssh": "ops@ops.example.com"}},
  "groups": {}}
 EOF
@@ -97,13 +109,18 @@ out=$(run 'creds_push_to 1 pat@example.com "" ops')
 expect "a push to a hat without one lands in ~/.claude" \
     "$(yes_if [ -f "$remote/.claude/.credentials.json" ])" "$out"
 expect "only the hat with a value sends one" \
-    "$(yes_if [ "$(grep -c 'CLAUDE_CONFIG_DIR=.*viaconfig' "$work/ssh-log")" = 1 ])" "$(cat "$work/ssh-log")"
+    "$(both "$(yes_if grep -q 'CLAUDE_CONFIG_DIR=.*viaconfig.*install' <<<"$(sed -n 1p "$work/ssh-log")")" \
+            "$(yes_if [ "$(sed -n 2p "$work/ssh-log" | grep -c CLAUDE_CONFIG_DIR)" = 0 ])")" "$(cat "$work/ssh-log")"
+out=$(run 'creds_push_to 1 pat@example.com "" odd')
+expect "a value with a quote, a space and \$( ) arrives whole, and runs nothing" \
+    "$(both "$(yes_if [ -f "$remote/it's a dir; \$(touch pwned)/.credentials.json" ])" "$(yes_if [ ! -e "$remote/pwned" ])")" "$out"
 
 js=$(env HOME="$work/home" XDG_CONFIG_HOME="$work/home/.config" XDG_STATE_HOME="$work/state" \
     PATH="$work/bin:/usr/bin:/bin" STUB_DIR="$work" NO_COLOR=1 "$hatter" creds status --json 2>&1)
 expect "status --json names each hat's file" \
     "$(yes_if jq -e '[.hats[] | {(.name): .claude.path}] | add
-        == {"dev": "~/viaconfig/.credentials.json", "ops": "~/.claude/.credentials.json"}' <<<"$js")" "$js"
+        == {"dev": "~/viaconfig/.credentials.json", "odd": "~/it'"'"'s a dir; $(touch pwned)/.credentials.json",
+            "ops": "~/.claude/.credentials.json"}' <<<"$js")" "$js"
 
 rm -f "$remote/viaconfig/.credentials.json"
 txt=$(env HOME="$work/home" XDG_CONFIG_HOME="$work/home/.config" XDG_STATE_HOME="$work/state" \
@@ -112,6 +129,11 @@ expect "status says where it looked when there is nothing there" \
     "$(yes_if grep -q 'dev  *no credential installed in ~/viaconfig/.credentials.json' <<<"$txt")" "$txt"
 expect "...and a login in the usual place reads as before" \
     "$(yes_if grep -q 'ops  *pat@example.com  token ok for [0-9]*m$' <<<"$txt")" "$txt"
+
+out=$(env HOME="$work/home" XDG_CONFIG_HOME="$work/home/.config" XDG_STATE_HOME="$work/state" \
+    PATH="$work/bin:/usr/bin:/bin" STUB_DIR="$work" NO_COLOR=1 "$hatter" creds clear odd 2>&1)
+expect "clear removes the login from the hat's own directory" \
+    "$(yes_if [ ! -e "$remote/it's a dir; \$(touch pwned)/.credentials.json" ])" "$out"
 
 [[ "$fails" == 0 ]] || { echo "$fails failed"; exit 1; }
 echo "all passed"
