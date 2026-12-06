@@ -8,6 +8,7 @@
   <script src="settings.js" defer></script>
   <script src="creds.js" defer></script>
   <script src="health.js" defer></script>
+  <script src="panels.js" defer></script>
   <script src="actions.js" defer></script>
   <script src="app.js" defer></script>
 </head>
@@ -64,6 +65,16 @@
       </button>
     </div>
     <div id="action-body" class="action-body"></div>
+  </dialog>
+  <dialog id="panel-dialog" class="panel-dialog" aria-labelledby="panel-title">
+    <div class="dialog-head">
+      <h2 id="panel-title">Event</h2>
+      <span class="spacer"></span>
+      <button id="close-panel" class="icon-button" type="button" aria-label="Close, deciding later" title="Close, deciding later">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 5l10 10M15 5L5 15"/></svg>
+      </button>
+    </div>
+    <div id="panel-body" class="panel-body"></div>
   </dialog>
 </body>
 </html>

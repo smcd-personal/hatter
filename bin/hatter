@@ -12502,6 +12502,7 @@ watch_log() { echo "$(date '+%Y-%m-%d %H:%M:%S') watch: $*"; }
 # autosave directory is never part of a backup.
 HISTORY_MAX=1048576
 HISTORY_SEQ=0
+HISTORY_LAST_ID=""
 HISTORY_RECORD_JQ='def clean: (if $home == "" then . else split($home + "/") | join("~/") end)
     | gsub("[^ ]*([.]credentials|auth[.]json|/[.]ssh/|/[.]codex|/[.]claude|[.]netrc|[.]pem)[^ ]*"; "[path withheld]")
     | gsub("://[^/ @]*@"; "://[withheld]@")
@@ -12514,8 +12515,10 @@ hist_record() {
     local f="$AUTOSAVE_DIR/history.jsonl" line size max="${HATTER_HISTORY_MAX:-$HISTORY_MAX}"
     mkdir -p "$AUTOSAVE_DIR" 2>/dev/null || return 0
     HISTORY_SEQ=$((HISTORY_SEQ + 1))
+    # The caller can take the id: an event panel shares it (#213).
+    HISTORY_LAST_ID="$1-$(date +%s)-$$-$RANDOM-$HISTORY_SEQ"
     line=$(jq -nc --arg time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-        --arg id "$1-$(date +%s)-$$-$RANDOM-$HISTORY_SEQ" \
+        --arg id "$HISTORY_LAST_ID" \
         --arg source "$1" --arg kind "$2" --arg outcome "$3" --arg hat "${4:-}" \
         --arg workspace "${5:-}" --arg tab "${6:-}" --arg reason "${7:-}" \
         --arg home "${HOME:-}" "$HISTORY_RECORD_JQ" 2>/dev/null) || return 0
@@ -14012,10 +14015,11 @@ watch_ready() {
 # session that has ended.
 WATCH_REATTACH_GAP=1800
 watch_closed() {
-    local s kind hat host tree shown pairs="" prev="" ok=0 live="" said="" n=0 cmd="" back="" lives="" titles
+    local s kind hat host tree shown pairs="" prev="" ok=0 live="" said="" n=0 cmd="" back="" lives="" titles all="" pan="" panels=0
     # What is not acted on is still said (#204): a close skipped in silence
     # leaves nothing to trace it by later.
     titles=$(printf '%s\n' "$1" | cut -f 1 | awk 'NF && !seen[$0]++' | paste -sd, - | sed 's/,/, /g')
+    if panels_on; then panels=1; fi
     tree=$(cmux_json tree --all 2>/dev/null) || tree=""
     if [[ "$(jq -r '.windows | type' <<<"$tree" 2>/dev/null)" != array ]]; then
         [[ -z "$titles" ]] || watch_rec closed unchecked "" "" "" "cmux closed $titles, but its windows could not be read, so they were not checked"
@@ -14089,7 +14093,9 @@ watch_closed() {
         watch_mirrored_drop "$s"
         cmd="hatter new $(watch_word "$s")"
         watch_rec closed running "$hat" "$s" "" "'$s' closed in cmux while its tmux session still runs; $cmd brings it back"
-        said+="${said:+, }$s"; n=$((n + 1))
+        all+="$s"$'\n'
+        # cmux's own close, twice inside the gap: nobody chose it (#213).
+        if [[ "$kind" == lost && "$panels" == 1 ]]; then panel_open "$HISTORY_LAST_ID" "$hat" "$s"; pan+="$s"$'\n'; fi
     done < <(printf '%s' "$pairs" | sort -t $'\t' -s -k1,1)
     # Those that did not come back are reported like any other.
     if [[ -n "$back" ]]; then
@@ -14109,9 +14115,21 @@ watch_closed() {
             cmd="hatter new $(watch_word "$s")"
             hat=$(AWK_S="$s" awk -F '\t' '$2 == ENVIRON["AWK_S"] { print $1; exit }' <<<"$back")
             watch_rec closed running "$hat" "$s" "" "'$s' closed in cmux while its tmux session still runs; $cmd brings it back"
-            said+="${said:+, }$s"; n=$((n + 1))
+            all+="$s"$'\n'
+            if [[ "$panels" == 1 ]]; then panel_open "$HISTORY_LAST_ID" "$hat" "$s"; pan+="$s"$'\n'; fi
         done <<<"$gone"
     fi
+    # What the app will show as a panel needs no notification as well; when
+    # the app cannot be opened, the notification is the fallback.
+    if [[ -n "$pan" ]] && panel_hand_off; then
+        all=$(printf '%s' "$all" | grep -vxF -f <(printf '%s' "$pan") || true)
+        [[ -z "$all" ]] || all+=$'\n'
+    fi
+    while IFS= read -r s; do
+        [[ -n "$s" ]] || continue
+        cmd="hatter new $(watch_word "$s")"
+        said+="${said:+, }$s"; n=$((n + 1))
+    done <<<"$all"
     if [[ "$n" == 1 ]]; then
         watch_notify "hatter" "'$said' closed in cmux, but its tmux session still runs. Bring it back: $cmd"
     elif [[ "$n" -gt 1 ]]; then
@@ -14890,9 +14908,6 @@ cmd_history() {
     done
     # A program asks for what it wants; the default only keeps a table short.
     [[ "$json" == 0 || "$limit_set" == 1 ]] || limit=0
-    # cmux sends many events (a window taking the keyboard is one), which
-    # would bury what hatter did in a table: there they are asked for.
-    [[ "$json" == 1 || -n "$kinds" ]] || kinds="watch,autosave,panel"
     # The journal's days before --since cannot hold a match: skip reading them.
     if [[ -n "$since" ]]; then
         cutoff=$(date -u -r "$since" +%Y-%m-%d 2>/dev/null || date -u -d "@$since" +%Y-%m-%d 2>/dev/null) || cutoff=""
@@ -15004,6 +15019,159 @@ autosave_health_json() {
              else empty end),
             (if $s_state == "failed" then {id: "sync.failed", what: "The last sync failed: \($s_err)", fix: "hatter sync"} else empty end),
             (if $b_state == "failed" then {id: "backup.failed", what: "The last auto backup failed: \($b_detail)", fix: "hatter backup"} else empty end)]'
+}
+
+# Event panels (#206, #213). A few events are worth more than a
+# notification: the desktop app shows them as a panel with what happened,
+# the evidence and the choices, each choice one hatter command. The first is
+# a workspace cmux closed while its tmux session still runs, and that did
+# not come back: a "lost" close (see WATCH_JQ) that was not reattached,
+# because it was inside the reattach gap or the reattach failed. A close
+# made by a person stays a notification: a panel after every close by hand
+# would open far too often.
+#
+# The watcher writes each event to autosave/panels/<id>.json, its id the
+# run record's, and asks macOS to open the app (open -g -b <bundle id>,
+# prefs.app_id). The app reads `hatter panel list --json`, waits for the
+# screen to be unlocked, and shows each event once. Only when the app could
+# not be opened is the notification posted instead. One open event per
+# workspace: a newer close of the same one replaces it. An event is closed
+# by its choice (reattach, or dismiss to leave it closed), or after
+# PANEL_DAYS. "prefs": {"panels": "off"} keeps to notifications alone.
+PANEL_DAYS=7
+PANEL_APP_ID="com.example.hatter"
+PANEL_ID_RE='^[a-z]+-[0-9]+-[0-9]+-[0-9]+-[0-9]+$'
+
+panels_on() { [[ "$(cfg '.prefs.panels // "on"' 2>/dev/null)" != off ]]; }
+
+# panel_rm <id>: drop an event. Only a well-formed id, and only under the
+# panels directory, whatever the variables hold.
+panel_rm() {
+    [[ "${1:-}" =~ $PANEL_ID_RE ]] || return 0
+    rm -f -- "${AUTOSAVE_DIR:?}/panels/${1:?}.json"
+}
+
+# panel_ids: the ids of the events kept, one per line.
+panel_ids() {
+    local f id
+    for f in "$AUTOSAVE_DIR"/panels/*.json; do
+        [[ -f "$f" ]] || continue
+        id=${f##*/}; id=${id%.json}
+        [[ "$id" =~ $PANEL_ID_RE ]] && printf '%s\n' "$id"
+    done
+    return 0
+}
+
+# panel_open <id> <hat> <workspace>: record a lost close for the app.
+panel_open() {
+    local dir="$AUTOSAVE_DIR/panels" old
+    [[ "$1" =~ $PANEL_ID_RE ]] || return 0
+    mkdir -p "$dir" 2>/dev/null || return 0
+    [[ -f "$dir/.gitignore" ]] || printf '*\n' > "$dir/.gitignore" 2>/dev/null || true
+    while IFS= read -r old; do
+        [[ -n "$old" ]] || continue
+        if jq -e --arg h "$2" --arg w "$3" '.hat == $h and .workspace == $w' "$dir/$old.json" >/dev/null 2>&1; then
+            panel_rm "$old"
+        fi
+    done < <(panel_ids)
+    # Written aside, then moved into place: `panel list` drops a file it
+    # cannot read, and must never see one half written.
+    if jq -nc --arg id "$1" --arg h "$2" --arg w "$3" --argjson at "$(date +%s)" \
+            '{id: $id, kind: "closed", hat: $h, workspace: $w, at: $at, person: false}' \
+            > "$dir/.$1.tmp" 2>/dev/null; then
+        mv -f "$dir/.$1.tmp" "$dir/$1.json" 2>/dev/null || true
+    fi
+    rm -f -- "${AUTOSAVE_DIR:?}/panels/.${1:?}.tmp"
+    return 0
+}
+
+# panel_hand_off: ask macOS to open the app, which shows the open events.
+# Fails when it could not, so the caller notifies instead. HATTER_PANEL_OPEN
+# stands in for `open` in the tests; a dry run opens nothing.
+panel_hand_off() {
+    local app
+    app=$(cfg '.prefs.app_id // empty' 2>/dev/null) || app=""
+    app=${app:-$PANEL_APP_ID}
+    if [[ -n "${HATTER_PANEL_OPEN:-}" ]]; then "$HATTER_PANEL_OPEN" "$app" </dev/null >/dev/null 2>&1; return; fi
+    [[ -z "${HATTER_WATCH_DRY:-}" ]] || return 1
+    command -v open >/dev/null 2>&1 || return 1
+    open -g -b "$app" </dev/null >/dev/null 2>&1
+}
+
+# panel_file <id>: the event's file, or die.
+panel_file() {
+    [[ "$1" =~ $PANEL_ID_RE ]] || die "not an event id: $1  (see: hatter panel list)"
+    local f="$AUTOSAVE_DIR/panels/$1.json"
+    [[ -f "$f" ]] || die "no open event $1  (see: hatter panel list)"
+    printf '%s' "$f"
+}
+
+cmd_panel() {
+    local sub="${1:-list}"; [[ $# -gt 0 ]] && shift || true
+    local f id hat ws group host live
+    case "$sub" in
+        list|ls)
+            local json=0 cutoff rows="[]"
+            [[ "${1:-}" != --json ]] || json=1
+            cutoff=$(( $(date +%s) - PANEL_DAYS * 86400 ))
+            while IFS= read -r id; do
+                [[ -n "$id" ]] || continue
+                f="$AUTOSAVE_DIR/panels/$id.json"
+                if ! jq -e --argjson c "$cutoff" '(.at | type) == "number" and .at >= $c' "$f" >/dev/null 2>&1; then
+                    panel_rm "$id"; continue
+                fi
+                rows=$(jq -c --slurpfile r "$f" '. + $r' <<<"$rows")
+            done < <(panel_ids)
+            rows=$(jq -c 'sort_by(.at) | reverse' <<<"$rows")
+            if [[ "$json" == 1 ]]; then
+                jq -n --argjson g "$(date +%s)" --arg dir "$AUTOSAVE_DIR/panels" --argjson p "$rows" \
+                    '{schema: 1, generated: $g, dir: $dir, panels: $p}'
+                return 0
+            fi
+            if [[ "$rows" == "[]" ]]; then echo "No open events."; return 0; fi
+            jq -r '.[] | "\(.id)  \(.at | strflocaltime("%Y-%m-%d %H:%M"))  \(.hat)  \(.workspace) closed in cmux while its tmux session still runs"' <<<"$rows"
+            echo
+            echo "Bring one back: hatter panel reattach <id>   Leave it closed: hatter panel dismiss <id>" ;;
+        reattach)
+            f=$(panel_file "${1:-}")
+            id=$1
+            hat=$(jq -r '.hat // empty' "$f"); ws=$(jq -r '.workspace // empty' "$f")
+            [[ -n "$hat" && -n "$ws" ]] || die "event $id names no workspace"
+            hat_exists "$hat" || die "event $id is for hat '$hat', which no longer exists"
+            need cmux
+            host=$(hat_ssh "$hat")
+            live=$(hat_live_sessions "$host") || die "$host did not answer, so whether '$ws' still runs is unknown; try again"
+            if ! grep -qxF -- "$ws" <<<"$live"; then
+                panel_rm "$id"
+                hist_record panel reattach ended "$hat" "$ws" "" "'$ws' was not brought back: its tmux session has ended"
+                die "'$ws' has ended on $host since it closed, so there is nothing to bring back"
+            fi
+            hatter_lock 20 || die "another hatter is writing the config - try again in a moment"
+            # Another choice may have closed it while this waited for the lock.
+            [[ -f "$f" ]] || die "event $id was closed meanwhile; nothing done"
+            group=$(session_group "$ws" "$hat" 2>/dev/null) || group=""
+            # As the watcher reattaches: the same command, its errors kept.
+            local errf="$AUTOSAVE_DIR/.panel-err" err rc=0
+            mkdir -p "$AUTOSAVE_DIR" 2>/dev/null || true
+            watch_reattach_one "$ws" "$hat" "$group" "$errf" || rc=$?
+            err=$(grep -m 1 '^error:' "$errf" 2>/dev/null | cut -c 1-160 || true)
+            rm -f -- "${AUTOSAVE_DIR:?}/.panel-err"
+            if [[ "$rc" != 0 ]]; then
+                hist_record panel reattach failed "$hat" "$ws" "" "bringing '$ws' back failed${err:+: ${err#error: }}; its event stays open"
+                die "bringing '$ws' back failed${err:+: ${err#error: }}. The event stays open: try again, or hatter new $ws"
+            fi
+            panel_rm "$id"
+            hist_record panel reattach ok "$hat" "$ws" "" "brought '$ws' back from its event"
+            info "'$ws' is back${group:+ in group $group}" ;;
+        dismiss|leave)
+            f=$(panel_file "${1:-}")
+            id=$1
+            hat=$(jq -r '.hat // empty' "$f"); ws=$(jq -r '.workspace // empty' "$f")
+            panel_rm "$id"
+            hist_record panel dismiss ok "$hat" "$ws" "" "left '$ws' closed; its tmux session still runs (hatter new $ws brings it back)"
+            info "Left '$ws' closed. Its tmux session still runs: hatter new $ws brings it back" ;;
+        *) die "unknown panel subcommand: $sub (list|reattach|dismiss)" ;;
+    esac
 }
 
 cmd_autosave() {
@@ -17693,6 +17861,7 @@ Commands:
   ps [<hat>|--all]       Every tab on a hat: agent status, model, context, idle, age
   state --json           Every hat, group, workspace and tab with its status, as JSON
   history [--json]       What the watcher and autosave did, and cmux events, newest first
+  panel [list|reattach|dismiss]  Events waiting in the desktop app, and their choices
   login [hat]            Log in to Cloudflare Access for hats whose ssh goes through it
   key add <key> <hat>... Authorise another machine's ssh key on hats
   rename <old> <new>     Rename a session on its server, in cmux and in config
@@ -18393,14 +18562,38 @@ Sorting:
                     e.g. hatter ps --status needs --go
 USAGE
     ;;
+    panel) cat <<'USAGE'
+hatter panel [list [--json] | reattach <id> | dismiss <id>]
+
+A few events are shown by the desktop app as a panel, with what happened and
+the choices, rather than only as a notification. The first: a workspace cmux
+closed by itself (no one was at the window: it was not the workspace shown,
+or no cmux window had the keyboard) while its tmux session still runs, and
+that did not come back, because the watcher had already brought it back in
+the last half hour or the reattach failed. A workspace you close yourself
+stays a notification.
+
+The watcher keeps each such event and asks macOS to open the app, which shows
+it once the screen is unlocked, and only once. Only when the app cannot be
+opened is a notification posted instead. An event stays until one of its
+choices is made, or for 7 days.
+
+  list [--json]   the open events, newest first
+  reattach <id>   bring the workspace back into its group, as hatter new
+                  would, unless its tmux session has ended since
+  dismiss <id>    leave it closed; its tmux session keeps running
+
+"prefs": {"panels": "off"} keeps to notifications alone. The app is opened
+by its bundle id; "prefs": {"app_id": "..."} when it is not the default.
+USAGE
+    ;;
     history) cat <<'USAGE'
 hatter history [--json] [--hat <hat>] [--workspace <ws>] [--tab <tab>]
                [--since <when>] [--kind <kind>] [--limit N]
 
 What the watcher and the autosave timer did, and the cmux events the watcher
 was sent, as one list, newest first. Without --json it is a table of the last
-50 rows of what hatter did (--kind cmux for cmux's events, which are many);
-with --json, every row that matches, as {"schema": 1, "generated":
+50 rows; with --json, every row that matches, as {"schema": 1, "generated":
 <epoch>, "rows": [...]}. The schema number goes up only when a field is
 removed or changes meaning.
 
@@ -19142,7 +19335,7 @@ seed_config
 # so on a phone, or any machine that only reaches its hats, it opens the
 # attach picker instead.
 case "$cmd" in
-    provision|creds|cred|credential|credentials|backup|autosave|history|tab|hat|login|attach|find|ps|state|key|resize|shortcuts|rm|remove|help|-h|--help|_drag-plan|_leftover-plan|_adopt-plan|_adopt-blank|_hist-record) ;;
+    provision|creds|cred|credential|credentials|backup|autosave|history|panel|tab|hat|login|attach|find|ps|state|key|resize|shortcuts|rm|remove|help|-h|--help|_drag-plan|_leftover-plan|_adopt-plan|_adopt-blank|_hist-record) ;;
     "") if ! command -v cmux >/dev/null 2>&1; then
             if [[ -t 0 && -t 1 ]]; then cmd=attach; else usage_main; exit 0; fi
         fi ;;
@@ -19155,7 +19348,7 @@ trap 'hatter_on_exit $?' EXIT
 case "$cmd" in
     # attach ends in exec, which skips the EXIT trap that would unlock.
     # sync takes the lock itself, only for its final write.
-    rack|edit|list|ls|help|""|-h|--help|autosave|history|attach|find|ps|state|resize|shortcuts|sync|_drag-plan|_leftover-plan|_drag-heal|_adopt-plan|_adopt-blank|_adopt-one|_hist-record|snooze|unsnooze|snoozed|hibernated|wake) ;;
+    rack|edit|list|ls|help|""|-h|--help|autosave|history|panel|attach|find|ps|state|resize|shortcuts|sync|_drag-plan|_leftover-plan|_drag-heal|_adopt-plan|_adopt-blank|_adopt-one|_hist-record|snooze|unsnooze|snoozed|hibernated|wake) ;;
     *) hatter_lock 20 || die "another hatter is writing the config - try again in a moment" ;;
 esac
 
@@ -19194,6 +19387,7 @@ case "$cmd" in
     ps)        cmd_ps "$@" ;;
     state)     cmd_state "$@" ;;
     history)   cmd_history "$@" ;;
+    panel)     cmd_panel "$@" ;;
     login)     cmd_login "$@" ;;
     key)       cmd_key "$@" ;;
     rename)    [[ $# -gt 0 ]] || { usage_cmd rename; exit 1; };    cmd_rename "$@" ;;

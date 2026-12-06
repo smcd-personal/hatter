@@ -17,6 +17,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, Theme, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 pub mod actions;
+pub mod panels;
 pub mod settings;
 pub mod shot;
 use settings::Settings;
@@ -292,6 +293,45 @@ const HISTORY_SCHEMA: u64 = 1;
 /// Neither reaches a server: health asks launchd, history reads local files.
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The `panel list --json` schema this app reads (docs/gui.md, Event panels).
+const PANEL_SCHEMA: u64 = 1;
+
+/// `hatter panel list --json`: the events waiting for a panel.
+pub fn run_panels(bin: &Path, path: &OsString, timeout: Duration) -> Result<Value, String> {
+    run_doc(bin, path, &["panel", "list", "--json"], PANEL_SCHEMA, timeout)
+}
+
+/// Look at the events' directory every few seconds, for as long as the app
+/// runs, and bring the window forward with each new event once the screen
+/// is unlocked (panels.rs). The page opens the panels named in the
+/// "panels" event. A hatter that fails is tried again at the next change.
+fn watch_panels(app: AppHandle) {
+    let mut w = panels::Watch::default();
+    let mut dir: Option<PathBuf> = None;
+    // An event named before the page listens would be marked shown and
+    // never drawn: wait until the page says it listens (panels_ready).
+    while !PAGE_LISTENS.load(std::sync::atomic::Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    loop {
+        let mtime = dir.as_deref().and_then(panels::dir_mtime);
+        let locked = w.wants(mtime) && panels::screen_locked();
+        if w.tick(mtime, locked) {
+            if let Ok(doc) = locate().and_then(|(bin, path)| run_panels(&bin, &path, LOCAL_TIMEOUT)) {
+                if dir.is_none() {
+                    dir = doc["dir"].as_str().map(PathBuf::from);
+                }
+                let fresh = w.fresh(&doc);
+                if !fresh.is_empty() {
+                    show_main(&app);
+                    let _ = app.emit("panels", fresh);
+                }
+            }
+        }
+        std::thread::sleep(panels::TICK);
+    }
+}
+
 /// `hatter autosave status --json`: are the timer and the watcher running,
 /// when each last did something, and each problem with its fix.
 pub fn run_health(bin: &Path, path: &OsString, timeout: Duration) -> Result<Value, String> {
@@ -460,6 +500,26 @@ async fn history(filters: serde_json::Map<String, Value>) -> Result<Value, Strin
     })
     .await
     .map_err(|e| format!("the history task failed: {e}"))?
+}
+
+/// Set once the main page listens for the "panels" event.
+static PAGE_LISTENS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The page listens for the "panels" event now, so the watch may name events.
+#[tauri::command]
+fn panels_ready() {
+    PAGE_LISTENS.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The events waiting for a panel, for the page.
+#[tauri::command]
+async fn panels() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let (bin, path) = locate()?;
+        run_panels(&bin, &path, LOCAL_TIMEOUT)
+    })
+    .await
+    .map_err(|e| format!("the panels task failed: {e}"))?
 }
 
 /// Go to a tab in the client, as `hatter find` would.
@@ -634,6 +694,8 @@ pub fn run() {
             creds_status,
             health,
             history,
+            panels,
+            panels_ready,
             plan_action,
             run_action
         ])
@@ -673,6 +735,8 @@ pub fn run() {
             if let Some(w) = app.get_webview_window("main") {
                 w.show()?;
             }
+            let handle = app.handle().clone();
+            std::thread::spawn(move || watch_panels(handle));
 
             let show = MenuItem::with_id(app, "show", "Show hatter", true, None::<&str>)?;
             let prefs = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
@@ -760,6 +824,19 @@ mod tests {
             .join("tests/fixtures/state.json")
             .display()
             .to_string()
+    }
+
+    #[test]
+    fn reads_the_panel_list_and_names_each_event_once() {
+        let f = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/panels.json");
+        let (bin, path) = fake_hatter(
+            "panels",
+            &format!(r#"[ "$*" = "panel list --json" ] || {{ echo "args: $*" >&2; exit 9; }}; cat '{}'"#, f.display()),
+        );
+        let doc = run_panels(&bin, &path, T).unwrap();
+        let mut w = panels::Watch::default();
+        assert_eq!(w.fresh(&doc), vec!["watch-1767267000-4242-1234-1"]);
+        assert!(w.fresh(&doc).is_empty());
     }
 
     #[test]

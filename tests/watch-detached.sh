@@ -146,6 +146,11 @@ watch() {
                                             "dev-old":{"windows":[]},"dev two":{"windows":[]}}},
            "Ops":{"hat":"ops","sessions":{"ops-db":{"windows":[]}}}}}
 JSON
+    # A case's own prefs, when it has them.
+    if [[ -f "$d/prefs.json" ]]; then
+        jq --slurpfile p "$d/prefs.json" '.prefs = $p[0]' "$d/config/hatter/config.json" > "$d/config.new"
+        mv "$d/config.new" "$d/config/hatter/config.json"
+    fi
     printf '%s\n' dev-api dev-web dev-stray 'dev two' > "$d/server.dev@one.example.com"
     printf '%s\n' ops-db > "$d/server.ops@two.example.com"
     [[ -f "$d/tree" ]] || tree_of > "$d/tree"
@@ -853,6 +858,147 @@ expect "rack: a hat with no window lists every recorded session it runs" \
 rm -f "$d/tree"
 out=$(rack 'cmux_alive; cmux_snapshot; edit_detached')
 expect "rack: nothing is listed when cmux cannot be read" "$([[ -z "$out" ]] && echo y)" "$out"
+
+# --- event panels (#213) ----------------------------------------------------
+# A lost close that is not reattached, because it was inside the reattach gap
+# or every try failed, is kept for the desktop app, which is asked to open.
+# Only when it cannot be opened is the notification posted instead. A close
+# by hand, or a session that has ended, stays as it was.
+cat > "$work/bin/app-open" <<'STUB'
+#!/usr/bin/env bash
+echo "$1" >> "$STUB_DIR/opened"
+exit "${APP_OPEN_RC:-0}"
+STUB
+chmod +x "$work/bin/app-open"
+panels_of() { ls "$1/config/hatter/autosave/panels/" 2>/dev/null | grep -c '\.json$' || true; }
+panel_for() {
+    local f
+    for f in "$1"/config/hatter/autosave/panels/*.json; do
+        [[ -f "$f" ]] || continue
+        jq -e --arg w "$2" '.workspace == $w' "$f" >/dev/null 2>&1 && { cat "$f"; return 0; }
+    done
+    return 1
+}
+# again_case <name>: dev-api was reattached a moment ago, so its next lost
+# close is inside the gap.
+again_case() {
+    mkdir -p "$work/$1/config/hatter/autosave"
+    printf '%s\tdev-api\n' "$(date +%s)" > "$work/$1/config/hatter/autosave/reattached"
+}
+
+again_case panel-gap
+d="$work/panel-gap"
+out=$(watch panel-gap HATTER_PANEL_OPEN="$work/bin/app-open" <<<"$ack
+SLEEP 2
+$(lost dev-api)
+$(lost dev-web)
+SLEEP 2")
+p=$(panel_for "$d" dev-api || true)
+expect "a lost close inside the reattach gap is kept as an event panel" \
+    "$([[ "$(panels_of "$d")" == 1 ]] && jq -e '.kind == "closed" and .hat == "dev" and .person == false and (.at | type) == "number"' <<<"$p" >/dev/null && echo y)" \
+    "$out
+panel: $p"
+expect "  its id the close's run record, so the history links to it" \
+    "$(jq -e -s --arg id "$(jq -r .id <<<"$p")" 'any(.[]; .id == $id and .kind == "closed" and .workspace == "dev-api")' \
+        "$d/config/hatter/autosave/history.jsonl" >/dev/null 2>&1 && echo y)" "$p"
+expect "  and the app is asked to open, by its bundle id, with no notification" \
+    "$([[ "$(cat "$d/opened" 2>/dev/null)" == com.example.hatter && ! -s "$d/notes" ]] && echo y)" \
+    "opened: $(cat "$d/opened" 2>/dev/null)
+notes: $(cat "$d/notes")"
+expect "  while the one reattached gets no panel" "$(! panel_for "$d" dev-web >/dev/null && echo y)" "$out"
+expect "  written aside and moved into place, so no half-written file is left" \
+    "$([[ -z "$(ls -A "$d/config/hatter/autosave/panels" | grep '\.tmp$' || true)" ]] && echo y)" \
+    "$(ls -A "$d/config/hatter/autosave/panels")"
+expect "  and the directory keeps itself out of a config repo" \
+    "$(grep -qx '\*' "$d/config/hatter/autosave/panels/.gitignore" 2>/dev/null && echo y)" ""
+
+again_case panel-noapp
+d="$work/panel-noapp"
+out=$(watch panel-noapp HATTER_PANEL_OPEN="$work/bin/app-open" APP_OPEN_RC=1 <<<"$ack
+SLEEP 2
+$(lost dev-api)
+SLEEP 2")
+expect "an app that cannot be opened: the notification is posted, the panel kept" \
+    "$(grep -q "'dev-api' closed in cmux" "$d/notes" && [[ "$(panels_of "$d")" == 1 ]] && echo y)" \
+    "$out
+notes: $(cat "$d/notes")"
+
+again_case panel-dry
+d="$work/panel-dry"
+out=$(watch panel-dry <<<"$ack
+SLEEP 2
+$(lost dev-api)
+SLEEP 2")
+expect "a dry run opens no app, so it notifies" \
+    "$(grep -q "'dev-api' closed in cmux" "$d/notes" && [[ ! -f "$d/opened" ]] && echo y)" "$(cat "$d/notes")"
+
+d="$work/panel-person"
+out=$(watch panel-person HATTER_PANEL_OPEN="$work/bin/app-open" <<<"$ack
+SLEEP 2
+$(close dev-api)
+SLEEP 2")
+expect "a close by hand is a notification, not a panel" \
+    "$(grep -q "'dev-api' closed in cmux" "$d/notes" && [[ "$(panels_of "$d")" == 0 && ! -f "$d/opened" ]] && echo y)" \
+    "$out
+notes: $(cat "$d/notes")"
+
+mkdir -p "$work/panel-ended/config/hatter/autosave"
+printf '%s\tdev-old\n%s\tdev-api\n' "$(date +%s)" "$(date +%s)" > "$work/panel-ended/config/hatter/autosave/reattached"
+d="$work/panel-ended"
+out=$(watch panel-ended HATTER_PANEL_OPEN="$work/bin/app-open" <<<"$ack
+SLEEP 2
+$(lost dev-old)
+$(lost dev-api)
+SLEEP 2")
+expect "a session that has ended gets no panel, beside one that runs" \
+    "$(! panel_for "$d" dev-old >/dev/null && panel_for "$d" dev-api >/dev/null && echo y)" "$out"
+
+again_case panel-off; echo '{"panels":"off"}' > "$work/panel-off/prefs.json"
+d="$work/panel-off"
+out=$(watch panel-off HATTER_PANEL_OPEN="$work/bin/app-open" <<<"$ack
+SLEEP 2
+$(lost dev-api)
+SLEEP 2")
+expect "prefs.panels off keeps to the notification" \
+    "$(grep -q "'dev-api' closed in cmux" "$d/notes" && [[ "$(panels_of "$d")" == 0 && ! -f "$d/opened" ]] && echo y)" \
+    "$out
+notes: $(cat "$d/notes")"
+
+again_case panel-appid; echo '{"app_id":"org.example.other"}' > "$work/panel-appid/prefs.json"
+d="$work/panel-appid"
+out=$(watch panel-appid HATTER_PANEL_OPEN="$work/bin/app-open" <<<"$ack
+SLEEP 2
+$(lost dev-api)
+SLEEP 2")
+expect "prefs.app_id names the app to open" \
+    "$([[ "$(cat "$d/opened" 2>/dev/null)" == org.example.other ]] && echo y)" "$(cat "$d/opened" 2>/dev/null)"
+
+# A newer close of the same workspace replaces its open event; another's stays.
+again_case panel-dedupe
+mkdir -p "$work/panel-dedupe/config/hatter/autosave/panels"
+echo '{"id":"watch-1-1-1-1","kind":"closed","hat":"dev","workspace":"dev-api","at":1,"person":false}' \
+    > "$work/panel-dedupe/config/hatter/autosave/panels/watch-1-1-1-1.json"
+echo '{"id":"watch-2-2-2-2","kind":"closed","hat":"dev","workspace":"dev-web","at":2,"person":false}' \
+    > "$work/panel-dedupe/config/hatter/autosave/panels/watch-2-2-2-2.json"
+d="$work/panel-dedupe"
+out=$(watch panel-dedupe HATTER_PANEL_OPEN="$work/bin/app-open" <<<"$ack
+SLEEP 2
+$(lost dev-api)
+SLEEP 2")
+expect "a newer close of the same workspace replaces its event, another's stays" \
+    "$([[ "$(panels_of "$d")" == 2 && ! -f "$d/config/hatter/autosave/panels/watch-1-1-1-1.json" \
+         && -f "$d/config/hatter/autosave/panels/watch-2-2-2-2.json" ]] && echo y)" \
+    "$(ls "$d/config/hatter/autosave/panels/")"
+
+# Every try failed: given up, so kept as a panel too.
+seed_retry panel-gaveup -10 5 dev-api
+d="$work/panel-gaveup"
+out=$(watch panel-gaveup HATTER_WATCH_REATTACH_RC=1 HATTER_PANEL_OPEN="$work/bin/app-open" <<<"$ack
+SLEEP 2")
+expect "a reattach given up after its last try is kept as a panel, with no notification" \
+    "$(grep -q "gave up after 6 tries" <<<"$out" && panel_for "$d" dev-api >/dev/null && ! grep -q dev-api "$d/notes" && echo y)" \
+    "$out
+notes: $(cat "$d/notes")"
 
 [[ "$fails" == 0 ]] || { echo "$fails failed"; exit 1; }
 echo "all passed"

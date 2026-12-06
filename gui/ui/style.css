@@ -347,3 +347,20 @@ pre.command.refused { color: var(--attn); background: var(--attn-bg); }
 .tab .hist, .ws-head .hist { opacity: 0.45; }
 .tab:hover .hist, .ws-head:hover .hist, .hist:focus-visible { opacity: 1; }
 .health-box { display: contents; }
+
+/* --- Event panels (#213) -------------------------------------------------------- */
+dialog.panel-dialog { width: min(640px, calc(100vw - 32px)); }
+.panel-body { padding: var(--sp-3) var(--sp-5) var(--sp-4); overflow-y: auto; display: grid; gap: var(--sp-3); }
+.panel-part h3 { font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted);
+  margin: 0 0 4px; }
+.panel-part .note { margin: 0 0 4px; }
+.panel-tabs, .panel-timeline { list-style: none; margin: 0; padding: 0; display: grid; gap: 3px; font-size: var(--fs-sm); }
+.panel-tab { display: flex; flex-wrap: wrap; gap: 4px var(--sp-2); align-items: baseline; }
+.panel-tab .title { font-weight: 600; }
+.panel-tab .meta { color: var(--muted); flex-basis: 100%; overflow-wrap: anywhere; }
+.panel-timeline li { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--sp-2); }
+.panel-choices { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); margin-top: var(--sp-1, 4px); }
+.panel-cmd { font-family: var(--mono); font-size: var(--fs-sm); }
+pre.panel-out { flex-basis: 100%; margin: 0; padding: 8px 10px; border-radius: var(--r-sm); background: var(--surface-2);
+  border: 1px solid var(--line); font-family: var(--mono); font-size: var(--fs-sm); white-space: pre-wrap; max-height: 30vh; overflow: auto; }
+.panel-link { height: 22px; padding: 0 8px; font-size: var(--fs-xs); }

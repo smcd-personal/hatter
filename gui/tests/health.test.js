@@ -53,7 +53,7 @@ async function load() {
   const answer = async (cmd, doc) => { take(cmd).res(doc); await settle(); };
   const fail = async (cmd, e) => { take(cmd).rej(e); await settle(); };
   const text = () => document.getElementById("health").textContent;
-  return { H: ctx.window.HatterHealth, calls, pending, answer, fail, text, document };
+  return { H: ctx.window.HatterHealth, window: ctx.window, calls, pending, answer, fail, text, document };
 }
 
 const tests = [];
@@ -174,6 +174,30 @@ test("Show every hat appears only with a scope, and clears it", async () => {
   assert(btn.hidden, "hidden once cleared");
   const last = t.calls.filter(c => c[0] === "history").pop()[1].filters;
   assert(!("hat" in last) && !("tab" in last), JSON.stringify(last));
+});
+
+test("a close still waiting for a decision links to its event panel; others do not", async () => {
+  const t = await load();
+  const opened = [];
+  t.window.HatterPanels = { ids: async () => new Set(["watch-1-2-3-4-5"]), open: id => opened.push(id) };
+  t.H.show();
+  const row = (id, ws) => ({ time: "x", ts: G - 60, id, source: "watch", kind: "closed", outcome: "running",
+    hat: "dev", workspace: ws, reason: "'" + ws + "' closed in cmux while its tmux session still runs" });
+  await t.answer("history", { schema: 1, generated: G, rows: [row("watch-1-2-3-4-5", "webapp-docs"), row("watch-9-9-9-9-9", "webapp-api")] });
+  const links = [...t.document.getElementById("health").querySelectorAll("button.panel-link")];
+  assert.strictEqual(links.length, 1, "one link, for the open event");
+  assert.match(links[0].getAttribute("aria-label"), /webapp-docs/);
+  links[0].click();
+  assert.deepStrictEqual(opened, ["watch-1-2-3-4-5"]);
+});
+
+test("an event list that cannot be read links nothing, and the rows still show", async () => {
+  const t = await load();
+  t.window.HatterPanels = { ids: async () => { throw new Error("no hatter"); }, open() {} };
+  t.H.show();
+  await t.answer("history", ROWS);
+  assert(t.text().includes("webapp-api"), t.text());
+  assert.strictEqual(t.document.getElementById("health").querySelectorAll("button.panel-link").length, 0);
 });
 
 (async () => {

@@ -67,7 +67,7 @@ jobs:
       - name: Tests
         run: cargo test --locked
       - name: Page tests
-        run: node ../tests/page.test.js && node ../tests/settings.test.js && node ../tests/creds.test.js && node ../tests/stub.test.js && node ../tests/actions.test.js && node ../tests/health.test.js
+        run: node ../tests/page.test.js && node ../tests/settings.test.js && node ../tests/creds.test.js && node ../tests/stub.test.js && node ../tests/actions.test.js && node ../tests/health.test.js && node ../tests/panels.test.js
       # The page drawn by headless Chrome from the example fixtures, kept as
       # an artifact so a change to the page comes with pictures (#365).
       - name: Screenshots

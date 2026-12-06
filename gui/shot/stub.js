@@ -12,6 +12,7 @@
 //   ?view=health          the Health tab
 //   ?history=hat[/ws[/tab]]  the Health tab, from that row's history link
 //   ?dialog=settings      the settings dialog open over the page
+//   ?panel=<id>           the event panel of that open event (#213)
 //   ?more=<label>         the actions (⋯) of the thing whose button reads
 //                         "Actions for <label>…", e.g. more=auth refactor
 //   ?choose=<choice>      then that choice in its dialog, e.g. choose=Snooze…
@@ -99,6 +100,8 @@
         (!kinds || kinds.some(k => k === r.kind || k === r.source || r.kind.startsWith(k + "."))));
       return Object.assign({}, F.history, { rows });
     },
+    panels: () => F.panels,
+    panels_ready: () => null,
     get_settings: () => ({ settings: Object.assign({}, settings), problem: null }),
     set_settings: args => { recorded.push(["set_settings", args]); return args.settings; },
     goto: args => { recorded.push(["goto", args]); return null; },
@@ -144,6 +147,10 @@
       const b = [...document.getElementById("tree").querySelectorAll("button.hist")]
         .find(x => x.getAttribute("aria-label") === label);
       if (b) b.click(); else banner("no history button: " + label);
+    }
+    const panel = q.get("panel");
+    if (panel) {
+      if (window.HatterPanels) window.HatterPanels.open(panel); else banner("no event panels");
     }
     if (q.get("dialog") === "settings") {
       const gear = document.getElementById("open-settings");
