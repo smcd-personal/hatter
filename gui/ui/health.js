@@ -134,6 +134,11 @@ window.HatterHealth = (function () {
   }
 
   // --- history ----------------------------------------------------------------
+  // The filter bar is made once and kept: redrawing it would take the focus
+  // and any half-typed text with it. Only the rows below it are redrawn.
+  const inputs = {};
+  const apply = () => { readRows(); };
+
   function field(label, key, placeholder) {
     const l = el("label", "hist-field");
     l.append(el("span", "muted", label));
@@ -142,7 +147,11 @@ window.HatterHealth = (function () {
     i.value = filter[key];
     i.placeholder = placeholder;
     i.dataset.filter = key;
-    i.addEventListener("change", () => { filter[key] = i.value.trim(); readRows(); });
+    // "search" is the clear (x) button, which sends no change.
+    const take = () => { const v = i.value.trim(); if (v !== filter[key]) { filter[key] = v; setClear(); apply(); } };
+    i.addEventListener("change", take);
+    i.addEventListener("search", take);
+    inputs[key] = i;
     l.append(i);
     return l;
   }
@@ -158,7 +167,8 @@ window.HatterHealth = (function () {
       if (v === filter[key]) o.selected = true;
       s.append(o);
     });
-    s.addEventListener("change", () => { filter[key] = s.value; readRows(); });
+    s.addEventListener("change", () => { filter[key] = s.value; apply(); });
+    inputs[key] = s;
     l.append(s);
     return l;
   }
@@ -174,8 +184,7 @@ window.HatterHealth = (function () {
 
   function rowOf(r) {
     const tr = el("tr");
-    const t = el("td", "mono nowrap", stamp(r.ts));
-    tr.append(t);
+    tr.append(el("td", "mono nowrap", stamp(r.ts)));
     tr.append(el("td", "nowrap", r.source + " · " + r.kind));
     const where = [r.hat, r.workspace || r.workspace_id, r.tab || r.surface_id].filter(Boolean).join(" / ");
     tr.append(el("td", "mono nowrap", where || "–"));
@@ -186,39 +195,39 @@ window.HatterHealth = (function () {
     return tr;
   }
 
-  function historyCard() {
-    const card = el("section", "card");
-    card.setAttribute("aria-label", "History");
-    const head = el("div", "card-head");
-    head.append(el("h2", null, "History"));
-    head.append(el("span", "spacer"));
-    if (filter.hat || filter.workspace || filter.tab) {
-      const clear = el("button", "button", "Show every hat");
-      clear.type = "button";
-      clear.addEventListener("click", () => { filter.hat = filter.workspace = filter.tab = ""; render(); readRows(); });
-      head.append(clear);
-    }
-    card.append(head);
-    const bar = el("div", "hist-filters");
-    bar.append(field("Hat", "hat", "any"), field("Workspace", "workspace", "any"), field("Tab", "tab", "any"),
-      choose("Show", "kind", KINDS), choose("From", "since", SINCE));
-    card.append(bar);
-    if (rowsMsg) {
-      card.append(el("p", "note warn pad", rowsMsg));
-      return card;
-    }
-    if (rows === null) {
-      card.append(el("p", "note pad", listing ? "Reading the history…" : "Not read yet."));
-      return card;
-    }
+  const healthBox = el("div", "health-box");
+  const histCard = el("section", "card");
+  histCard.setAttribute("aria-label", "History");
+  const histHead = el("div", "card-head");
+  histHead.append(el("h2", null, "History"), el("span", "spacer"));
+  const clearBtn = el("button", "button", "Show every hat");
+  clearBtn.type = "button";
+  clearBtn.addEventListener("click", () => {
+    for (const k of ["hat", "workspace", "tab"]) { filter[k] = ""; inputs[k].value = ""; }
+    setClear();
+    inputs.hat.focus();
+    apply();
+  });
+  histHead.append(clearBtn);
+  const bar = el("div", "hist-filters");
+  bar.append(field("Hat", "hat", "any"), field("Workspace", "workspace", "any"), field("Tab", "tab", "any"),
+    choose("Show", "kind", KINDS), choose("From", "since", SINCE));
+  const histBody = el("div", "hist-body");
+  histCard.append(histHead, bar, histBody);
+  let placed = false;
+
+  function setClear() { clearBtn.hidden = !(filter.hat || filter.workspace || filter.tab); }
+
+  function historyRows() {
+    if (rowsMsg) return [el("p", "note warn pad", rowsMsg)];
+    if (rows === null) return [el("p", "note pad", listing ? "Reading the history…" : "Not read yet.")];
     if (!rows.length) {
       // An empty answer is an answer: say so plainly, not as a failure.
       const scope = [filter.hat && "hat " + filter.hat, filter.workspace && "workspace " + filter.workspace,
         filter.tab && "tab " + filter.tab].filter(Boolean).join(", ");
-      const span = (SINCE.find(s => s[0] === filter.since) || SINCE[SINCE.length - 1])[1];
-      card.append(el("p", "note pad empty-history",
-        "Nothing happened" + (scope ? " for " + scope : "") + " in " + span + "."));
-      return card;
+      const span = (SINCE.find(x => x[0] === filter.since) || SINCE[SINCE.length - 1])[1];
+      return [el("p", "note pad empty-history",
+        "Nothing happened" + (scope ? " for " + scope : "") + " in " + span + ".")];
     }
     const t = el("table", "creds-table history");
     t.setAttribute("aria-label", "History, newest first");
@@ -229,18 +238,16 @@ window.HatterHealth = (function () {
     const tbody = el("tbody");
     rows.forEach(r => tbody.append(rowOf(r)));
     t.append(thead, tbody);
-    card.append(t);
-    if (more) card.append(el("p", "note pad", "Showing the newest " + LIMIT + ". Narrow the filters to see older rows."));
-    return card;
+    const out = [t];
+    if (more) out.push(el("p", "note pad", "Showing the newest " + LIMIT + ". Narrow the filters to see older rows."));
+    return out;
   }
 
   function render() {
-    const keep = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.filter : null;
-    host.replaceChildren(healthCard(), historyCard());
-    if (keep) {
-      const again = host.querySelector('[data-filter="' + keep + '"]');
-      if (again) again.focus();
-    }
+    if (!placed) { host.replaceChildren(healthBox, histCard); placed = true; }
+    healthBox.replaceChildren(healthCard());
+    setClear();
+    histBody.replaceChildren(...historyRows());
   }
 
   async function readHealth() {
@@ -281,9 +288,7 @@ window.HatterHealth = (function () {
   // link): read both.
   function show(scope) {
     if (scope) {
-      filter.hat = scope.hat || "";
-      filter.workspace = scope.workspace || "";
-      filter.tab = scope.tab || "";
+      for (const k of ["hat", "workspace", "tab"]) { filter[k] = scope[k] || ""; inputs[k].value = filter[k]; }
     }
     readHealth();
     readRows();

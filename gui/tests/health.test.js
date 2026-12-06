@@ -145,6 +145,37 @@ test("an answer to an older filter is not drawn over a newer one", async () => {
   assert(!t.text().includes("STALE-ROW"), t.text());
 });
 
+test("a redraw keeps the filter inputs, and what is half typed in them", async () => {
+  const t = await load();
+  t.H.show();
+  const find = () => [...t.document.getElementById("health").querySelectorAll("input")].find(x => x.dataset.filter === "workspace");
+  const before = find();
+  before.value = "webapp-a";            // typed, not yet committed
+  await t.answer("health", HEALTHY);    // an answer redraws the tab
+  await t.answer("history", ROWS);
+  const after = find();
+  assert.strictEqual(after, before, "the same input, not a new one");
+  assert.strictEqual(after.value, "webapp-a");
+  const calls = t.calls.filter(c => c[0] === "history").length;
+  after.listeners.change();
+  assert.strictEqual(t.calls.filter(c => c[0] === "history").length, calls + 1, "committing it reads again");
+  assert.strictEqual(t.calls.filter(c => c[0] === "history").pop()[1].filters.workspace, "webapp-a");
+});
+
+test("Show every hat appears only with a scope, and clears it", async () => {
+  const t = await load();
+  t.H.show({ hat: "dev", tab: "-zsh" });
+  const f = t.calls.find(c => c[0] === "history")[1].filters;
+  assert.strictEqual(f.tab, "-zsh", "a tab named like an option is still its name");
+  await t.answer("history", ROWS);
+  const btn = [...t.document.getElementById("health").querySelectorAll("button")].find(b => b.textContent === "Show every hat");
+  assert(btn && !btn.hidden, "shown with a scope");
+  btn.listeners.click();
+  assert(btn.hidden, "hidden once cleared");
+  const last = t.calls.filter(c => c[0] === "history").pop()[1].filters;
+  assert(!("hat" in last) && !("tab" in last), JSON.stringify(last));
+});
+
 (async () => {
   let failed = 0;
   for (const [name, f] of tests) {

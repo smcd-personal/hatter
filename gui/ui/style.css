@@ -346,3 +346,4 @@ pre.command.refused { color: var(--attn); background: var(--attn-bg); }
 /* Quiet until the row is in use: one per row would crowd the tree. */
 .tab .hist, .ws-head .hist { opacity: 0.45; }
 .tab:hover .hist, .ws-head:hover .hist, .hist:focus-visible { opacity: 1; }
+.health-box { display: contents; }

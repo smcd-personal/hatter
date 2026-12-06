@@ -14946,11 +14946,12 @@ autosave_health_json() {
     if launchctl print "gui/$uid/$AUTOSAVE_LABEL" >/dev/null 2>&1; then timer=true; fi
     if launchctl print "gui/$uid/$WATCH_LABEL" >/dev/null 2>&1; then
         wloaded=true
-        wpid=$(launchctl print "gui/$uid/$WATCH_LABEL" 2>/dev/null | awk '$1 == "pid" { print $3; exit }')
+        wpid=$(launchctl print "gui/$uid/$WATCH_LABEL" 2>/dev/null | awk '$1 == "pid" { print $3; exit }') || wpid=""
     fi
     last_run=$(sed -n 1p "$AUTOSAVE_DIR/last-run" 2>/dev/null) || last_run=""
     if [[ -f "$seq" ]]; then
-        last_event=$(stat -f %m "$seq" 2>/dev/null || stat -c %Y "$seq" 2>/dev/null) || last_event=""
+        last_event=$(lock_mtime "$seq")
+        [[ "$last_event" != 0 ]] || last_event=""
     fi
     if [[ -s "$sst" ]]; then
         s_state=$(sed -n 1p "$sst"); s_err=$(sed -n 3p "$sst")

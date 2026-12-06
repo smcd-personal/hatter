@@ -335,7 +335,9 @@ pub fn history_args(filters: &serde_json::Map<String, Value>) -> Result<Vec<Stri
         if s.is_empty() {
             continue;
         }
-        if !valid_hat(s) {
+        // Each value follows its option, so one that starts with `-` (a
+        // login shell's tab is "-zsh") is still a value, not an option.
+        if s.len() > 256 || s.chars().any(char::is_control) {
             return Err(format!("not a {k}: {s:?}"));
         }
         if k == "since" && !valid_since(s) {
@@ -860,10 +862,16 @@ mod tests {
     fn history_passes_each_filter_as_one_argument() {
         let (bin, path) = fake_hatter(
             "history",
-            r#"[ "$*" = "history --json --hat dev --kind closed --limit 20 --since 2026-01-02 10:05 --workspace web app" ] && [ $# = 12 ] \
-               || { echo "args ($#): $*" >&2; exit 9; }; echo '{"schema":1,"rows":[]}'"#,
+            // Pairs in any order, each value one argument.
+            r#"[ "$1 $2" = "history --json" ] && [ $# = 14 ] || { echo "args ($#): $*" >&2; exit 9; }
+               shift 2; seen=""
+               while [ $# -gt 0 ]; do seen="$seen|$1=$2"; shift 2; done
+               for want in "--hat=dev" "--workspace=web app" "--tab=-zsh" "--kind=closed" "--since=2026-01-02 10:05" "--limit=20"; do
+                   case "$seen|" in *"|$want|"*) ;; *) echo "missing $want in $seen" >&2; exit 9 ;; esac
+               done
+               echo '{"schema":1,"rows":[]}'"#,
         );
-        let f = obj(json!({"hat": "dev", "workspace": "web app", "tab": "", "kind": "closed",
+        let f = obj(json!({"hat": "dev", "workspace": "web app", "tab": "-zsh", "kind": "closed",
                            "since": "2026-01-02 10:05", "limit": 20, "nothing": null}));
         assert_eq!(run_history(&bin, &path, &f, T).unwrap()["rows"], json!([]));
     }
@@ -872,8 +880,8 @@ mod tests {
     fn history_refuses_what_it_does_not_know_and_never_runs_hatter() {
         let (bin, path) = fake_hatter("history-refused", "touch \"$0.ran\"; echo '{\"schema\":1,\"rows\":[]}'");
         for f in [
-            json!({"hat": "--all"}),
             json!({"workspace": "a\nb"}),
+            json!({"tab": "x".repeat(300)}),
             json!({"since": "yesterday"}),
             json!({"since": "1w"}),
             json!({"limit": -1}),
