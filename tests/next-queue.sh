@@ -135,6 +135,9 @@ expect "and is shown with its countdown, its step from its time left" "$(is "$(j
 out=$(plan '[E("s"; 200) + {ttl: 300}, E("b"; 1000)]' null '[]' 180 false)
 expect "quiet off: a 5 minute cache is queued" "$(is "$(order "$out") $(jq -r '.short | length' <<<"$out")" "s b 0")"
 
+out=$(plan '[E("s"; -5) + {ttl: 300}]')
+expect "quiet: a 5 minute cache past its deadline raises no lost line" "$(is "$(jq -r '"\(.lost | length) \(.short | length)"' <<<"$out")" "0 0")"
+
 # Not candidates.
 out=$(plan '[E("w"; 900) + {status: "working"}, E("c"; null) + {state: "cold"}, E("u"; 900) + {state: "unknown"},
              E("z"; 900) + {status: "snoozed"}, E("n"; null), E("q"; 900) + {status: "question"},
@@ -210,9 +213,12 @@ out=$(cmd_next --json --here s2)
 expect "next: the passed file puts a session at the back" "$(is "$(order "$out")" "s3 s1")"
 rm -f "$q/passed"
 
-echo 600 > "$q/visit-seconds"
+echo 0600 > "$q/visit-seconds"
 out=$(cmd_next --json --here s2)
 expect "next: the measured visit length is used" "$(is "$(jq -r '"\(.visit) \(.queue[0].slack <= 1500 - 600)"' <<<"$out")" "600 true")"
+echo 08 > "$q/visit-seconds"
+out=$(cmd_next --json --here s2 2>&1)
+expect "next: a visit length under 30 seconds is not taken" "$(is "$(jq -r .visit <<<"$out")" "180")"
 rm -f "$q/visit-seconds"
 
 out=$(cmd_next --list --here s2)
@@ -221,8 +227,11 @@ grep -q '^  1\. CALM  h1 / G / w1 / one  waiting, ' <<<"$out" && r=y || r=n
 expect "next --list: step, where and status" "$r"
 
 # The deadline passes and the session goes cold: the refresh records the loss.
-jq -c --argjson f "$((now - 2000))" '.fetched = $f | .entries |= map(.deadline -= 2000)' "$q/snapshot.json" > "$work/s" \
+jq -c '.entries |= map(.deadline -= 2000)' "$q/snapshot.json" > "$work/s" \
     && mv "$work/s" "$q/snapshot.json"
+out=$(cmd_next --json --here s2)
+expect "past its deadline but not yet confirmed: no lost line, not queued" \
+    "$(is "$(jq -r '.lost | length' <<<"$out") $(order "$out")" "0 s3")"
 state_doc 0 cold > "$work/state.json"
 queue_refresh
 out=$(cmd_next --json --here s2)
@@ -237,6 +246,32 @@ out=$(cmd_next --list --here s2)
 grep -q '^The queue is stale' <<<"$out" && r=y || r=n
 expect "next --list says it is stale" "$r"
 
+# Where the user is, from cmux: a tab name two tabs share names no session.
+have_cmux() { return 0; }
+focus_now() { echo "win|WS1|pane|SF1"; }
+cmux_json() { printf '%s' "$cmux_tree"; }
+cmux_tree='{"windows":[{"workspaces":[{"id":"ws1","title":"w1","panes":[{"surfaces":[{"id":"sf1","title":"two"}]}]}]}]}'
+expect "here: the focused tab, matched by workspace and tab name" \
+    "$(is "$(queue_here "$q/snapshot.json" | jq -r '"\(.session_id) \(.hat) \(.group) \(.workspace)"')" "s2 h1 G w1")"
+jq -c '.entries += [.entries[1] | .session_id = "s9"]' "$q/snapshot.json" > "$work/s"
+expect "here: a tab name two tabs share names no session" \
+    "$(is "$(queue_here "$work/s" | jq -r '"\(.session_id) \(.workspace)"')" "null w1")"
+have_cmux() { return 1; }
+
+# --refresh waits for a refresh already running, then reads afresh.
+before=$(jq -r .fetched "$q/snapshot.json")
+mkdir "$q/.lock"; echo 1 > "$q/.lock/pid"
+( sleep 2; rm -rf "$q/.lock" ) &
+sleep 1
+cmd_next --json --refresh >/dev/null
+expect "--refresh waits out a held lock and reads" "$(is "$(( $(jq -r .fetched "$q/snapshot.json") > before ))" "1")"
+
+echo 'not json' > "$q/snapshot.json"
+queue_refresh
+expect "a corrupt snapshot is replaced, not kept" "$(is "$(jq -r '.entries | length' "$q/snapshot.json")" "3")"
+
+# No snapshot: said so, with the read left to the background (stubbed here).
+queue_refresh() { :; }
 rm -f "$q/snapshot.json"
 out=$(cmd_next --list)
 grep -q '^No queue yet' <<<"$out" && r=y || r=n

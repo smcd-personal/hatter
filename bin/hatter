@@ -10433,11 +10433,12 @@ def queue_plan($here; $passed; $v; $quiet):
     | map(select($me == null or .session_id != $me) | select(q_candidate)
           | .session_id as $s | .last_request as $lr
           | .passed = any($passed[]; .session_id == $s and ($lr == null or $lr <= .at)))
+    | map(select(($quiet and .ttl == 300) | not)) as $long
+    | map(select($quiet and .ttl == 300 and .left > 0) | .step = q_step(.left; .left)
+          | .why = "5 minute cache: too short to queue") as $short
+    | $long
     | map(select(.left <= 0) | .step = "lost" | .why = q_lost_why) as $lost
     | map(select(.left > 0))
-    | map(select($quiet and .ttl == 300) | .step = q_step(.left; .left)
-          | .why = "5 minute cache: too short to queue") as $short
-    | map(select(($quiet and .ttl == 300) | not))
     | (sort_by(q_edf) | q_reachable($v)) as $r
     | ($r.keep | q_order($v; $here)) as $q
     | {queue: [$q | to_entries[] | .value + {position: (.key + 1), slack: (.value.left - (.key + 1) * $v)}
@@ -10492,36 +10493,44 @@ def queue_lost($old; $now; $quiet):
        | .step = "lost" | .why = q_lost_why | .lost_at = $now];
 '
 
-# queue_refresh: read state once and write the snapshot. One at a time: a
-# second caller finds the lock and leaves it to the first.
+# queue_refresh [wait]: read state once and write the snapshot. One at a
+# time: a second caller finds the lock and leaves it to the first, or with
+# "wait" waits for the first to finish and then reads afresh.
 queue_refresh() {
-    local fetched doc tmp quiet
+    local fetched doc tmp quiet tries=0
     mkdir -p "$QUEUE_DIR" 2>/dev/null || return 1
-    if ! mkdir "$QUEUE_DIR/.lock" 2>/dev/null; then
-        # A refresh that died leaves its lock; state is capped at PS_CAP.
-        (( $(date +%s) - $(lock_mtime "$QUEUE_DIR/.lock") > PS_CAP * 3 )) || return 0
-        rm -rf "$QUEUE_DIR/.lock"
-        mkdir "$QUEUE_DIR/.lock" 2>/dev/null || return 0
-    fi
+    while ! mkdir "$QUEUE_DIR/.lock" 2>/dev/null; do
+        # A refresh that died leaves its lock. state is capped at PS_CAP a
+        # server, all at once, so a live one is long done by then.
+        if (( $(date +%s) - $(lock_mtime "$QUEUE_DIR/.lock") > PS_CAP * 4 )); then
+            rm -rf "$QUEUE_DIR/.lock"
+            continue
+        fi
+        [[ "${1:-}" == wait ]] && (( tries++ < PS_CAP + 10 )) || return 0
+        sleep 1
+    done
+    echo "$$" > "$QUEUE_DIR/.lock/pid" 2>/dev/null || true
     fetched=$(date +%s)
     doc="$QUEUE_DIR/.state.$$"; tmp="$QUEUE_DIR/.snapshot.$$"
     quiet=true; [[ "$(cfg '.prefs.short_cache_quiet // "on"' 2>/dev/null)" != off ]] || quiet=false
     if ( cmd_state --json ) > "$doc" 2>/dev/null \
        && jq -c --argjson fetched "$fetched" --argjson keep "$QUEUE_LOST_KEEP" --argjson quiet "$quiet" \
-            --slurpfile old <(cat "$QUEUE_DIR/snapshot.json" 2>/dev/null || true) \
+            --slurpfile old <(jq -c 'select(type == "object")' "$QUEUE_DIR/snapshot.json" 2>/dev/null || true) \
             "$PS_JQ_LIB$QUEUE_JQ"'
             ($old[0] // {}) as $o
             | queue_entries($fetched) as $new
             | {fetched: $fetched, entries: $new,
-               lost: ((($o.lost // []) | map(select(.lost_at > $fetched - $keep)))
-                      + ($new | queue_lost($o.entries // []; $fetched; $quiet))
-                      | unique_by(.session_id))}' < "$doc" > "$tmp"; then
+               lost: (($new | queue_lost($o.entries // []; $fetched; $quiet))
+                      + (($o.lost // []) | map(select(.lost_at > $fetched - $keep)))
+                      | reduce .[] as $l ([]; if any(.[]; .session_id == $l.session_id) then . else . + [$l] end))}' \
+            < "$doc" > "$tmp"; then
         mv -f "$tmp" "$QUEUE_DIR/snapshot.json"
     else
         rm -f "$tmp"
     fi
     rm -f "$doc"
-    rmdir "$QUEUE_DIR/.lock" 2>/dev/null || true
+    # Only a lock that is still this run's: one taken as stale is another's.
+    [[ "$(cat "$QUEUE_DIR/.lock/pid" 2>/dev/null)" != "$$" ]] || rm -rf "$QUEUE_DIR/.lock"
     return 0
 }
 
@@ -10529,10 +10538,10 @@ queue_refresh() {
 # what cmux has focused, matched against the snapshot's entries; null when
 # cmux cannot say or the focused tab is not one of hatter's.
 queue_here() {
-    local snap="$1" f win ws sf tree facts
+    local snap="$1" f wid ws pane sf tree facts
     have_cmux || { echo null; return 0; }
     f=$(focus_now) || { echo null; return 0; }
-    IFS='|' read -r win ws _ sf <<<"$f"
+    IFS="|" read -r wid ws pane sf <<<"$f"
     tree=$(cmux_json tree --all </dev/null 2>/dev/null) || { echo null; return 0; }
     facts=$(jq -c --arg ws "$(upper "$ws")" --arg sf "$(upper "$sf")" '
         first(.windows[]?.workspaces[]? | select((.id | ascii_upcase) == $ws)
@@ -10540,13 +10549,14 @@ queue_here() {
                  tab: (first(.panes[]?.surfaces[]? | select((.id | ascii_upcase) == $sf) | .title // "") // null)})
         // null' <<<"$tree" 2>/dev/null) || facts=null
     [[ -n "$facts" && "$facts" != null ]] || { echo null; return 0; }
-    # A workspace name two hats share is told apart by the window it is in.
-    jq -c --argjson f "$facts" --arg win "$win" '
+    # A workspace name two hats share says nothing, and a tab name two tabs
+    # share names no session: no guess is made either way.
+    jq -c --argjson f "$facts" '
         [.entries[]? | select(.workspace == $f.workspace)] as $in
         | ($in | map(.hat) | unique) as $hats
         | if ($hats | length) != 1 then null
-          else (first($in[] | select($f.tab != null and .tab == $f.tab)) // null) as $t
-               | {session_id: ($t.session_id // null), hat: $hats[0],
+          else [$in[] | select($f.tab != null and .tab == $f.tab)] as $t
+               | {session_id: (if ($t | length) == 1 then $t[0].session_id else null end), hat: $hats[0],
                   group: ($in[0].group), workspace: $f.workspace} end' < "$snap" 2>/dev/null || echo null
 }
 
@@ -10568,7 +10578,7 @@ cmd_next() {
 
     snap="$QUEUE_DIR/snapshot.json"
     if [[ "$refresh" == 1 ]]; then
-        queue_refresh
+        queue_refresh wait
     else
         now=$(date +%s)
         age=$(( now - $(lock_mtime "$snap") ))
@@ -10581,7 +10591,7 @@ cmd_next() {
     [[ -s "$snap" ]] && jq -e . "$snap" >/dev/null 2>&1 || snap=/dev/null
 
     visit=$(cat "$QUEUE_DIR/visit-seconds" 2>/dev/null || true)
-    [[ "$visit" =~ ^[0-9]+$ ]] && (( visit >= 30 )) || visit=180
+    [[ "$visit" =~ ^[0-9]{1,6}$ ]] && visit=$((10#$visit)) && (( visit >= 30 )) || visit=180
     quiet=true; [[ "$(cfg '.prefs.short_cache_quiet // "on"' 2>/dev/null)" != off ]] || quiet=false
     passed=$(awk 'NF == 2 && $2 ~ /^[0-9]+$/ { printf "%s{\"session_id\":\"%s\",\"at\":%s}", (n++ ? "," : ""), $1, $2 }
                   BEGIN { printf "[" } END { print "]" }' "$QUEUE_DIR/passed" 2>/dev/null) || passed='[]'
@@ -10614,9 +10624,10 @@ cmd_next() {
            queue: [$p.queue[] | pick + {position}],
            overload: $p.overload,
            give_up: [$p.give_up[] | pick],
-           lost: ([$p.lost[] | pick]
-                  + [($s.lost // [])[] | select($old | not) | select(.lost_at > $now - $keep) | pick + {left: null, slack: null}]
-                  | unique_by(.session_id)),
+           # Only losses a refresh confirmed: a session past its deadline in
+           # this copy may have had a request since it was read.
+           lost: [($s.lost // [])[] | select($old | not) | select(.lost_at > $now - $keep)
+                  | pick + {left: null, slack: null, step: "lost"}],
            short: [$p.short[] | pick]}
         | if $mode == "json" then . else
             def where: [.hat, .group, .workspace, .tab] | map(select(. != null and . != "")) | join(" / ");
