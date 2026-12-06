@@ -5979,6 +5979,103 @@ else
     echo "no $claude_settings (or no jq) - skipping the session hook"
 fi
 
+# hat-statusline (#383): what hatter knows of each session's prompt cache.
+# Hooks do not carry the cache's expiry; only Claude Code's status line input
+# does, so hatter's helper becomes the status line command and runs the one
+# that was there before, on the same input. ps and state read the files it
+# writes, on the ssh they already make.
+cat > "$HOME/.local/bin/hat-statusline" <<'HATSTATUSLINE'
+#!/bin/sh
+# hat-statusline - Claude Code's status line command, put in place by
+# `hatter provision`.
+#
+# It writes what the status line input says of this session's prompt cache
+# and context to ~/.local/state/hatter/cache/<session id>.json, for hatter's
+# ps and state. Then it runs the status line command that was there before
+# (kept in ~/.local/state/hatter/statusline-inner) on the same input, and
+# prints what that prints. Your status line comes first: whatever happens to
+# the record, that command runs. To stop hatter's part, put that command back
+# as statusLine.command in Claude Code's settings.json.
+#
+# The record (docs/state-json.md in hatter's repo says what ps makes of it):
+#   observed     this machine's clock when the status line ran
+#   version      Claude Code's version
+#   ttl          prompt_cache.ttl: "1h" or "5m"
+#   expires_at   prompt_cache.expires_at: when the cache goes cold
+#   recache      prompt_cache.recache_tokens_if_cold
+#   ctx          context_window.total_input_tokens
+#   model_window context_window.context_window_size
+#   used_pct     context_window.used_percentage: of the auto-compact window
+#   env          the compaction variables Claude Code runs with
+input=$(cat)
+st="${XDG_STATE_HOME:-$HOME/.local/state}/hatter"
+if command -v jq >/dev/null 2>&1; then
+    (
+        sid=$(printf '%s' "$input" | jq -r '.session_id // empty | strings | select(test("^[A-Za-z0-9_-]+$"))' 2>/dev/null) || exit 0
+        [ -n "$sid" ] || exit 0
+        mkdir -p "$st/cache" || exit 0
+        # A new session: drop the records of sessions gone quiet for two weeks,
+        # and anything a cancelled run left half written.
+        if [ ! -e "$st/cache/$sid.json" ]; then
+            find "$st/cache" -maxdepth 1 -name '*.json' -mtime +14 -exec rm -f {} + 2>/dev/null
+            find "$st/cache" -maxdepth 1 -name '.*.tmp' -mtime +1 -exec rm -f {} + 2>/dev/null
+        fi
+        # Written whole: Claude Code cancels a run when the next one starts.
+        tmp="$st/cache/.$sid.$$.tmp"
+        if printf '%s' "$input" | jq -c --argjson now "${HAT_NOW:-$(date +%s)}" \
+                --arg im "${CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS:-}" --arg aw "${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-}" \
+                --arg na "${DISABLE_AUTO_COMPACT:-}" --arg nc "${DISABLE_COMPACT:-}" '
+                {observed: $now, version: (.version // null),
+                 ttl: (.prompt_cache.ttl // null), expires_at: (.prompt_cache.expires_at // null),
+                 recache: (.prompt_cache.recache_tokens_if_cold // null),
+                 ctx: (.context_window.total_input_tokens // null),
+                 model_window: (.context_window.context_window_size // null),
+                 used_pct: (.context_window.used_percentage // null),
+                 env: ({idle_min: $im, window: $aw, no_auto: $na, no_compact: $nc}
+                       | map_values(if . == "" then null else . end))}' > "$tmp" 2>/dev/null; then
+            mv -f "$tmp" "$st/cache/$sid.json"
+        else
+            rm -f "$tmp"
+        fi
+    ) >/dev/null 2>&1 </dev/null
+fi
+inner=$(cat "$st/statusline-inner" 2>/dev/null) || inner=""
+[ -n "$inner" ] || exit 0
+printf '%s' "$input" | exec /bin/sh -c "$inner"
+HATSTATUSLINE
+chmod +x "$HOME/.local/bin/hat-statusline"
+
+# >>> hat-statusline wiring >>>
+# statusLine.command becomes hat-statusline, and the command it replaces is
+# kept for it to run. Only the command changes: padding and refreshInterval
+# stay. Already hat-statusline: nothing to do. Anything else, a status line
+# set since the last provision included, is kept and wrapped again.
+statusline_inner="$HOME/.local/state/hatter/statusline-inner"
+statusline_cmd="$HOME/.local/bin/hat-statusline"
+if [ -f "$claude_settings" ] && command -v jq >/dev/null 2>&1; then
+    if ! cur_sl=$(jq -r '.statusLine.command // "" | strings' "$claude_settings" 2>/dev/null); then
+        echo "WARNING: could not read $claude_settings - status line left alone" >&2
+    elif [ "$cur_sl" = "$statusline_cmd" ]; then
+        echo "hat-statusline already in $claude_settings"
+    else
+        mkdir -p "$(dirname "$statusline_inner")"
+        [ -e "$claude_settings.hatter.bak" ] || cp "$claude_settings" "$claude_settings.hatter.bak"
+        if printf '%s' "$cur_sl" > "$statusline_inner.new" && mv "$statusline_inner.new" "$statusline_inner" \
+            && jq --arg c "$statusline_cmd" '
+                   .statusLine = ((.statusLine // {}) | if type == "object" then . else {} end)
+                                 + {type: "command", command: $c}' \
+                   "$claude_settings" > "$claude_settings.hatter.new" \
+            && cat "$claude_settings.hatter.new" > "$claude_settings"; then
+            if [ -n "$cur_sl" ]; then echo "hat-statusline wired into $claude_settings, running your status line: $cur_sl"
+            else echo "hat-statusline wired into $claude_settings"; fi
+        else
+            echo "WARNING: could not wire hat-statusline into $claude_settings - left unchanged" >&2
+        fi
+        rm -f "$claude_settings.hatter.new"
+    fi
+fi
+# <<< hat-statusline wiring <<<
+
 # Codex gets hat-attn too, through its user-level hooks.json, which loads
 # whatever project is open. Only where the login shell finds codex, and in
 # CODEX_HOME when the login profile moves it.
@@ -9293,6 +9390,10 @@ cmd_find() {
 #  16 oldest open tool call, 0 for none  17 agent started
 #  18 cwd               19 last prompt   20 the pane's command
 #  21 hibernated since (asleep lines only)
+#  22 cache: one line of JSON for a Claude session, empty otherwise (#383):
+#     {"now": <the server's clock>, "set": <compaction settings>,
+#      "obs": <hat-statusline's record, or null>, "compacted": <epoch or
+#      null>, "trigger": <"auto", "manual", ... or "">}
 #
 # Then one "@@hatter-sess <name>\037<clients>\037<control-mode clients>" per
 # tmux session. Times are epoch seconds, empty when unknown. "@@hatter-err
@@ -9325,6 +9426,24 @@ fi
 PANES="${XDG_STATE_HOME:-$HOME/.local/state}/hatter/panes"
 US=$'\037'
 
+# Each session's prompt cache as hat-statusline last recorded it (#383), and
+# the compaction settings, read once: the user settings Claude Code reads.
+CACHE="${XDG_STATE_HOME:-$HOME/.local/state}/hatter/cache"
+NOW="${HAT_NOW:-$(date +%s)}"
+claude_set=$(jq -c '{idle: .idleCompaction, auto: .autoCompactEnabled, window: .autoCompactWindow}' \
+    "$cfg/settings.json" 2>/dev/null) || claude_set=""
+[ -n "$claude_set" ] || claude_set='{}'
+# cache_field <session id> <compaction "<epoch> <trigger>">: one line of JSON.
+cache_field() {
+    local obs="" at="${2%% *}" trig=""
+    case "$1" in ""|*[!A-Za-z0-9_-]*) ;; *) obs=$(tr -d '\n\037' < "$CACHE/$1.json" 2>/dev/null) || obs="" ;; esac
+    case "$2" in *" "*) trig=${2#* } ;; esac
+    case "$at" in ""|*[!0-9]*) at=null ;; esac
+    case "$trig" in *[!a-z]*) trig="" ;; esac
+    printf '{"now":%s,"set":%s,"obs":%s,"compacted":%s,"trigger":"%s"}' \
+        "$NOW" "$claude_set" "${obs:-null}" "$at" "$trig"
+}
+
 slug() { printf '%s' "$1" | tr -c 'A-Za-z0-9_.@-' '_'; }
 clean() { tr '\t\n\r\037' '    '; }
 transcript() {
@@ -9340,14 +9459,15 @@ first_said() {
 }
 
 # From the transcript's last 4 MB: model, model asked for, context in use,
-# last said, oldest open tool call, last prompt. A cut first line is skipped
+# last said, oldest open tool call, last compaction ("<epoch> <trigger>",
+# from Claude Code's compact_boundary marker), last prompt. A cut first line is skipped
 # by fromjson?. The open tool calls follow hat-hibernate's `said`: one is open
 # until a tool_result names it, and a new prompt starts over. Context is the
 # last real turn's whole input: uncached, cache read and cache written.
 # "<synthetic>" turns are Claude Code's own (an API error), not the model's.
 tail_facts() {
     tail -c 4000000 "$1" 2>/dev/null \
-        | grep -a -e '"type":"user"' -e '"type":"assistant"' -e '"type":"last-prompt"' \
+        | grep -a -e '"type":"user"' -e '"type":"assistant"' -e '"type":"last-prompt"' -e '"subtype":"compact_boundary"' \
         | jq -n -R -r '
             def txt: if type == "string" then .
                      elif type == "array" then
@@ -9355,8 +9475,13 @@ tail_facts() {
                         else [.[]? | objects | select(.type == "text") | .text | strings] | join(" ") end
                      else "" end;
             reduce (inputs | fromjson? | objects) as $l
-                ({m: "", rm: "", ctx: "", last: "", p: {}, lp: "", up: ""};
+                ({m: "", rm: "", ctx: "", last: "", p: {}, lp: "", up: "", cb: ""};
                  if $l.type == "last-prompt" then .lp = ($l.lastPrompt // .lp | tostring)
+                 elif $l.type == "system" then
+                   if $l.subtype == "compact_boundary" and ($l.isSidechain // false | not) then
+                     (first(($l.timestamp | strings | sub("\\.[0-9]+"; "") | fromdateiso8601?), null)) as $t
+                     | if $t != null then .cb = "\($t) \($l.compactMetadata.trigger // "" | tostring | gsub("[^a-z]"; ""))" else . end
+                   else . end
                  elif ($l.isSidechain // false) then .
                  else
                    (first(($l.timestamp | strings | sub("\\.[0-9]+"; "") | fromdateiso8601?), null)) as $t
@@ -9382,7 +9507,7 @@ tail_facts() {
                          then .p = {} | .up = $x else . end
                      end
                  end)
-            | [.m, .rm, (.ctx | tostring), (.last | tostring), ([.p[]] | min // 0 | tostring),
+            | [.m, .rm, (.ctx | tostring), (.last | tostring), ([.p[]] | min // 0 | tostring), .cb,
                (if .up != "" then .up else .lp end)]
             | map(gsub("[\u001f\t\r\n]"; " ")) | join("\u001f")' 2>/dev/null
 }
@@ -9453,13 +9578,14 @@ EOF
         facts=$(tail_facts "$t")
         first=$(first_said "$t")
     fi
-    IFS="$US" read -r m rm ctx last pend prompt <<EOF
+    IFS="$US" read -r m rm ctx last pend cb prompt <<EOF
 $facts
 EOF
-    printf 'live\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\n' \
+    printf 'live\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037\037%s\n' \
         "$s" "$i" "$w" "$(printf '%s' "$n" | clean)" "$pin" "$snz" "$wait" "$akind" \
         "$( [ -n "$akind" ] && printf '%s' "${sid:-}")" "${m:-}" "${rm:-}" "${ctx:-}" "$first" "${last:-}" "${pend:-}" \
-        "$astart" "$(printf '%s' "$cwd" | clean)" "$(printf '%s' "${prompt:-}" | cut -c1-300)" "$cmd"
+        "$astart" "$(printf '%s' "$cwd" | clean)" "$(printf '%s' "${prompt:-}" | cut -c1-300)" "$cmd" \
+        "$( [ "$akind" = claude ] && cache_field "${sid:-}" "${cb:-}")"
     ) > "$out/$(printf '%05d' "$k")" &
 done <<WINS
 $(printf '%s\n' "$wins" | tr '\t' '\037')
@@ -9491,12 +9617,12 @@ EOF
     [ -n "${sid:-}" ] || continue
     facts="" first=""
     if t=$(transcript "$sid"); then facts=$(tail_facts "$t"); first=$(first_said "$t"); fi
-    IFS="$US" read -r m rm ctx last pend prompt <<EOF
+    IFS="$US" read -r m rm ctx last pend cb prompt <<EOF
 $facts
 EOF
-    printf 'asleep\037%s\037%s\037\037%s\037\037\037\037\037%s\037%s\037%s\037%s\037%s\037%s\0370\037\037%s\037%s\037\037%s\n' \
+    printf 'asleep\037%s\037%s\037\037%s\037\037\037\037\037%s\037%s\037%s\037%s\037%s\037%s\0370\037\037%s\037%s\037\037%s\037%s\n' \
         "$from" "$idx" "$name" "$sid" "${m:-}" "${rm:-}" "${ctx:-}" "$first" "${last:-}" "$cwd" \
-        "$(printf '%s' "${prompt:-}" | cut -c1-300)" "${since:-}"
+        "$(printf '%s' "${prompt:-}" | cut -c1-300)" "${since:-}" "$(cache_field "$sid" "${cb:-}")"
 done <<EOF
 $hib
 EOF
@@ -9551,7 +9677,8 @@ def ps_rows($c; $now; $idle; $busy):
      | {hats: (.[0] | split(" ")), st: .[1], ws: .[2], idx: .[3], wid: .[4], tab: .[5], pin: .[6],
         snz: .[7], wait: .[8], agent: .[9], sid: .[10], m: .[11], rm: .[12], ctx: (.[13] | num),
         first: (.[14] | num), last: (.[15] | num), pend: (.[16] | num // 0), start: (.[17] | num),
-        cwd: .[18], prompt: .[19], cmd: .[20], since: (.[21] // "" | num)}
+        cwd: .[18], prompt: .[19], cmd: .[20], since: (.[21] // "" | num),
+        cache: (.[22] // "" | fromjson? // null)}
      | ($where[.ws] // null) as $w
      | .hat = ps_owner($where)
      | .group = (if $w != null and $w.hat == .hat then $w.group else "-" end)
@@ -9578,10 +9705,91 @@ def ps_rows($c; $now; $idle; $busy):
      | .tabs = ((if .pin != "" then "* " else "" end)
                 + (if .tab != "" then .tab elif .idx != "" then "tab \(.idx)" else "-" end)));
 
-def ps_agent: {status, model, ctx: .ctxs, idle: .idles, age: .ages,
+# The prompt cache of a Claude session (#383), from the cache field of the row:
+# the record hat-statusline wrote, the server clock and the compaction settings.
+# Every threshold is here and nowhere else.
+def CACHE_IDLE_AFTER: 3300;    # idle compaction, about 55 minutes after the last request
+def CACHE_BUFFER: 33000;       # auto-compaction runs this far under its window (367K on 400K)
+def CACHE_LIGHT: 150000;       # under this a session is light
+def CACHE_NEAR: 30000;         # this close to the limit, it is at the limit
+def CACHE_IDLE_MIN: 200000;    # CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS when unset
+def CACHE_IDLE_FLOOR: 100000;  # the lowest that variable is taken as
+def CACHE_STALE: 120;          # a transcript this far past the record means it is behind
+def cnum: if type == "number" then . elif type == "string" then (tonumber? // null) else null end;
+# 2.1.337 -> 2001337; anything else 0, which is older than every version.
+def vnum: if type == "string" then (split(".") | map(tonumber? // 0) | .[0] * 1000000 + (.[1] // 0) * 1000 + (.[2] // 0))
+          else 0 end;
+def env_on: . != null and . != "" and . != "0" and (ascii_downcase != "false");
+# The auto-compact window this session runs with. Claude Code 2.1.336 and
+# later give used_percentage as a share of it, so it comes from the session
+# itself: the candidate that gives the same percentage, else the estimate.
+# Before that, or before a first response, the configured window, else 400K
+# on a 1M model (the "auto" default since 2.1.334), else the model window.
+def cache_window($o; $s; $auto):
+    ($o.model_window | cnum) as $mw
+    | ([($o.env.window | cnum), ($s.window | cnum)] | map(select(. != null and . >= 100000)) | first // null
+       | if . != null and $mw != null and . > $mw then $mw else . end) as $conf
+    | ($o.ctx | cnum) as $t | ($o.used_pct | cnum) as $p
+    | if ($auto | not) then $mw
+      elif ($o.version | vnum) >= 2001336 and $t != null and $t > 0 and $p != null and $p > 0 then
+        ($t * 100 / $p) as $est
+        | ([200000, 400000, 1000000, $mw, $conf] | map(select(. != null and ($mw == null or . <= $mw))) | unique
+           | map(select(((($t * 100 / .) - $p) | fabs) < 1))) as $fit
+        | if ($fit | length) > 0 then ($fit | min_by((. - $est) | fabs)) else ($est / 1000 | round * 1000) end
+      elif $conf != null then $conf
+      elif $mw != null and $mw >= 1000000 and ($o.version | vnum) >= 2001334 then 400000
+      else $mw end;
+def cache_facts:
+  if .agent == "codex" or .sid == "" or .status == "shell" then null else
+  (.cache // {}) as $c
+  | ($c.now | cnum) as $now
+  | ($c.obs // null | if type == "object" then . else null end) as $o
+  | ($c.set // {} | if type == "object" then . else {} end) as $s
+  | ($o.observed | cnum) as $obs
+  | ({"1h": 3600, "5m": 300}[$o.ttl // "" | tostring] // null) as $ttl
+  | ($o.expires_at | cnum) as $exp
+  | (($o.ctx | cnum) as $x | if $x != null and $x > 0 then $x else .ctx end) as $ctx
+  | ($s.auto != false and ($o.env.no_auto | env_on | not) and ($o.env.no_compact | env_on | not)) as $auto
+  | ($auto and $s.idle != false and ($o.version | vnum) >= 2001290) as $idle_on
+  | (($o.env.idle_min | cnum) as $m
+     | if $m != null and $m > 0 and $m == ($m | floor) then ([$m, CACHE_IDLE_FLOOR] | max) else CACHE_IDLE_MIN end) as $idle_min
+  | (if $o != null then cache_window($o; $s; $auto) else null end) as $win
+  | (if $win == null then null elif $auto then $win - CACHE_BUFFER else $win end) as $limit
+  | (if $c.compacted | cnum then {at: ($c.compacted | cnum), trigger: (if ($c.trigger // "") == "" then null else $c.trigger end)}
+     else null end) as $cmp
+  | (if $o == null then "no status line data"
+     elif $ttl == null then "no cache data"
+     elif .last != null and $obs != null and .last > $obs + CACHE_STALE then "stale"
+     else null end) as $why
+  | (if $exp != null and $ttl != null then $exp - $ttl else null end) as $lastreq
+  | (if $why != null or $now == null then "unknown"
+     elif $exp == null or $exp <= $now then "cold"
+     else "warm" end) as $state
+  | (if $state == "warm" then $exp - $now else null end) as $exp_in
+  | (if $state == "warm" and $idle_on and .agent != "" and .status == "waiting" and $ttl == 3600
+        and $ctx != null and $ctx >= $idle_min and ($lastreq + CACHE_IDLE_AFTER) > $now
+     then $lastreq + CACHE_IDLE_AFTER - $now else null end) as $idle_in
+  | {state: $state, why: $why, now: $now, observed: $obs,
+     age: (if $now != null and $obs != null then $now - $obs else null end),
+     ttl: $ttl, last_request: $lastreq, expires_in: $exp_in,
+     idle_compacts: ($idle_in != null), idle_compacts_in: $idle_in,
+     deadline_in: (if $idle_in != null then ([$idle_in, $exp_in] | min) else $exp_in end),
+     loss: (if $idle_in != null then "context" elif $exp_in != null then "money" else null end),
+     recache_tokens: (if $o == null then null else (($o.recache | cnum) // $ctx) end),
+     ctx: $ctx, window: $win, limit: $limit,
+     band: (if $ctx == null then null
+            elif $limit != null and $ctx >= $limit - CACHE_NEAR then "limit"
+            elif $idle_on and $ctx >= $idle_min then "idle"
+            elif $ctx >= CACHE_LIGHT then "heavy"
+            else "light" end),
+     compacted: $cmp}
+  end;
+
+def ps_agent: cache_facts as $cache
+             | {status, model, ctx: .ctxs, idle: .idles, age: .ages,
                cwd: (if .cwd == "" then "-" else .cwd end),
                last_prompt: (if .prompt == "" then "-" else .prompt end),
-               session_id: .sid} | map_values(scrub);
+               session_id: .sid} | map_values(scrub) | .cache = $cache;
 '
 
 # How long a server may take to answer ps or state before it counts as not
@@ -9633,7 +9841,7 @@ def skey($k):
 # The key order ps --json has always had.
 | {hat: $w.hat, status: $a.status, group: $w.group, workspace: $w.workspace, tab: $w.tab,
    model: $a.model, ctx: $a.ctx, idle: $a.idle, age: $a.age, cwd: $a.cwd, last_prompt: $a.last_prompt,
-   session_id: $a.session_id, window_id: .wid, index: .idx}'
+   session_id: $a.session_id, window_id: .wid, cache: $a.cache, index: .idx}'
 
 
 # ps_render <rows file> <width> <wide 0|1> <hat column 0|1>: the table.
@@ -19189,6 +19397,14 @@ the Mac being involved at all:
                  Quiet for an agent started by another agent, and for a
                  snoozed tab. Goes in Codex's hooks.json where codex is
                  installed.
+  - hat-statusline  Claude Code's status line command. It records each
+                 session's prompt cache (when it goes cold, its size, its
+                 compaction window) for ps and state (docs/state-json.md),
+                 then runs the status line command you had, on the same
+                 input, and prints what it prints. Provision keeps that
+                 command in ~/.local/state/hatter/statusline-inner, changes
+                 only statusLine.command, and wraps again a status line set
+                 since. To undo, put that command back in settings.json.
   - hat-snooze   hides a tab until a time and brings it back (see: hatter help
                  snooze), with a systemd timer that checks once a minute
   - hat-hibernate  stops idle Claude sessions and wakes them again (see:
