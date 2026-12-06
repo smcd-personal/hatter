@@ -1,0 +1,93 @@
+# `hatter next --json`
+
+The queue of Claude sessions to attend to before their prompt cache goes
+cold or Claude Code compacts them, as one JSON document. People have
+`hatter next --list`; `hatter help next` says how the queue is kept.
+
+```sh
+hatter next --json                  # the queue, from the tab cmux has focused
+hatter next --json --here <id>      # as seen from that Claude session
+hatter next --json --refresh        # read the hats first, and wait for it
+```
+
+It is built from the [cache fields](state-json.md#cache) of
+`hatter state --json`. This page is the only description of the queue's
+schema and rules.
+
+## Versioning
+
+`schema` is a whole number. It goes up when a field is removed or renamed,
+or when a value changes meaning. Adding a field does not change it.
+
+## Document
+
+| Field | Meaning |
+|---|---|
+| `schema` | 1 |
+| `now` | When the queue was worked out, epoch seconds on this machine |
+| `fetched` | When the hats were last read, or null before the first read |
+| `age` | `now` less `fetched`: how far behind the queue may be |
+| `stale` | True when that read is over 3 minutes old, or there is none. A stale queue offers nothing: `queue`, `give_up`, `lost` and `short` are empty |
+| `visit` | Seconds one visit counts: 180 until a measured length is recorded |
+| `here` | Where the user is: `{session_id, hat, group, workspace}`, any of them null, or null when it is not known |
+| `current` | The session the user is in, as an [entry](#entry), or null. It is never in `queue`. Its `step` comes from its time left, not slack, and is null unless its cache is warm |
+| `queue` | The sessions to attend to, in order. Each is an entry with `position`, from 1 |
+| `overload` | True when not every deadline can be met |
+| `give_up` | When overloaded: every session to give up so the rest can be reached |
+| `lost` | Sessions whose deadline passed while they were waiting: one line each, kept 15 minutes |
+| `short` | Sessions on a 5 minute cache, shown with their time left but not queued (quiet mode, the default; `"prefs": {"short_cache_quiet": "off"}` queues them) |
+
+## Entry
+
+| Field | Meaning |
+|---|---|
+| `session_id` | The Claude session |
+| `hat`, `group`, `workspace`, `tab` | Where it is. `group` is null for a workspace in no group |
+| `window_id` | The tmux window, such as `@12` |
+| `status` | `approval`, `question`, `waiting` or `idle`, as in `state --json` |
+| `left` | Seconds to its deadline: the earlier of the cache's expiry and idle compaction. Null on a lost line |
+| `slack` | Seconds before the user must go to it: `left`, less one visit for each session ahead of it in `queue`, less one for itself. Null for `current` and on a lost line |
+| `step` | `calm` (slack over 15 minutes), `heads-up` (15 or less), `soon` (5 or less), `now` (2 or less), `lost` (deadline passed) |
+| `loss` | What the deadline takes: `context` (compacted) or `money` (the next prompt writes `recache_tokens` again) |
+| `ctx`, `recache_tokens`, `ttl` | Context in use, tokens re-cached if cold, and the cache lifetime (3600 or 300) |
+| `passed` | Passed over with Next, with no request since |
+| `why` | A few words on why it is where it is |
+
+## Rules
+
+**Candidates.** A session is in the queue when its cache is warm, it has a
+deadline, and it is waiting on the user (`approval`, `question`, `waiting`,
+`idle`). Working, cold, snoozed and unknown (stale) sessions are not.
+
+**Order.** Earliest deadline first. Ties go to context loss before money,
+then to the larger session.
+
+**Nearness and passed over.** While every session keeps over 15 minutes of
+slack, the queue prefers, place by place, a session not passed over, then
+one near the current tab: same workspace, then same group, then same hat
+(workspace and group are compared only within one hat). A preferred session
+is placed only if the order that results, with the rest in deadline order,
+still leaves every session over 15 minutes. Otherwise deadline order wins,
+and a passed-over session moves back to the front; its `why` says so.
+
+**Overload.** Walking in deadline order, when a session cannot be reached
+(its slack would go below 0), the least valuable session so far is given up.
+Value is `ctx` for context loss, weighed three times, and `recache_tokens`
+for money. A session with less than one visit left can never be reached and
+is always given up.
+
+**Lost.** A session in the queue whose deadline passes is lost: compacted
+after its last request, or with no request before its deadline. A request
+before the deadline saved it.
+
+## Files
+
+Under `~/.local/state/hatter/queue/` (`$XDG_STATE_HOME` when set):
+
+| File | Written by | Holds |
+|---|---|---|
+| `snapshot.json` | the autosave timer, every minute, and `next` when its copy is over 50 seconds old (in the background) | the last read of the hats |
+| `passed` | Next | `<session id> <epoch>` lines; each counts until that session's next request |
+| `visit-seconds` | the visit measurement | one whole number of seconds, at least 30 |
+
+The timer's read is turned off with `"prefs": {"next_queue": "off"}`.
