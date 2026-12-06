@@ -30,9 +30,10 @@ h() { "$root/bin/hatter" "$@"; }
 cat > "$auto/events/2026-01-02.jsonl" <<'EOF'
 {"type":"ack","resume":{"after_seq":1}}
 {"type":"event","seq":10,"name":"workspace.created","workspace_id":"WS-A","occurred_at":"2026-01-02T10:00:00.100Z","payload":{"title":"dev-api"}}
-{"type":"event","seq":11,"name":"surface.closed","workspace_id":"WS-A","surface_id":"SF-1","occurred_at":"2026-01-02T10:05:00.000Z","payload":{"origin":"workspace_teardown"}}
+{"type":"event","seq":11,"name":"surface.closed","workspace_id":"WS-A","surface_id":"SF-1","occurred_at":"2026-01-02T10:05:00.000Z","payload":{"origin":"workspace_teardown","title":"a tab, not the workspace"}}
 {"type":"event","seq":12,"name":"workspace.closed","workspace_id":"WS-A","occurred_at":"2026-01-02T10:05:00.500Z","payload":{"title":"dev-api"}}
 {"type":"event","seq":13,"name":"workspace.closed","workspace_id":"WS-B","occurred_at":"2026-01-02T11:00:00.000Z","payload":{"title":"ops-db"}}
+{"type":"event","seq":14,"name":"surface.created","workspace_id":"WS-A","surface_id":"SF-2","occurred_at":"2026-01-02T12:00:00.000Z","payload":{"title":"a later tab"}}
 EOF
 # An older record, in the file a rotation leaves.
 cat > "$auto/history.1.jsonl" <<'EOF'
@@ -42,12 +43,12 @@ EOF
 # file and the home directory, which must not survive into the record.
 h _hist-record watch closed running dev dev-api main "'dev-api' closed in cmux while its tmux session still runs; hatter new dev-api brings it back"
 h _hist-record watch reattach failed "" ops-db "" "reattaching failed: cannot read $HOME/.claude/.credentials.json in $HOME/x"
-h _hist-record autosave sync failed "" "" "" "sync failed: no socket"
+h _hist-record autosave backup failed "" "" "" "push failed: https://pat:s3cret@git.example.com/x.git"
 
 all=$(h history --json)
-jq -e 'type == "array" and length == 8' <<<"$all" >/dev/null || fail "all rows: $all"
+jq -e 'type == "array" and length == 9' <<<"$all" >/dev/null || fail "all rows: $all"
 jq -e '[.[].ts] == ([.[].ts] | sort | reverse)' <<<"$all" >/dev/null || fail "not newest first"
-jq -e '[.[] | select(.source == "cmux")] | length == 4' <<<"$all" >/dev/null || fail "journal rows (an ack is not one): $all"
+jq -e '[.[] | select(.source == "cmux")] | length == 5' <<<"$all" >/dev/null || fail "journal rows (an ack is not one): $all"
 
 # Every field is one hatter documents; no value names a credential path or
 # the home directory.
@@ -59,32 +60,33 @@ for f in "$auto/history.jsonl" "$auto/history.1.jsonl"; do
 done
 if grep -q 'credentials\|'"$HOME" "$auto/history.jsonl"; then fail "a credential path or the home directory was kept: $(cat "$auto/history.jsonl")"; fi
 grep -q 'path withheld' "$auto/history.jsonl" || fail "the credential path was not replaced"
+if grep -q 's3cret' "$auto/history.jsonl"; then fail "a password in a URL was kept"; fi
 
 # --hat: from the record, or from the config by the workspace's name; a
 # journal frame with only an id takes its title from another frame.
 dev=$(h history --json --hat dev)
-jq -e 'length == 4 and all(.[]; .hat == "dev")' <<<"$dev" >/dev/null || fail "--hat dev: $dev"
+jq -e 'length == 5 and all(.[]; .hat == "dev")' <<<"$dev" >/dev/null || fail "--hat dev: $dev"
 jq -e 'any(.[]; .kind == "surface.closed" and .workspace == "dev-api" and .surface_id == "SF-1")' <<<"$dev" >/dev/null \
     || fail "surface frame not named from the workspace's other frames: $dev"
 jq -e 'any(.[]; .kind == "reattach" and .hat == "ops")' <<<"$(h history --json --hat OPS)" >/dev/null || fail "--hat is not case-blind, or a record's hat not filled in"
 
 # --workspace by name and by cmux id; --tab by name and by surface id.
-jq -e 'length == 4' <<<"$(h history --json --workspace dev-api)" >/dev/null || fail "--workspace dev-api"
-jq -e 'length == 3 and all(.[]; .source == "cmux")' <<<"$(h history --json --workspace ws-a)" >/dev/null || fail "--workspace by id"
+jq -e 'length == 5 and all(.[]; .workspace == "dev-api")' <<<"$(h history --json --workspace dev-api)" >/dev/null || fail "--workspace dev-api"
+jq -e 'length == 4 and all(.[]; .source == "cmux")' <<<"$(h history --json --workspace ws-a)" >/dev/null || fail "--workspace by id"
 jq -e 'length == 1 and .[0].kind == "closed"' <<<"$(h history --json --tab main)" >/dev/null || fail "--tab main"
 jq -e 'length == 1 and .[0].kind == "surface.closed"' <<<"$(h history --json --tab sf-1)" >/dev/null || fail "--tab by surface id"
 
 # --since, relative and absolute.
 jq -e 'length == 3 and all(.[]; .source != "cmux")' <<<"$(h history --json --since 1d)" >/dev/null || fail "--since 1d"
-jq -e 'length == 7' <<<"$(h history --json --since 2026-01-02)" >/dev/null || fail "--since a date"
-jq -e 'length == 6' <<<"$(h history --json --since '2026-01-02 10:05')" >/dev/null || fail "--since a date and time"
+jq -e 'length == 8' <<<"$(h history --json --since 2026-01-02)" >/dev/null || fail "--since a date"
+jq -e 'length == 7' <<<"$(h history --json --since '2026-01-02 10:05')" >/dev/null || fail "--since a date and time"
 h history --since yesterday >/dev/null 2>&1 && fail "--since took a word it cannot read"
 
 # --kind: exact, a prefix, a source, several.
 jq -e 'length == 1 and .[0].kind == "closed"' <<<"$(h history --json --kind closed)" >/dev/null || fail "--kind closed"
 jq -e 'length == 3 and all(.[]; .kind | startswith("workspace."))' <<<"$(h history --json --kind workspace)" >/dev/null || fail "--kind prefix"
 jq -e 'length == 2 and all(.[]; .source == "autosave")' <<<"$(h history --json --kind autosave)" >/dev/null || fail "--kind source"
-jq -e 'length == 3' <<<"$(h history --json --kind closed,reattach --kind sync)" >/dev/null || fail "--kind several"
+jq -e 'length == 3' <<<"$(h history --json --kind closed,reattach --kind backup)" >/dev/null || fail "--kind several"
 
 # Filters together, and one that matches nothing.
 jq -e 'length == 1' <<<"$(h history --json --hat dev --kind workspace.closed)" >/dev/null || fail "two filters"
@@ -92,7 +94,7 @@ jq -e 'length == 1' <<<"$(h history --json --hat dev --kind workspace.closed)" >
 h history --workspace nowhere | grep -qx 'Nothing in the history matches.' || fail "no match, table"
 
 # --limit, and the table.
-jq -e 'length == 1 and .[0].kind == "sync"' <<<"$(h history --json --limit 1)" >/dev/null || fail "--limit 1 is not the newest"
+jq -e 'length == 1 and .[0].kind == "backup"' <<<"$(h history --json --limit 1)" >/dev/null || fail "--limit 1 is not the newest"
 table=$(h history)
 head -1 <<<"$table" | grep -q '^TIME  *SOURCE  *KIND  *HAT  *WORKSPACE  *OUTCOME  *WHAT$' || fail "table header: $table"
 grep -q 'closed  *dev  *dev-api  *running' <<<"$table" || fail "table row: $table"

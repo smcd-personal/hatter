@@ -12445,14 +12445,15 @@ watch_log() { echo "$(date '+%Y-%m-%d %H:%M:%S') watch: $*"; }
 # time (UTC), id, source (watch or autosave), kind, outcome, and hat,
 # workspace, tab and reason where they apply; an empty one is left out. The
 # reason is the log's own sentence, with the home directory shortened to ~ and
-# any credential path blanked, so a record never carries a secret or where
+# any credential path or password in a URL blanked, so a record never carries a secret or where
 # one lives. Past HISTORY_MAX bytes the file moves to history.1.jsonl, which
 # replaces the one before: the two together hold at most twice that. The
 # autosave directory is never part of a backup.
 HISTORY_MAX=1048576
 HISTORY_SEQ=0
-HISTORY_RECORD_JQ='def clean: (if $home == "" then . else split($home) | join("~") end)
-    | gsub("[^ ]*([.]credentials|auth[.]json|/[.]ssh/|/[.]codex/|/[.]claude/|[.]netrc|[.]pem)[^ ]*"; "[path withheld]")
+HISTORY_RECORD_JQ='def clean: (if $home == "" then . else split($home + "/") | join("~/") end)
+    | gsub("[^ ]*([.]credentials|auth[.]json|/[.]ssh/|/[.]codex|/[.]claude|[.]netrc|[.]pem)[^ ]*"; "[path withheld]")
+    | gsub("://[^/ @]*@"; "://[withheld]@")
     | .[0:300];
   {time: $time, id: $id, source: $source, kind: $kind, outcome: $outcome,
    hat: $hat, workspace: $workspace, tab: $tab, reason: ($reason | clean)}
@@ -14766,7 +14767,8 @@ HISTORY_JQ='def epoch: (tostring | sub("[.][0-9]+"; "") | try fromdateiso8601 ca
   def str: if . == null then null else tostring end;
   def low: if . == null then null else ascii_downcase end;
   [inputs | fromjson? | objects] as $all
-  | ([$all[] | select(.type == "event" and (.workspace_id | type) == "string")
+  | ([$all[] | select(.type == "event" and (.workspace_id | type) == "string"
+                      and ((.name // "") | tostring | startswith("workspace.")))
       | (.payload | objects | (.custom_title // .title)) as $t
       | select(($t | type) == "string" and $t != "")
       | {key: (.workspace_id | ascii_downcase), value: $t}] | from_entries) as $titles
@@ -18252,7 +18254,8 @@ was sent, as one list, newest first. Without --json it is a table of the last
   --hat <hat>        rows for this hat
   --workspace <ws>   rows for this workspace (its name, or cmux's id for it)
   --tab <tab>        rows for this tab (its name, or cmux's surface id)
-  --since <when>     30m, 2h, 3d, a date (2026-01-02) or a date and time
+  --since <when>     30m, 2h, 3d, a date (2026-01-02) or a date and time,
+                     in local time
   --kind <kind>      a kind (closed, reattach, workspace.closed), the start of
                      one (workspace), or a source (watch, autosave, cmux).
                      Repeat it, or separate with commas, for more than one
