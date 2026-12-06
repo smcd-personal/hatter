@@ -1,0 +1,9 @@
+{"schema": 1, "generated": 1767268800,
+ "timer": {"installed": true, "interval": 60, "last_run": 1767267660, "stale": true},
+ "watcher": {"installed": true, "running": true, "pid": 4242, "last_event": 1767268760,
+             "last_action": {"time": "2026-01-01T11:52:10Z", "kind": "reattach", "outcome": "ok", "workspace": "webapp-api",
+                             "reason": "'webapp-api' was closed by cmux, not by anyone, while its tmux session still runs; reattached it. To keep it closed, close it again"}},
+ "sync": {"state": "ok", "at": 1767267660, "error": null},
+ "backup": {"state": "ok", "at": 1767182400, "detail": "last push 7 days ago"},
+ "snapshots": {"count": 8, "keep": 8},
+ "problems": [{"id": "timer.stale", "what": "The autosave timer has not run for 19 minutes.", "fix": "hatter autosave install"}]}

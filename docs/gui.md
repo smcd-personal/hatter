@@ -3,7 +3,9 @@
 An early desktop app that shows every hat, group, workspace and tab, and what
 each tab's agent is doing, takes you to any running tab, and runs hatter's
 everyday commands on them ([Actions](#actions)). A second view shows every
-agent login and each hat's token state. The plan is in
+agent login and each hat's token state, and a third whether the watcher and
+autosave timer are running and what they did ([Health and
+history](#health-and-history)). The plan is in
 [#205](https://github.com/smcd-personal/hatter/issues/205).
 
 ![The app showing two example hats, one open](gui.png)
@@ -22,6 +24,7 @@ node ../tests/settings.test.js        # the settings form
 node ../tests/creds.test.js           # the Credentials tab
 node ../tests/stub.test.js            # the screenshot stub answers every command
 node ../tests/actions.test.js         # the action dialog
+node ../tests/health.test.js          # the Health tab
 ```
 
 The app runs the `hatter` on your machine. It looks on `PATH`, then in
@@ -112,6 +115,54 @@ while the Credentials tab shows. Each hat's ⋯ pushes a login to it or clears
 one from it ([Actions](#actions)); the login goes from this computer to the
 hat over ssh, as `hatter creds push` sends it, and never passes through the
 window.
+
+## Health and history
+
+![The Health tab: a stale autosave timer, and the history](gui-health.png)
+
+The Health switch in the toolbar shows whether hatter's two background jobs
+are doing their work, and what they did.
+
+- **Health**, from `hatter autosave status --json`: whether the watcher is
+  running (and when it last heard from cmux and last acted), and whether the
+  autosave timer is (and when it last ran, the last sync, auto backup and
+  snapshots). Each problem is listed with the command that fixes it: a
+  timer or watcher that is not installed, a watcher that is loaded but not
+  running, a timer that has not run for 5 minutes (it runs every minute), a
+  failed sync, a failed backup.
+- **History**, from `hatter history --json`: what the watcher and the timer
+  did, newest first, with each row's outcome and the log's own sentence for
+  it. Filter it by hat, workspace and tab, by what it was (closes,
+  reattaches, wakes, autosave, or cmux's own events, which are many and so
+  are their own choice), and by how far back. At most 300 rows show; an
+  empty history says that nothing happened, which is not a failure to read.
+  The row format is in `hatter help autosave`.
+
+Every hat, workspace and tab in the tree has a clock button that opens its
+own history here. History is kept on this computer, so a hat whose server
+does not answer has one too. Both are read when the tab is shown, on
+Refresh and when a filter changes, never on a timer, and neither reaches a
+server. The tree is not read while this tab shows.
+
+### `autosave status --json`
+
+```json
+{ "schema": 1, "generated": 1767268800,
+  "timer": { "installed": true, "interval": 60, "last_run": 1767268770, "stale": false },
+  "watcher": { "installed": true, "running": true, "pid": 4242, "last_event": 1767268795,
+               "last_action": { "time": "...", "kind": "reattach", "outcome": "ok", "workspace": "...", "reason": "..." } },
+  "sync": { "state": "ok", "at": 1767268770, "error": null },
+  "backup": { "state": "ok", "at": 1767182400, "detail": "last push 7 days ago" },
+  "snapshots": { "count": 8, "keep": 8 },
+  "problems": [ { "id": "timer.stale", "what": "...", "fix": "hatter autosave install" } ] }
+```
+
+Times are epoch seconds, or null when never. `sync` is null before the first
+sync, `backup` before the first backup (`state` is `off` when auto backup is
+off), and `last_action` before the watcher's first run record (see `hatter help autosave`).
+Problem ids: `timer.missing`, `timer.stale`, `watcher.missing`,
+`watcher.stopped`, `sync.failed`, `backup.failed`. `schema` goes up only when
+a field is removed or changes meaning.
 
 ## Actions
 
@@ -217,14 +268,15 @@ settings and under the filters. Saving from the app writes a good file again.
 `tools/gui-shot --out DIR` draws the page with headless Chrome (or Edge, or
 Chromium; `--browser PATH` picks one) and writes a light and a dark PNG of each
 of these to `DIR`: hats closed, hats open, a filter on, the Credentials tab,
-the settings dialog, the Settings window, a tab's actions and one action's
+the Health tab, a workspace's history, the settings dialog, the Settings window, a tab's actions and one action's
 form. `--only NAME` takes just some,
 `--scheme light` or `dark` just one look. No window opens and focus never
 moves, so it can run while someone works at the machine.
 
 It needs no app: `gui/shot/stub.js` stands in for it, answering each command
 from the example fixtures in `gui/src-tauri/tests/fixtures`, and the URL picks
-what to show (`?open=all`, `?filters=needs`, `?view=creds`,
+what to show (`?open=all`, `?filters=needs`, `?view=creds`, `?view=health`,
+`?history=dev/webapp-api` for a row's history link,
 `?dialog=settings`, `?more=auth%20refactor&choose=Snooze…` for the ⋯ of
 the thing named and one of its choices, `?mac=1`). An action's command is
 drawn from the Actions table below, as the app would show it. The clock stands at the fixtures' time, the

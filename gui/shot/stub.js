@@ -9,6 +9,8 @@
 //   ?open=all|none        every hat open or closed (default: the app's auto)
 //   ?filters=needs,idle   the "Show only" filters that are on
 //   ?view=creds           the Credentials tab
+//   ?view=health          the Health tab
+//   ?history=hat[/ws[/tab]]  the Health tab, from that row's history link
 //   ?dialog=settings      the settings dialog open over the page
 //   ?more=<label>         the actions (⋯) of the thing whose button reads
 //                         "Actions for <label>…", e.g. more=auth refactor
@@ -84,6 +86,19 @@
     state: () => ({ ms: 400, doc: F.state }),
     creds: () => F.creds,
     creds_status: () => F.creds_status,
+    health: () => F.health,
+    // The fixture's rows, filtered as hatter would by hat, workspace, tab
+    // and kind (a kind, its start, or a source); --since and --limit are
+    // left to the fixture, which is all one recent hour.
+    history: args => {
+      const f = args.filters || {};
+      const kinds = f.kind ? String(f.kind).split(",") : null;
+      const rows = (F.history.rows || []).filter(r =>
+        (!f.hat || r.hat === f.hat) && (!f.workspace || r.workspace === f.workspace) &&
+        (!f.tab || r.tab === f.tab) &&
+        (!kinds || kinds.some(k => k === r.kind || k === r.source || r.kind.startsWith(k + "."))));
+      return Object.assign({}, F.history, { rows });
+    },
     get_settings: () => ({ settings: Object.assign({}, settings), problem: null }),
     set_settings: args => { recorded.push(["set_settings", args]); return args.settings; },
     goto: args => { recorded.push(["goto", args]); return null; },
@@ -118,9 +133,17 @@
   // person would make.
   function apply() {
     document.body.classList.toggle("mac", q.get("mac") === "1");
-    if (q.get("view") === "creds") {
-      const tab = document.getElementById("tab-creds");
+    if (q.get("view") === "creds" || q.get("view") === "health") {
+      const tab = document.getElementById("tab-" + q.get("view"));
       if (tab) tab.click();
+    }
+    const hist = q.get("history");
+    if (hist) {
+      const [hat, workspace, tab] = hist.split("/");
+      const label = tab ? "History of " + tab + " in " + workspace : workspace ? "History of workspace " + workspace : "History of hat " + hat;
+      const b = [...document.getElementById("tree").querySelectorAll("button.hist")]
+        .find(x => x.getAttribute("aria-label") === label);
+      if (b) b.click(); else banner("no history button: " + label);
     }
     if (q.get("dialog") === "settings") {
       const gear = document.getElementById("open-settings");

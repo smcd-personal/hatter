@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="style.css">
   <script src="settings.js" defer></script>
   <script src="creds.js" defer></script>
+  <script src="health.js" defer></script>
   <script src="actions.js" defer></script>
   <script src="app.js" defer></script>
 </head>
@@ -18,6 +19,7 @@
     <div class="segmented" role="tablist" aria-label="View">
       <button id="tab-hats" type="button" role="tab" aria-selected="true" aria-controls="view-hats">Hats</button>
       <button id="tab-creds" type="button" role="tab" aria-selected="false" aria-controls="creds" tabindex="-1">Credentials</button>
+      <button id="tab-health" type="button" role="tab" aria-selected="false" aria-controls="health" tabindex="-1">Health</button>
     </div>
     <span class="spacer" data-tauri-drag-region></span>
     <span id="updated" class="updated" data-tauri-drag-region></span>
@@ -41,6 +43,7 @@
     </main>
   </div>
   <section id="creds" class="creds" role="tabpanel" aria-labelledby="tab-creds" hidden></section>
+  <section id="health" class="creds health" role="tabpanel" aria-labelledby="tab-health" hidden></section>
   <dialog id="settings-dialog" aria-labelledby="settings-title">
     <div class="dialog-head">
       <img class="logo" src="logo.svg" alt="" width="22" height="22">
