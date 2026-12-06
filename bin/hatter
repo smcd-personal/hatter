@@ -2723,18 +2723,54 @@ logins come from cswap; Codex logins from a ~/.codex-<name> home on the client.
 
 Codex is installed into $CODEX_HOME, or ~/.codex when that is unset.
 
+Claude Code's login goes where Claude Code reads it: .credentials.json in
+$CLAUDE_CONFIG_DIR, or in ~/.claude when that is unset. ssh runs this without
+the login profile, which is where CLAUDE_CONFIG_DIR is usually set, so when it
+is not in the environment the account's login shell is asked for it. status
+says which file it read.
+
 An agent reads the credential when a session starts, so an already-running
 session keeps the account it started with. New sessions pick up the new one.
 """
 import base64
 import json
 import os
+import subprocess
 import sys
 import time
 
 HOME = os.path.expanduser("~")
-CRED = os.path.join(HOME, ".claude", ".credentials.json")
-CONF = os.path.join(HOME, ".claude.json")
+
+
+def claude_config_dir():
+    """CLAUDE_CONFIG_DIR as Claude Code on this account sees it, or None."""
+    d = os.environ.get("CLAUDE_CONFIG_DIR")
+    if d is None:
+        shell = os.environ.get("SHELL") or "/bin/sh"
+        try:
+            out = subprocess.run(
+                [shell, "-lc", 'printf "HATCFG<%s>" "${CLAUDE_CONFIG_DIR:-}"'],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, timeout=10).stdout.decode("utf-8", "replace")
+            # A login profile can print; only what is between the marks counts.
+            if "HATCFG<" in out:
+                d = out.rsplit("HATCFG<", 1)[1].split(">", 1)[0]
+        except (OSError, subprocess.SubprocessError):
+            d = None
+    return os.path.expanduser(d) if d else None
+
+
+CFG_DIR = claude_config_dir()
+CRED = os.path.join(CFG_DIR or os.path.join(HOME, ".claude"), ".credentials.json")
+# With CLAUDE_CONFIG_DIR set, Claude Code keeps its account file in there too.
+CONF = os.path.join(CFG_DIR, ".claude.json") if CFG_DIR else os.path.join(HOME, ".claude.json")
+
+
+def shown(path):
+    """A path as status shows it: under the home directory, as ~."""
+    if path == HOME or path.startswith(HOME + os.sep):
+        return "~" + path[len(HOME):]
+    return path
 
 
 def die(msg):
@@ -2841,7 +2877,7 @@ def status():
     out = {"host": os.uname().nodename, "user": os.environ.get("USER", ""),
            "kind": "none", "email": None, "organizationName": None,
            "expiresAt": None, "expiresInSeconds": None, "expired": None,
-           "hasRefreshToken": None}
+           "hasRefreshToken": None, "path": shown(CRED)}
     raw = read_text(CRED)
     if raw is None:
         print(json.dumps(out))
@@ -15398,6 +15434,16 @@ creds_hats_holding() {
         | .key] | join(", ")'
 }
 
+# creds_env <hat>: a remote sh prefix that gives hat-creds the hat's
+# claude_config_dir (#367), when its config records one. hat-creds also asks
+# the login shell, but a value in the config wins: it is what the user said.
+creds_env() {
+    local d
+    d=$(cfg --arg l "$1" '.hats[$l].claude_config_dir // empty' 2>/dev/null) || d=""
+    [[ -n "$d" ]] || return 0
+    printf 'CLAUDE_CONFIG_DIR=%s; export CLAUDE_CONFIG_DIR; ' "$(sq "$d")"
+}
+
 # creds_push_to <slot> <email> <org> <hat>: the export is asked for by slot,
 # because an email held in two organizations would be ambiguous to cswap.
 creds_push_to() {
@@ -15409,7 +15455,7 @@ creds_push_to() {
     # pipe: it is never written to disk on either side.
     if out=$("$CSWAP_BIN" export - --account "$slot" \
              | ssh "${SSH_OPTS[@]}" -o ConnectTimeout=15 "$host" \
-                   "$(posix_sh 'python3 "$HOME/.local/bin/hat-creds" install')" 2>&1); then
+                   "$(posix_sh "$(creds_env "$hat")"'python3 "$HOME/.local/bin/hat-creds" install')" 2>&1); then
         echo "    ${out##*$'\n'}"
         set_hat_credential "$hat" "$email" "$org"
         return 0
@@ -15429,7 +15475,7 @@ creds_probe_hat() {
     local out errf rc=0
     errf=$(mktemp "${TMPDIR:-/tmp}/hatter-creds.XXXXXX")
     out=$(ssh -n "${SSH_OPTS[@]}" -o BatchMode=yes -o ConnectTimeout=8 "$(hat_ssh "$1")" \
-        "$(posix_sh 'python3 "$HOME/.local/bin/hat-creds" status; echo @@codex; python3 "$HOME/.local/bin/hat-creds" status --agent codex 2>/dev/null')" 2>"$errf") || rc=$?
+        "$(posix_sh "$(creds_env "$1")"'python3 "$HOME/.local/bin/hat-creds" status; echo @@codex; python3 "$HOME/.local/bin/hat-creds" status --agent codex 2>/dev/null')" 2>"$errf") || rc=$?
     if [[ "$rc" == 255 ]]; then
         printf '@@unreachable %s\n' "$(ssh_why "$(cat "$errf")")"
     else
@@ -15739,7 +15785,7 @@ creds_status_one() {
     fi
     errf=$(mktemp "${TMPDIR:-/tmp}/hatter-creds.XXXXXX")
     out=$(wall_cap "$CREDS_CAP" ssh -n "${SSH_OPTS[@]}" -o BatchMode=yes -o ConnectTimeout=8 "$dest" \
-        "$(posix_sh 'python3 "$HOME/.local/bin/hat-creds" status; echo @@codex; python3 "$HOME/.local/bin/hat-creds" status --agent codex 2>/dev/null')" \
+        "$(posix_sh "$(creds_env "$hat")"'python3 "$HOME/.local/bin/hat-creds" status; echo @@codex; python3 "$HOME/.local/bin/hat-creds" status --agent codex 2>/dev/null')" \
         2>"$errf") || rc=$?
     local err; err=$(cat "$errf"); rm -f "$errf"
     if [[ "$rc" == 255 || "$rc" == 142 ]]; then
@@ -15758,6 +15804,7 @@ creds_status_one() {
         | {name: $n, ssh: $d, reachable: true, why: null,
            claude: (if ($c | type) != "object" then {state: "no_answer", email: null, expires_in: null}
                     else ($c | common) + {organization: ($c.organizationName // null),
+                         path: ($c.path // null),
                          # "unknown": the file is JSON but holds no Claude login
                          # (only MCP sign-ins, say), which is no login at all.
                          state: (if $c.kind == "none" or $c.kind == "unknown" then "none"
@@ -15967,16 +16014,18 @@ cmd_creds() {
                     continue
                 fi
                 printf '  %-11s %s\n' "$hat" "$(printf '%s' "$js" | jq -r '
-                    if .kind == "none" then "no credential installed"
-                    elif .kind == "unknown" then "no Claude login in ~/.claude/.credentials.json"
-                    elif .kind == "unreadable" then "~/.claude/.credentials.json could not be read"
+                    if .kind == "none" then "no credential installed\(if .path then " in \(.path)" else "" end)"
+                    elif .kind == "unknown" then "no Claude login in \(.path // "~/.claude/.credentials.json")"
+                    elif .kind == "unreadable" then "\(.path // "~/.claude/.credentials.json") could not be read"
                     elif .kind == "api_key" then "API key installed"
                     elif .expired == true and (.hasRefreshToken | not) then
                         "\(.email // "?") - dead, push it again"
                     elif .expired == true then
                         "\(.email // "?")  stale, refreshes itself on next run"
                     else "\(.email // "?")  token ok for \(((.expiresInSeconds // 0) / 60) | floor)m"
-                    end')"
+                    end
+                    + (if (.path // "~/.claude/.credentials.json") != "~/.claude/.credentials.json"
+                          and (.kind == "api_key" or .kind == "oauth") then "  (\(.path))" else "" end)')"
                 if [[ -z "$cjs" ]]; then
                     printf '  %-11s %s\n' "" "codex: hat-creds predates Codex - run: hatter provision $hat"
                 else
@@ -15998,7 +16047,7 @@ cmd_creds() {
             hat_exists "$hat" || die "unknown hat: $hat"
             case "$which" in claude|codex|all) ;; *) die "clear what? claude, codex or all" ;; esac
             if [[ "$which" != codex ]]; then
-                remote_sh "$(hat_ssh "$hat")" 'python3 "$HOME/.local/bin/hat-creds" clear' || true
+                remote_sh "$(hat_ssh "$hat")" "$(creds_env "$hat")"'python3 "$HOME/.local/bin/hat-creds" clear' || true
                 jq_write --arg l "$hat" 'del(.hats[$l].credential, .hats[$l].credential_org, .hats[$l].credential_pushed_at)'
                 info "Cleared the Claude login on '$hat'"
             fi
@@ -16260,7 +16309,7 @@ edit_fetch_hat() {
     : > "$f"; : > "$f.cred"; : > "$f.codex"; rm -f "$f.down"
     # A server that cannot be reached is not one with no tmux: keep why (#185).
     ssh -n "${SSH_OPTS[@]}" -o BatchMode=yes -o ConnectTimeout=8 "$host" \
-        "$(posix_sh "tmux list-sessions -F '#{session_name}	#{session_windows}	#{session_attached}' 2>/dev/null; printf '@@@\n'; python3 \"\$HOME/.local/bin/hat-creds\" status 2>/dev/null || true; printf '@@codex\n'; python3 \"\$HOME/.local/bin/hat-creds\" status --agent codex 2>/dev/null || true")" \
+        "$(posix_sh "tmux list-sessions -F '#{session_name}	#{session_windows}	#{session_attached}' 2>/dev/null; printf '@@@\n'; $(creds_env "$hat")python3 \"\$HOME/.local/bin/hat-creds\" status 2>/dev/null || true; printf '@@codex\n'; python3 \"\$HOME/.local/bin/hat-creds\" status --agent codex 2>/dev/null || true")" \
         > "$f.raw" 2>"$f.err" || {
         [[ $? != 255 ]] || ssh_fail_code "$(cat "$f.err")" > "$f.down"
         : > "$f.raw"; }
@@ -17596,6 +17645,11 @@ lands 0600 on the server.
   is read from its auth.json, because one email can sign in to a personal plan
   and to a team workspace. A Codex login lands in the hat's ~/.codex (or its
   $CODEX_HOME).
+  A Claude login lands in the hat's ~/.claude/.credentials.json, or in
+  $CLAUDE_CONFIG_DIR when the hat's account sets it (the account's login
+  shell is asked, since ssh does not load the profile). A hat can also say
+  where, in the config: "hats": {"dev": {"claude_config_dir": "~/claude"}}.
+  `creds status` names the file it read when it is not the usual one.
 
   list                   Logins (lettered) and the hats each one is on
   list --json            The same, as JSON for programs (docs/creds-json.md)

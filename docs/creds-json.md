@@ -98,6 +98,7 @@ hat. Naming a disabled hat is an error.
 | `email` | string or null | Who the hat's copy is |
 | `expires_in` | number or null | Seconds until the access token expires; negative once it has |
 | `organization` | string or null | Claude only: the organisation's name |
+| `path` | string or null | Claude only: the credentials file the hat's hat-creds read, with the home directory as `~`. It is in `$CLAUDE_CONFIG_DIR` when the hat's account sets that, or the hat's `claude_config_dir` in the config. Null from a hat-creds that predates it |
 
 | `state` | Meaning |
 |---|---|
