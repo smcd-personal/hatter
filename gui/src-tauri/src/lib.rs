@@ -309,8 +309,10 @@ fn watch_panels(app: AppHandle) {
     let mut w = panels::Watch::default();
     let mut dir: Option<PathBuf> = None;
     // An event named before the page listens would be marked shown and
-    // never drawn: give the page a tick to load first.
-    std::thread::sleep(panels::TICK);
+    // never drawn: wait until the page says it listens (panels_ready).
+    while !PAGE_LISTENS.load(std::sync::atomic::Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
     loop {
         let mtime = dir.as_deref().and_then(panels::dir_mtime);
         let locked = w.wants(mtime) && panels::screen_locked();
@@ -500,6 +502,15 @@ async fn history(filters: serde_json::Map<String, Value>) -> Result<Value, Strin
     .map_err(|e| format!("the history task failed: {e}"))?
 }
 
+/// Set once the main page listens for the "panels" event.
+static PAGE_LISTENS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The page listens for the "panels" event now, so the watch may name events.
+#[tauri::command]
+fn panels_ready() {
+    PAGE_LISTENS.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// The events waiting for a panel, for the page.
 #[tauri::command]
 async fn panels() -> Result<Value, String> {
@@ -684,6 +695,7 @@ pub fn run() {
             health,
             history,
             panels,
+            panels_ready,
             plan_action,
             run_action
         ])

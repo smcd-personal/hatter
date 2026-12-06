@@ -101,6 +101,7 @@
       return Object.assign({}, F.history, { rows });
     },
     panels: () => F.panels,
+    panels_ready: () => null,
     get_settings: () => ({ settings: Object.assign({}, settings), problem: null }),
     set_settings: args => { recorded.push(["set_settings", args]); return args.settings; },
     goto: args => { recorded.push(["goto", args]); return null; },

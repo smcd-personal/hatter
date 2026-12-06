@@ -906,6 +906,9 @@ expect "  and the app is asked to open, by its bundle id, with no notification" 
     "opened: $(cat "$d/opened" 2>/dev/null)
 notes: $(cat "$d/notes")"
 expect "  while the one reattached gets no panel" "$(! panel_for "$d" dev-web >/dev/null && echo y)" "$out"
+expect "  written aside and moved into place, so no half-written file is left" \
+    "$([[ -z "$(ls -A "$d/config/hatter/autosave/panels" | grep '\.tmp$' || true)" ]] && echo y)" \
+    "$(ls -A "$d/config/hatter/autosave/panels")"
 expect "  and the directory keeps itself out of a config repo" \
     "$(grep -qx '\*' "$d/config/hatter/autosave/panels/.gitignore" 2>/dev/null && echo y)" ""
 

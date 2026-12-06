@@ -137,5 +137,18 @@ rc=0; out=$(run down HATTER_WATCH_DRY=1 -- panel reattach "$A") || rc=$?
 expect "a server that does not answer: nothing done, the event stays" \
     "$([[ "$rc" != 0 && -f "$(dir_of down)/$A.json" ]] && grep -q "did not answer" <<<"$out" && ! grep -q "^reattach" <<<"$out" && echo y)" "$out"
 
+# Two choices at once: the second waits for the lock, and by then the first
+# has closed the event, so it does nothing.
+setup race
+mkdir "$work/race/config/hatter/.lock"
+( rc=0; run race HATTER_WATCH_DRY=1 -- panel reattach "$A" > "$work/race/out" || rc=$?; echo "$rc" > "$work/race/rc" ) &
+sleep 2
+rm -f "$(dir_of race)/$A.json"
+rmdir "$work/race/config/hatter/.lock"
+wait
+out=$(cat "$work/race/out")
+expect "a choice that waited for the lock finds its event closed, and does nothing" \
+    "$(rc=$(cat "$work/race/rc"); [[ -n "$rc" && "$rc" != 0 ]] && grep -q "closed meanwhile" <<<"$out" && ! grep -q "^reattach" <<<"$out" && echo y)" "$out"
+
 [[ "$fails" == 0 ]] || { echo "$fails failed"; exit 1; }
 echo "all passed"

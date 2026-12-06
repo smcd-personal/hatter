@@ -15074,9 +15074,14 @@ panel_open() {
             panel_rm "$old"
         fi
     done < <(panel_ids)
-    jq -nc --arg id "$1" --arg h "$2" --arg w "$3" --argjson at "$(date +%s)" \
-        '{id: $id, kind: "closed", hat: $h, workspace: $w, at: $at, person: false}' \
-        > "$dir/$1.json" 2>/dev/null || panel_rm "$1"
+    # Written aside, then moved into place: `panel list` drops a file it
+    # cannot read, and must never see one half written.
+    if jq -nc --arg id "$1" --arg h "$2" --arg w "$3" --argjson at "$(date +%s)" \
+            '{id: $id, kind: "closed", hat: $h, workspace: $w, at: $at, person: false}' \
+            > "$dir/.$1.tmp" 2>/dev/null; then
+        mv -f "$dir/.$1.tmp" "$dir/$1.json" 2>/dev/null || true
+    fi
+    rm -f -- "${AUTOSAVE_DIR:?}/panels/.${1:?}.tmp"
     return 0
 }
 
@@ -15142,6 +15147,8 @@ cmd_panel() {
                 die "'$ws' has ended on $host since it closed, so there is nothing to bring back"
             fi
             hatter_lock 20 || die "another hatter is writing the config - try again in a moment"
+            # Another choice may have closed it while this waited for the lock.
+            [[ -f "$f" ]] || die "event $id was closed meanwhile; nothing done"
             group=$(session_group "$ws" "$hat" 2>/dev/null) || group=""
             # As the watcher reattaches: the same command, its errors kept.
             local errf="$AUTOSAVE_DIR/.panel-err" err rc=0

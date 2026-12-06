@@ -47,7 +47,7 @@ window.HatterPanels = (function () {
   let events = new Map();   // id -> event, from the last panel list
   const queue = [];         // ids waiting for the dialog
   let current = null;       // the id the dialog shows
-  let done = null;          // what a choice did, shown until the dialog closes
+  let done = null;          // {id, r}: what a choice on event id did, shown until the dialog closes
 
   async function list() {
     const doc = await invoke("panels");
@@ -150,8 +150,8 @@ window.HatterPanels = (function () {
 
   function drawChoices(box, ev, running) {
     box.replaceChildren();
-    if (done) {
-      const r = done;
+    if (done && done.id === ev.id) {
+      const r = done.r;
       const ok = r.code === 0;
       box.append(pill(ok ? ["✓", "done", "work"] : ["!", "failed (" + r.code + ")", "attn"]));
       box.append(el("code", "panel-cmd", r.command));
@@ -173,20 +173,31 @@ window.HatterPanels = (function () {
     choose(running ? "Leave closed" : "Done", "panel.dismiss", "button");
   }
 
+  // A choice's result belongs to its event. One that comes back after its
+  // panel was closed is not drawn on the next: a failure reopens its own.
   async function run(ev, action, box) {
     box.querySelectorAll("button").forEach(b => { b.disabled = true; });
+    let r;
     try {
-      done = await invoke("run_action", { action, args: { event: ev.id } });
+      r = await invoke("run_action", { action, args: { event: ev.id } });
     } catch (e) {
-      done = { command: action, code: -1, stdout: "", stderr: String(e) };
+      r = { command: action, code: -1, stdout: "", stderr: String(e) };
     }
-    if (current === ev.id) drawChoices(box, ev, true);
+    if (current === ev.id) {
+      done = { id: ev.id, r };
+      drawChoices(box, ev, true);
+    } else if (r.code !== 0) {
+      late.set(ev.id, r);
+      open(ev.id);
+    }
   }
+  const late = new Map();   // id -> a failed result that came back after its panel closed
 
   async function next() {
     if (current !== null || !queue.length) return;
     current = queue.shift();
-    done = null;
+    done = late.has(current) ? { id: current, r: late.get(current) } : null;
+    late.delete(current);
     if (dialog.showModal && !dialog.open) dialog.showModal();
     try {
       await list();
@@ -218,7 +229,13 @@ window.HatterPanels = (function () {
     next();
   }
 
-  if (T.event) T.event.listen("panels", e => (e.payload || []).forEach(open));
+  // Only once the page listens may the app name events, or one named
+  // before would be marked shown and never drawn.
+  if (T.event) {
+    Promise.resolve(T.event.listen("panels", e => (e.payload || []).forEach(open)))
+      .then(() => invoke("panels_ready"))
+      .catch(() => {});
+  }
 
   // The ids of the events still open, for the Health tab's links.
   async function ids() {

@@ -39,7 +39,7 @@ async function load(answers = {}) {
   dialog.showModal = () => { dialog.open = true; };
   dialog.close = () => { if (!dialog.open) return; dialog.open = false; if (dialog.listeners.close) dialog.listeners.close(); };
   let onPanels = null;
-  const base = { panels: LIST, state: STATE, history: HIST,
+  const base = { panels: LIST, state: STATE, history: HIST, panels_ready: null,
     run_action: a => ({ command: "hatter " + a.action.replace(".", " ") + " " + a.args.event, code: 0, stdout: "", stderr: "" }) };
   const all = Object.assign(base, answers);
   const ctx = {
@@ -180,6 +180,42 @@ test("a hat that did not answer says why the session's state is not known", asyn
   const t = await load({ state: off });
   await t.fire([A]);
   assert(t.text().includes("ssh to the server timed out, so what the session has done since is not known"), t.text());
+});
+
+test("a result that comes back after its panel closed is not drawn on the next event", async () => {
+  let finish;
+  const t = await load({ run_action: () => new Promise(r => { finish = r; }) });
+  await t.fire([A, B]);
+  await t.press("Reattach");
+  t.dialog.close();                       // Escape while A's reattach runs
+  // A's answer lands while B is still being drawn.
+  finish({ command: "hatter panel reattach " + A, code: 0, stdout: "", stderr: "" });
+  await t.settle();
+  assert(t.text().includes("webapp-api"), "B is shown: " + t.text());
+  assert.deepStrictEqual(t.buttons().map(b => b.textContent), ["Done"], "B keeps its own choice: " + t.text());
+  assert(!t.text().includes("hatter panel reattach"), t.text());
+});
+
+test("a failure that comes back after its panel closed reopens that panel with it", async () => {
+  let finish;
+  const t = await load({ run_action: () => new Promise(r => { finish = r; }) });
+  await t.fire([A]);
+  await t.press("Reattach");
+  t.dialog.close();
+  await t.settle();
+  assert(!t.dialog.open);
+  finish({ command: "hatter panel reattach " + A, code: 1, stdout: "", stderr: "hatter: boom" });
+  await t.settle();
+  assert(t.dialog.open, "reopened");
+  const s = t.text();
+  assert(s.includes("webapp-docs") && s.includes("failed (1)") && s.includes("boom"), s);
+});
+
+test("the page tells the app it listens, only after the listener is in place", async () => {
+  const t = await load();
+  await t.settle();
+  assert(t.listening());
+  assert.strictEqual(t.calls.filter(c => c[0] === "panels_ready").length, 1);
 });
 
 test("ids() lists the events still open, for the Health tab's links", async () => {
