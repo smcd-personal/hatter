@@ -14864,7 +14864,7 @@ cmd_history() {
         --argjson kinds "$(jq -n --arg v "$kinds" 'if $v == "" then null else ($v | split(",") | map(select(. != ""))) end')" \
         "$HISTORY_JQ") || die "could not read the history in $AUTOSAVE_DIR"
     if [[ "$json" == 1 ]]; then
-        printf '%s\n' "$rows"
+        jq --argjson g "$(date +%s)" '{schema: 1, generated: $g, rows: .}' <<<"$rows"
         return 0
     fi
     if [[ "$(jq 'length' <<<"$rows")" == 0 ]]; then
@@ -18249,7 +18249,9 @@ hatter history [--json] [--hat <hat>] [--workspace <ws>] [--tab <tab>]
 
 What the watcher and the autosave timer did, and the cmux events the watcher
 was sent, as one list, newest first. Without --json it is a table of the last
-50 rows; with --json, a JSON array of every row that matches.
+50 rows; with --json, every row that matches, as {"schema": 1, "generated":
+<epoch>, "rows": [...]}. The schema number goes up only when a field is
+removed or changes meaning.
 
   --hat <hat>        rows for this hat
   --workspace <ws>   rows for this workspace (its name, or cmux's id for it)

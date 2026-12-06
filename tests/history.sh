@@ -23,7 +23,16 @@ cat > "$cfgdir/config.json" <<'EOF'
             "db": {"hat": "ops", "sessions": {"ops-db": {}}}}}
 EOF
 
-h() { "$root/bin/hatter" "$@"; }
+h() {
+    # --json prints {schema, generated, rows}; the checks below read the rows.
+    if [ "${1:-}" = history ] && [[ " $* " == *" --json "* ]]; then
+        "$root/bin/hatter" "$@" | jq -e '.schema == 1 and (.generated | type) == "number" and (.rows | type) == "array"' >/dev/null \
+            || { echo "FAIL: not a schema 1 document: $*" >&2; exit 1; }
+        "$root/bin/hatter" "$@" | jq '.rows'
+    else
+        "$root/bin/hatter" "$@"
+    fi
+}
 
 # The journal, as the watcher writes it: a frame names its workspace by id,
 # and only some carry its title.
