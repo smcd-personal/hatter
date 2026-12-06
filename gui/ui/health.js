@@ -191,7 +191,16 @@ window.HatterHealth = (function () {
     const o = el("td");
     o.append(outcome(r));
     tr.append(o);
-    tr.append(el("td", "what", r.reason || ""));
+    const what = el("td", "what", r.reason || "");
+    // A close still waiting for a decision opens its event panel (#213).
+    if (openIds.has(r.id) && window.HatterPanels) {
+      const b = el("button", "button panel-link", "Decide…");
+      b.type = "button";
+      b.setAttribute("aria-label", "Decide what to do about " + (r.workspace || "this close"));
+      b.addEventListener("click", () => window.HatterPanels.open(r.id));
+      what.append(" ", b);
+    }
+    tr.append(what);
     return tr;
   }
 
@@ -264,14 +273,26 @@ window.HatterHealth = (function () {
     render();
   }
 
+  // The ids of the events still waiting for a panel's choice. A list that
+  // fails to read links nothing: the rows still show.
+  let openIds = new Set();
+  async function readOpen() {
+    try {
+      return window.HatterPanels ? await window.HatterPanels.ids() : new Set();
+    } catch (e) {
+      return new Set();
+    }
+  }
+
   let asked = 0;
   async function readRows() {
     const mine = ++asked;
     listing = true;
     render();
     try {
-      const doc = await invoke("history", { filters: args() });
+      const [doc, open] = await Promise.all([invoke("history", { filters: args() }), readOpen()]);
       if (mine !== asked) return;      // a newer filter has asked since
+      openIds = open;
       more = doc.rows.length > LIMIT;
       rows = doc.rows.slice(0, LIMIT);
       rowsMsg = "";

@@ -164,6 +164,58 @@ Problem ids: `timer.missing`, `timer.stale`, `watcher.missing`,
 `watcher.stopped`, `sync.failed`, `backup.failed`. `schema` goes up only when
 a field is removed or changes meaning.
 
+## Event panels
+
+![An event panel: a workspace cmux closed while its session still runs](gui-panel.png)
+
+A few events need a decision, not only a notification. The app shows each
+as a panel over the window, with what happened, what is known about it,
+and the choices. Each choice is one hatter command, shown with its result.
+
+The first is a workspace cmux closed by itself while its tmux session still
+runs, and that did not come back. The watcher reattaches such a workspace at
+once (no one was at the window: it was not the workspace shown, or no cmux
+window had the keyboard). It earns a panel only when that did not happen:
+the watcher had already brought it back in the last half hour, or every try
+to reattach it failed. A workspace closed by hand stays a notification, as
+does every close when `"prefs": {"panels": "off"}`. The panel shows the
+workspace, its hat and when it closed; whether anyone was at the window;
+what its tmux session has done since (its tabs, and each agent's state and
+last prompt, from the tree); and that workspace's hatter history of the last
+day. Its choices are **Reattach** (`hatter panel reattach <id>`, as the
+watcher would) and **Leave closed** (`hatter panel dismiss <id>`). When the
+session has ended since, only **Done** is offered.
+
+How the event reaches the app:
+
+- The watcher writes it to `autosave/panels/<id>.json` (the id is its close's
+  run record, so the history row and the panel are the same event) and asks
+  macOS to open the app in the background (`open -g -b`, by bundle id;
+  `"prefs": {"app_id": "..."}` names another). Only when that fails is the
+  notification posted instead.
+- The running app looks at that directory every 3 seconds, which costs one
+  `stat`, and reads `hatter panel list --json` when it changes, and once at
+  start for events kept while it was not running.
+- A new event is shown once the screen is unlocked: the window comes
+  forward and the panel opens. Each event is shown once per run of the app.
+  Events wait their turn, oldest first.
+- Closing a panel without a choice leaves its event open, for 7 days. The
+  Health tab's history links each open event's row (**Decide…**) back to
+  its panel, and `hatter panel list` lists them.
+
+### `panel list --json`
+
+```json
+{ "schema": 1, "generated": 1767268800, "dir": "<config dir>/autosave/panels",
+  "panels": [ { "id": "watch-1767267000-4242-1234-1", "kind": "closed", "hat": "dev",
+                "workspace": "webapp-docs", "at": 1767267000, "person": false } ] }
+```
+
+Newest first. `at` is epoch seconds. `person` is whether someone at the
+window made it happen (always false for `closed`). `kind` names the event;
+a new kind is a new kind of panel. `schema` goes up only when a field is
+removed or changes meaning.
+
 ## Actions
 
 ![Snoozing a tab: the wake time, and the command it will run](gui-actions.png)
@@ -206,6 +258,8 @@ refused, and hatter is not run. A test checks this table against the list.
 | `creds.push` | `hatter creds push <sel> <hat>` | |
 | `creds.clear` | `hatter creds clear <hat> <agent>` | yes |
 | `sync` | `hatter sync` | |
+| `panel.reattach` | `hatter panel reattach <event>` | |
+| `panel.dismiss` | `hatter panel dismiss <event>` | |
 
 `<tab>` is the tab's index in its workspace; a hibernated tab, which has
 none, is woken by its name. `[name]` may be left out. Restore works on a whole hat (hatter
@@ -268,7 +322,7 @@ settings and under the filters. Saving from the app writes a good file again.
 `tools/gui-shot --out DIR` draws the page with headless Chrome (or Edge, or
 Chromium; `--browser PATH` picks one) and writes a light and a dark PNG of each
 of these to `DIR`: hats closed, hats open, a filter on, the Credentials tab,
-the Health tab, a workspace's history, the settings dialog, the Settings window, a tab's actions and one action's
+the Health tab, a workspace's history, an open event's history, an event panel, the settings dialog, the Settings window, a tab's actions and one action's
 form. `--only NAME` takes just some,
 `--scheme light` or `dark` just one look. No window opens and focus never
 moves, so it can run while someone works at the machine.
@@ -277,6 +331,7 @@ It needs no app: `gui/shot/stub.js` stands in for it, answering each command
 from the example fixtures in `gui/src-tauri/tests/fixtures`, and the URL picks
 what to show (`?open=all`, `?filters=needs`, `?view=creds`, `?view=health`,
 `?history=dev/webapp-api` for a row's history link,
+`?panel=<id>` for an open event's panel,
 `?dialog=settings`, `?more=auth%20refactor&choose=Snooze…` for the ⋯ of
 the thing named and one of its choices, `?mac=1`). An action's command is
 drawn from the Actions table below, as the app would show it. The clock stands at the fixtures' time, the

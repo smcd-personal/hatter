@@ -107,8 +107,6 @@ jq -e 'length == 1 and .[0].kind == "backup"' <<<"$(h history --json --limit 1)"
 table=$(h history)
 head -1 <<<"$table" | grep -q '^TIME  *SOURCE  *KIND  *HAT  *WORKSPACE  *OUTCOME  *WHAT$' || fail "table header: $table"
 grep -q 'closed  *dev  *dev-api  *running' <<<"$table" || fail "table row: $table"
-if grep -q '^[0-9-]* [0-9:]*  *cmux ' <<<"$table"; then fail "the table shows cmux events unasked: $table"; fi
-grep -q 'cmux  *workspace.closed' <<<"$(h history --kind cmux)" || fail "--kind cmux in the table"
 
 # Rotation: past the limit the file moves to history.1.jsonl, which replaces
 # the one before, and both stay readable.

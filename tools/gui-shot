@@ -36,6 +36,8 @@ SHOTS = {
     "creds": ("index.html", "view=creds", 900, 640),
     "health": ("index.html", "view=health", 900, 640),
     "health-workspace": ("index.html", "open=all&history=dev/webapp-api", 900, 640),
+    "panel": ("index.html", "open=all&panel=watch-1767267000-4242-1234-1", 900, 700),
+    "health-event": ("index.html", "open=all&history=dev/webapp-docs", 900, 640),
     "settings-dialog": ("index.html", "dialog=settings", 900, 640),
     "settings-window": ("settings.html", "", 560, 600),
     "actions": ("index.html", "open=all&more=auth%20refactor", 900, 640),
@@ -87,7 +89,7 @@ def build_page(dest):
     fixtures = {}
     for key, name in (("state", "state.json"), ("creds", "creds-list.json"),
                       ("creds_status", "creds-status.json"), ("health", "health.json"),
-                      ("history", "history.json")):
+                      ("history", "history.json"), ("panels", "panels.json")):
         with open(os.path.join(FIXTURES, name), encoding="utf-8") as f:
             fixtures[key] = json.load(f)
     fixtures["actions"] = action_table()

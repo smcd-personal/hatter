@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "generated": 1767268800,
+  "dir": "/tmp/hatter-example/autosave/panels",
+  "panels": [
+    {
+      "id": "watch-1767267000-4242-1234-1",
+      "kind": "closed",
+      "hat": "dev",
+      "workspace": "webapp-docs",
+      "at": 1767267000,
+      "person": false
+    }
+  ]
+}

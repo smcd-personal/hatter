@@ -17,6 +17,7 @@ const fixtures = {
   creds_status: JSON.parse(read("../src-tauri/tests/fixtures/creds-status.json")),
   health: JSON.parse(read("../src-tauri/tests/fixtures/health.json")),
   history: JSON.parse(read("../src-tauri/tests/fixtures/history.json")),
+  panels: JSON.parse(read("../src-tauri/tests/fixtures/panels.json")),
   actions: actionTable(),
 };
 
@@ -76,7 +77,7 @@ async function page(search, before = () => {}) {
   // Note each refused command, then pass the refusal on as the app would.
   const invoke = window.__TAURI__.core.invoke;
   window.__TAURI__.core.invoke = (cmd, args) => invoke(cmd, args).catch(e => { rejected.push(cmd); throw e; });
-  for (const f of ["creds.js", "health.js", "actions.js", "app.js"]) vm.runInContext(read("../ui/" + f), ctx);
+  for (const f of ["creds.js", "health.js", "panels.js", "actions.js", "app.js"]) vm.runInContext(read("../ui/" + f), ctx);
   const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r)); };
   await settle();
   before(document);

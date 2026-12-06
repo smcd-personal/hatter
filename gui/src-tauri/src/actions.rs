@@ -50,6 +50,8 @@ pub const ACTIONS: &[Action] = &[
     a("creds.push", "creds push {sel} {hat}", None, 120),
     a("creds.clear", "creds clear {hat} {agent}", Some("hat agent"), 120),
     a("sync", "sync", None, 300),
+    a("panel.reattach", "panel reattach {event}", None, 180),
+    a("panel.dismiss", "panel dismiss {event}", None, 30),
 ];
 
 pub fn find(name: &str) -> Option<&'static Action> {
@@ -62,6 +64,16 @@ fn plain(v: &str) -> bool {
     !v.is_empty() && v.len() <= 256 && !v.starts_with('-') && !v.chars().any(char::is_control)
 }
 
+/// An event's id, as hatter makes it: a source, then four numbers, by `-`.
+fn event_id(v: &str) -> bool {
+    let parts: Vec<&str> = v.split('-').collect();
+    v.len() <= 80
+        && parts.len() == 5
+        && !parts[0].is_empty()
+        && parts[0].bytes().all(|b| b.is_ascii_lowercase())
+        && parts[1..].iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Whether `v` is a good value for the hole `hole`. Names, groups, tabs and
 /// times are free text to hatter, which checks them itself; the rest have a
 /// shape.
@@ -72,6 +84,7 @@ fn valid(hole: &str, v: &str) -> Result<(), String> {
         "agent" => matches!(v, "claude" | "codex" | "all"),
         "when" => plain(v) && v.len() <= 64,
         "hat" | "session" | "group" | "name" | "tab" | "sel" => plain(v),
+        "event" => event_id(v),
         _ => return Err(format!("the action has an unknown hole {{{hole}}}")),
     };
     if ok {
@@ -174,6 +187,16 @@ mod tests {
 
     fn args(v: Value) -> Map<String, Value> {
         v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn an_event_id_has_hatters_shape() {
+        for ok in ["watch-1767268800-4242-1234-1", "panel-1-2-3-4"] {
+            assert!(event_id(ok), "{ok}");
+        }
+        for bad in ["", "watch", "-1-2-3-4", "Watch-1-2-3-4", "watch-1-2-3", "watch-1-2-3-4-5", "watch-1-2-x-4", "watch-1-2--4", "../x-1-2-3-4"] {
+            assert!(!event_id(bad), "{bad}");
+        }
     }
 
     #[test]
