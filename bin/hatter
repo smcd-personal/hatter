@@ -10787,7 +10787,8 @@ next_go() {
             ( cmux_json tree --all </dev/null > "$dir/tree" 2>/dev/null || rm -f "$dir/tree" ) &
             pids=("$!")
             while IFS=$'\t' read -r k h w d; do
-                ssh_dest_ok "$d" || continue
+                # The "fresh" line, and a row with no destination, map nothing.
+                [[ -n "$h" && -n "$d" ]] && ssh_dest_ok "$d" || continue
                 ( cmux_pane_map "$d" "$w" </dev/null > "$dir/m.$k" || rm -f "$dir/m.$k" ) &
                 pids+=("$!")
             done < "$keys"
@@ -10808,7 +10809,7 @@ next_go() {
             if (.queue | length) == 0 then ["empty", empty_why]
             else .here.session_id as $me | .queue[0]
                  | ["go", .hat, .workspace, .window_id, "\(where) (\(.status), \(left) left, \(.step))", ($me // "")] end
-            | map(gsub("[\t\n]"; " ")) | join("\t")' <<<"$doc")
+            | map(. // "" | tostring | gsub("[\t\n]"; " ")) | join("\t")' <<<"$doc")
         IFS=$'\t' read -r kind hat ws wid where sid <<<"$pick"
         if [[ "$kind" != go ]]; then
             next_clean "$dir"
@@ -10839,7 +10840,13 @@ next_go() {
     focus_on_purpose "${origin:--}"
     cmux_change focus-panel --panel "$surface" >/dev/null 2>&1 </dev/null \
         || die "cmux would not put $where in front"
-    [[ -z "$origin" ]] || printf '%s\n' "$origin" > "$QUEUE_DIR/$QUEUE_BACK_FILE_NAME"
+    # A move from somewhere unknown leaves nothing to go back to: an older
+    # record would send back to where an earlier next left from.
+    if [[ -n "$origin" ]]; then
+        printf '%s\n' "$origin" > "$QUEUE_DIR/$QUEUE_BACK_FILE_NAME"
+    else
+        rm -f "$QUEUE_DIR/$QUEUE_BACK_FILE_NAME"
+    fi
     [[ -z "$sid" ]] || queue_mark_passed "$sid"
     echo "Next: $where"
 }

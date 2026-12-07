@@ -582,9 +582,14 @@ fn apply_theme(app: &AppHandle, s: &Settings) {
 
 /// The settings, and a problem reading the file if there was one.
 #[tauri::command]
-fn get_settings(prefs: tauri::State<'_, Prefs>) -> Value {
+fn get_settings(app: AppHandle, prefs: tauri::State<'_, Prefs>) -> Value {
     let s = prefs.now.lock().expect("settings lock").clone();
     let problem = prefs.problem.lock().expect("settings lock").clone();
+    let keys = app.state::<Keys>().problem.lock().expect("keys lock").clone();
+    let problem = match (problem, keys) {
+        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+        (a, b) => a.or(b),
+    };
     json!({ "settings": s.to_json(), "problem": problem })
 }
 
@@ -594,13 +599,13 @@ struct Keys {
     bound: Mutex<Vec<(Shortcut, &'static str)>>,
     /// A key's run is under way: another press waits for none, it is dropped.
     busy: AtomicBool,
+    /// Why a key in the settings is not in force, if one isn't.
+    problem: Mutex<Option<String>>,
 }
 
-/// Put the settings' keys in force in place of the ones before. A key
-/// another program holds is refused, and then the keys before are put back,
-/// so the settings never name a key that is not in force.
-fn bind_keys(app: &AppHandle, s: &Settings) -> Result<(), String> {
-    let mut want: Vec<(Shortcut, &'static str)> = Vec::new();
+/// The keys a settings object asks for, as (key, action).
+fn wanted_keys(s: &Settings) -> Result<Vec<(Shortcut, &'static str)>, String> {
+    let mut want = Vec::new();
     for (action, key) in &s.keys {
         let Some(&(name, _)) = settings::KEY_ACTIONS.iter().find(|(a, _)| a == action) else {
             continue;
@@ -609,22 +614,39 @@ fn bind_keys(app: &AppHandle, s: &Settings) -> Result<(), String> {
             want.push((sc, name));
         }
     }
+    Ok(want)
+}
+
+/// Are the settings' keys the ones in force?
+fn keys_in_force(app: &AppHandle, s: &Settings) -> bool {
+    match wanted_keys(s) {
+        Ok(want) => *app.state::<Keys>().bound.lock().expect("keys lock") == want,
+        Err(_) => false,
+    }
+}
+
+/// Put the settings' keys in force in place of the ones before. A key
+/// another program holds is refused, and then the keys before are put back,
+/// so the settings never name a key that is not in force. No lock is held
+/// while the plugin runs: it may wait on the main thread, where a key's
+/// handler takes the lock.
+fn bind_keys(app: &AppHandle, s: &Settings) -> Result<(), String> {
+    let want = wanted_keys(s)?;
     let gs = app.global_shortcut();
     let keys = app.state::<Keys>();
-    let mut bound = keys.bound.lock().expect("keys lock");
-    let old: Vec<Shortcut> = bound.iter().map(|(k, _)| *k).collect();
-    let _ = gs.unregister_multiple(old.clone());
+    let old: Vec<(Shortcut, &'static str)> = keys.bound.lock().expect("keys lock").clone();
+    let _ = gs.unregister_multiple(old.iter().map(|(k, _)| *k).collect::<Vec<_>>());
     for (i, (sc, name)) in want.iter().enumerate() {
         if let Err(e) = gs.register(*sc) {
             let _ = gs.unregister_multiple(want[..i].iter().map(|(k, _)| *k).collect::<Vec<_>>());
-            for k in &old {
-                let _ = gs.register(*k);
-            }
-            return Err(format!("could not use {} for {name}: {e}. Another app may hold it.", s.keys.iter()
-                .find(|(a, _)| a == name).map_or("", |(_, k)| k.as_str())));
+            let back: Vec<_> = old.iter().filter(|(k, _)| gs.register(*k).is_ok()).cloned().collect();
+            *keys.bound.lock().expect("keys lock") = back;
+            let key = s.keys.iter().find(|(a, _)| a == name).map_or("", |(_, k)| k.as_str());
+            return Err(format!("could not use {key} for {name}: {e}. Another app may hold it."));
         }
     }
-    *bound = want;
+    *keys.bound.lock().expect("keys lock") = want;
+    *keys.problem.lock().expect("keys lock") = None;
     Ok(())
 }
 
@@ -657,6 +679,14 @@ fn on_key(app: &AppHandle, sc: &Shortcut) {
     }
     let app = app.clone();
     std::thread::spawn(move || {
+        // Let go of busy however the run ends, a panic included.
+        struct Done(AppHandle);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                self.0.state::<Keys>().busy.store(false, Ordering::SeqCst);
+            }
+        }
+        let _done = Done(app.clone());
         let r = locate().and_then(|(bin, path)| run_hatter(&bin, &path, args, KEY_TIMEOUT));
         let said = key_said(&r);
         if let Err(e) = &r {
@@ -665,7 +695,6 @@ fn on_key(app: &AppHandle, sc: &Shortcut) {
         if let Some(tray) = app.tray_by_id("main") {
             let _ = tray.set_tooltip(Some(if said.is_empty() { "hatter".to_string() } else { format!("hatter: {said}") }));
         }
-        app.state::<Keys>().busy.store(false, Ordering::SeqCst);
     });
 }
 
@@ -676,6 +705,12 @@ fn set_settings(app: AppHandle, prefs: tauri::State<'_, Prefs>, settings: Value)
     let before = prefs.now.lock().expect("settings lock").clone();
     if s.keys != before.keys {
         bind_keys(&app, &s)?;
+    } else if !keys_in_force(&app, &s) {
+        // Unchanged, but not in force (taken at start, say): try again. A
+        // key still taken does not stop the rest of the change.
+        if let Err(e) = bind_keys(&app, &s) {
+            *app.state::<Keys>().problem.lock().expect("keys lock") = Some(e);
+        }
     }
     if let Err(e) = settings::save(&prefs.file, &s) {
         if s.keys != before.keys {
@@ -847,8 +882,7 @@ pub fn run() {
                 let now = prefs.now.lock().expect("settings lock").clone();
                 if let Err(e) = bind_keys(app.handle(), &now) {
                     eprintln!("hatter keys: {e}");
-                    let mut p = prefs.problem.lock().expect("settings lock");
-                    *p = Some(match p.take() { Some(old) => format!("{old}; {e}"), None => e });
+                    *app.state::<Keys>().problem.lock().expect("keys lock") = Some(e);
                 }
             }
             let handle = app.handle().clone();
@@ -1095,6 +1129,15 @@ mod tests {
         for bad in ["", "m", "2", "2w", "2026-1-2", "2026-01-02T10:05", "2026-01-02 10", "today"] {
             assert!(!valid_since(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_wanted_keys_skip_one_turned_off() {
+        let s = settings::parse(&json!({"keys": {"next": "Ctrl+Shift+F9", "back": ""}})).unwrap();
+        let want = wanted_keys(&s).unwrap();
+        assert_eq!(want.len(), 1);
+        assert_eq!(want[0].1, "next");
+        assert_eq!(want[0].0, "Ctrl+Shift+F9".parse::<Shortcut>().unwrap());
     }
 
     #[test]

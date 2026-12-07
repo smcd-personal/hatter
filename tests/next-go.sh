@@ -96,6 +96,9 @@ expect "next: records where it left from" "$(is "$(cat "$q/back")" "WIN1|WS1|P1|
 expect "next: marks the session it left as passed" "$(is "$(awk '{print $1}' "$q/passed")" "s2")"
 expect "next: the tree and the maps were asked for, nothing else" \
     "$(is "$(grep -c -v -E '^(tree|rpc remote.tmux.pane_surfaces|focus-panel)' "$calls")" "0")"
+expect "next: one map for each queued workspace, none for anything else" \
+    "$(is "$(grep '^rpc ' "$calls" | jq -Rr 'sub("^rpc remote.tmux.pane_surfaces "; "") | fromjson | "\(.host) \(.session)"' | sort | tr '\n' ',')" \
+          "u@h1.example.com w1,u@h1.example.com w2,")"
 
 : > "$calls"; cp "$q/passed" "$work/passed.before"
 out=$(cmd_back)
@@ -115,6 +118,29 @@ printf 'WIN1|WS1|P1|SF-GONE\n' > "$q/back"; : > "$calls"; fail_panels="SF-GONE"
 cmd_back >/dev/null
 expect "back: a closed tab falls back to its workspace" \
     "$(is "$(moves)" "focus-panel --panel SF-GONE;select-workspace --workspace WS1 --window WIN1;focus-window --window WIN1;")"
+
+# Where the user is cannot be told: the move is made, and an older record
+# is not left to send back to the wrong place.
+fresh warm; reset
+printf 'OLD|OLD|OLD|OLD\n' > "$q/back"
+saved_tree="$fixture_tree"
+fixture_tree=$(jq -c '.windows[].active = false' <<<"$fixture_tree")
+cmd_next >/dev/null 2>&1
+fixture_tree="$saved_tree"
+expect "focus unknown: still goes" "$(is "$(moves)" "focus-panel --panel SF-ONE;")"
+expect "focus unknown: no older record kept for back" "$(is "$([[ -e "$q/back" ]] && echo kept || echo gone)" "gone")"
+expect "focus unknown: nothing marked passed" "$(is "$([[ -e "$q/passed" ]] && echo written || echo none)" "none")"
+
+# A head with no tmux window id: no tab to match, read again, then said so.
+fresh warm; reset
+jq -c '.entries |= map(if .session_id == "s1" then .window_id = null else . end)' "$q/snapshot.json" > "$work/s" \
+    && mv "$work/s" "$q/snapshot.json"
+cmd_state() { jq -c '.hats[].groups[].workspaces[].tabs |= map(if .agent.session_id == "s1" then .window_id = null else . end)' "$work/state.json"; }
+out=$(cmd_next 2>&1); rc=$?
+cmd_state() { cat "$work/state.json"; }
+expect "a head with no window id: no error, no move" "$(is "$rc|$(moves)" "0|")"
+expect "a head with no window id: says cmux does not show it" \
+    "$(is "$(tail -n 1 <<<"$out")" "cmux does not show that tab. Open its workspace with: hatter new w1 --focus")"
 
 # --- empty queue -------------------------------------------------------------
 fresh cold cold cold; reset
