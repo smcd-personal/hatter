@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use serde_json::{json, Value};
@@ -15,6 +16,7 @@ use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, Theme, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 pub mod actions;
 pub mod panels;
@@ -32,6 +34,10 @@ const STATE_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// How long going to a tab may take: one ssh to the hat, then cmux.
 const GOTO_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a key's hatter run may take. Next goes to the queue it already
+/// has, but a queue too old to go by is read again first, over ssh.
+const KEY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The most of hatter's stderr shown to the page.
 const STDERR_MAX: usize = 400;
@@ -576,17 +582,142 @@ fn apply_theme(app: &AppHandle, s: &Settings) {
 
 /// The settings, and a problem reading the file if there was one.
 #[tauri::command]
-fn get_settings(prefs: tauri::State<'_, Prefs>) -> Value {
+fn get_settings(app: AppHandle, prefs: tauri::State<'_, Prefs>) -> Value {
     let s = prefs.now.lock().expect("settings lock").clone();
     let problem = prefs.problem.lock().expect("settings lock").clone();
+    let keys = app.state::<Keys>().problem.lock().expect("keys lock").clone();
+    let problem = match (problem, keys) {
+        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+        (a, b) => a.or(b),
+    };
     json!({ "settings": s.to_json(), "problem": problem })
+}
+
+/// The system-wide keys in force: each key with the action it runs.
+#[derive(Default)]
+struct Keys {
+    bound: Mutex<Vec<(Shortcut, &'static str)>>,
+    /// A key's run is under way: another press waits for none, it is dropped.
+    busy: AtomicBool,
+    /// Why a key in the settings is not in force, if one isn't.
+    problem: Mutex<Option<String>>,
+}
+
+/// The keys a settings object asks for, as (key, action).
+fn wanted_keys(s: &Settings) -> Result<Vec<(Shortcut, &'static str)>, String> {
+    let mut want = Vec::new();
+    for (action, key) in &s.keys {
+        let Some(&(name, _)) = settings::KEY_ACTIONS.iter().find(|(a, _)| a == action) else {
+            continue;
+        };
+        if let Some(sc) = settings::parse_key(key)? {
+            want.push((sc, name));
+        }
+    }
+    Ok(want)
+}
+
+/// Are the settings' keys the ones in force?
+fn keys_in_force(app: &AppHandle, s: &Settings) -> bool {
+    match wanted_keys(s) {
+        Ok(want) => *app.state::<Keys>().bound.lock().expect("keys lock") == want,
+        Err(_) => false,
+    }
+}
+
+/// Put the settings' keys in force in place of the ones before. A key
+/// another program holds is refused, and then the keys before are put back,
+/// so the settings never name a key that is not in force. No lock is held
+/// while the plugin runs: it may wait on the main thread, where a key's
+/// handler takes the lock.
+fn bind_keys(app: &AppHandle, s: &Settings) -> Result<(), String> {
+    let want = wanted_keys(s)?;
+    let gs = app.global_shortcut();
+    let keys = app.state::<Keys>();
+    let old: Vec<(Shortcut, &'static str)> = keys.bound.lock().expect("keys lock").clone();
+    let _ = gs.unregister_multiple(old.iter().map(|(k, _)| *k).collect::<Vec<_>>());
+    for (i, (sc, name)) in want.iter().enumerate() {
+        if let Err(e) = gs.register(*sc) {
+            let _ = gs.unregister_multiple(want[..i].iter().map(|(k, _)| *k).collect::<Vec<_>>());
+            let back: Vec<_> = old.iter().filter(|(k, _)| gs.register(*k).is_ok()).cloned().collect();
+            *keys.bound.lock().expect("keys lock") = back;
+            let key = s.keys.iter().find(|(a, _)| a == name).map_or("", |(_, k)| k.as_str());
+            return Err(format!("could not use {key} for {name}: {e}. Another app may hold it."));
+        }
+    }
+    *keys.bound.lock().expect("keys lock") = want;
+    *keys.problem.lock().expect("keys lock") = None;
+    Ok(())
+}
+
+/// The arguments a key's action runs, from the fixed list.
+pub fn key_args(action: &str) -> Option<&'static [&'static str]> {
+    settings::KEY_ACTIONS.iter().find(|(a, _)| *a == action).map(|(_, args)| *args)
+}
+
+/// What a key's run said, in a line: the first line of its output, or why it
+/// failed.
+pub fn key_said(r: &Result<Vec<u8>, String>) -> String {
+    match r {
+        Ok(out) => String::from_utf8_lossy(out).lines().next().unwrap_or("").trim().to_string(),
+        Err(e) => e.lines().next().unwrap_or("").to_string(),
+    }
+}
+
+/// A key was pressed: run its hatter command off the main thread. What it
+/// said goes in the menu bar icon's tooltip; the app never comes forward,
+/// since a key moves focus to a tab, not to hatter.
+fn on_key(app: &AppHandle, sc: &Shortcut) {
+    let keys = app.state::<Keys>();
+    let Some(action) = keys.bound.lock().expect("keys lock").iter().find(|(k, _)| k == sc).map(|(_, a)| *a)
+    else {
+        return;
+    };
+    let Some(args) = key_args(action) else { return };
+    if keys.busy.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        // Let go of busy however the run ends, a panic included.
+        struct Done(AppHandle);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                self.0.state::<Keys>().busy.store(false, Ordering::SeqCst);
+            }
+        }
+        let _done = Done(app.clone());
+        let r = locate().and_then(|(bin, path)| run_hatter(&bin, &path, args, KEY_TIMEOUT));
+        let said = key_said(&r);
+        if let Err(e) = &r {
+            eprintln!("hatter {action}: {e}");
+        }
+        if let Some(tray) = app.tray_by_id("main") {
+            let _ = tray.set_tooltip(Some(if said.is_empty() { "hatter".to_string() } else { format!("hatter: {said}") }));
+        }
+    });
 }
 
 /// Check, keep and apply a whole settings object, then tell every window.
 #[tauri::command]
 fn set_settings(app: AppHandle, prefs: tauri::State<'_, Prefs>, settings: Value) -> Result<Value, String> {
     let s = settings::parse(&settings)?;
-    settings::save(&prefs.file, &s)?;
+    let before = prefs.now.lock().expect("settings lock").clone();
+    if s.keys != before.keys {
+        bind_keys(&app, &s)?;
+    } else if !keys_in_force(&app, &s) {
+        // Unchanged, but not in force (taken at start, say): try again. A
+        // key still taken does not stop the rest of the change.
+        if let Err(e) = bind_keys(&app, &s) {
+            *app.state::<Keys>().problem.lock().expect("keys lock") = Some(e);
+        }
+    }
+    if let Err(e) = settings::save(&prefs.file, &s) {
+        if s.keys != before.keys {
+            let _ = bind_keys(&app, &before);
+        }
+        return Err(e);
+    }
     *prefs.now.lock().expect("settings lock") = s.clone();
     // The file now holds good settings, so its old problem is gone.
     *prefs.problem.lock().expect("settings lock") = None;
@@ -609,7 +740,7 @@ fn open_settings_window(app: &AppHandle) {
         let theme = theme_of(&app.state::<Prefs>().now.lock().expect("settings lock"));
         let _ = WebviewWindowBuilder::new(&app, "settings", WebviewUrl::App("settings.html".into()))
             .title("Settings")
-            .inner_size(560.0, 600.0)
+            .inner_size(560.0, 720.0)
             .resizable(false)
             .minimizable(false)
             .maximizable(false)
@@ -685,6 +816,16 @@ fn app_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 
 pub fn run() {
     tauri::Builder::default()
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, sc, event| {
+                    if event.state() == ShortcutState::Pressed {
+                        on_key(app, sc);
+                    }
+                })
+                .build(),
+        )
+        .manage(Keys::default())
         .invoke_handler(tauri::generate_handler![
             state,
             goto,
@@ -734,6 +875,15 @@ pub fn run() {
             }
             if let Some(w) = app.get_webview_window("main") {
                 w.show()?;
+            }
+            // The keys, after the shot mode return: a screenshot run binds none.
+            {
+                let prefs = app.state::<Prefs>();
+                let now = prefs.now.lock().expect("settings lock").clone();
+                if let Err(e) = bind_keys(app.handle(), &now) {
+                    eprintln!("hatter keys: {e}");
+                    *app.state::<Keys>().problem.lock().expect("keys lock") = Some(e);
+                }
             }
             let handle = app.handle().clone();
             std::thread::spawn(move || watch_panels(handle));
@@ -979,6 +1129,38 @@ mod tests {
         for bad in ["", "m", "2", "2w", "2026-1-2", "2026-01-02T10:05", "2026-01-02 10", "today"] {
             assert!(!valid_since(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_wanted_keys_skip_one_turned_off() {
+        let s = settings::parse(&json!({"keys": {"next": "Ctrl+Shift+F9", "back": ""}})).unwrap();
+        let want = wanted_keys(&s).unwrap();
+        assert_eq!(want.len(), 1);
+        assert_eq!(want[0].1, "next");
+        assert_eq!(want[0].0, "Ctrl+Shift+F9".parse::<Shortcut>().unwrap());
+    }
+
+    #[test]
+    fn a_key_runs_only_its_fixed_command() {
+        assert_eq!(key_args("next"), Some(&["next"][..]));
+        assert_eq!(key_args("back"), Some(&["back"][..]));
+        assert_eq!(key_args("rm"), None, "an action not in the list runs nothing");
+    }
+
+    #[test]
+    fn a_key_says_its_first_line_or_why_it_failed() {
+        assert_eq!(key_said(&Ok(b"Next: h / w / t (waiting, 9m left, calm)\n".to_vec())),
+                   "Next: h / w / t (waiting, 9m left, calm)");
+        assert_eq!(key_said(&Ok(Vec::new())), "");
+        assert_eq!(key_said(&Err("hatter next exited with 1: boom\nmore".into())),
+                   "hatter next exited with 1: boom");
+    }
+
+    #[test]
+    fn next_runs_hatter_next() {
+        let (bin, path) = fake_hatter("keynext", "printf '%s\\n' \"$*\"");
+        let out = run_hatter(&bin, &path, key_args("next").unwrap(), Duration::from_secs(10)).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out).trim(), "next");
     }
 
     #[test]

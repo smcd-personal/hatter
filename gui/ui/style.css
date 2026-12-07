@@ -230,6 +230,10 @@ dialog::backdrop { background: rgba(10, 12, 16, 0.35); }
 .choices.grid { grid-template-columns: repeat(3, max-content); gap: 4px var(--sp-4); }
 .choice { display: flex; align-items: center; gap: 6px; }
 .choice input { margin: 0; accent-color: var(--accent); }
+.choices.keys { grid-template-columns: max-content 13em; align-items: center; gap: 6px var(--sp-3); }
+.choices.keys .choice { display: contents; }
+.choice.key input { font: inherit; padding: 4px 8px; border: 1px solid var(--line-2); border-radius: var(--r-sm);
+  background: var(--surface); color: var(--fg); width: 100%; box-sizing: border-box; }
 select { padding: 3px 6px; border: 1px solid var(--line-2); border-radius: var(--r-sm); background: var(--surface); }
 .settings-msg { margin: var(--sp-3) 0 0; min-height: 1.4em; color: var(--muted); font-size: var(--fs-sm); }
 

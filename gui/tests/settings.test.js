@@ -9,7 +9,8 @@ const { makeDocument } = require("./fakedom");
 
 const src = fs.readFileSync(path.join(__dirname, "../ui/settings.js"), "utf8");
 const DEFAULTS = { refresh_seconds: 5, theme: "system", sort: "activity", expand: "auto",
-                   filters: [], close_to_tray: true };
+                   filters: [], close_to_tray: true,
+                   keys: { next: "Ctrl+Alt+Cmd+N", back: "Ctrl+Alt+Cmd+B" } };
 
 // set_settings answers with what `reply` returns for the object sent: the
 // settings back, or a thrown refusal.
@@ -92,6 +93,24 @@ test("a change made in the other window shows here", async () => {
   t.events.settings({ payload: Object.assign({}, DEFAULTS, { sort: "name", close_to_tray: false }) });
   assert.ok(t.radio("sort", "name").checked && !t.radio("sort", "activity").checked);
   assert.ok(!t.inputs().find(i => i.type === "checkbox" && !i.value).checked);
+});
+
+test("the keys are shown, sent whole, and put back when refused", async () => {
+  let refuse = false;
+  const t = await load(s => { if (refuse) throw new Error("could not use Ctrl+F1 for next"); return s; });
+  const key = a => t.inputs().find(i => i.name === "key-" + a);
+  assert.strictEqual(key("next").value, "Ctrl+Alt+Cmd+N");
+  assert.strictEqual(key("back").value, "Ctrl+Alt+Cmd+B");
+  key("back").value = "  ";
+  key("back").listeners.change();
+  await t.settle();
+  assert.deepStrictEqual(t.sent()[0].keys, { next: "Ctrl+Alt+Cmd+N", back: "" }, "empty is off, trimmed");
+  refuse = true;
+  key("next").value = "Ctrl+F1";
+  key("next").listeners.change();
+  await t.settle();
+  assert.strictEqual(key("next").value, "Ctrl+Alt+Cmd+N", "the key in force is shown again");
+  assert.match(t.msg.textContent, /^Not saved: could not use Ctrl\+F1/);
 });
 
 test("a settings file that could not be used is reported", async () => {

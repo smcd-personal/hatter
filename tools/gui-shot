@@ -39,7 +39,7 @@ SHOTS = {
     "panel": ("index.html", "open=all&panel=watch-1767267000-4242-1234-1", 900, 700),
     "health-event": ("index.html", "open=all&history=dev/webapp-docs", 900, 640),
     "settings-dialog": ("index.html", "dialog=settings", 900, 640),
-    "settings-window": ("settings.html", "", 560, 600),
+    "settings-window": ("settings.html", "", 560, 720),
     "actions": ("index.html", "open=all&more=auth%20refactor", 900, 640),
     "action-form": ("index.html", "open=all&more=auth%20refactor&choose=Snooze%E2%80%A6", 900, 640),
 }

@@ -10534,76 +10534,55 @@ queue_refresh() {
     return 0
 }
 
-# queue_here: where the user is, as {session_id, hat, group, workspace}, from
-# what cmux has focused, matched against the snapshot's entries; null when
-# cmux cannot say or the focused tab is not one of hatter's.
-queue_here() {
-    local snap="$1" f wid ws pane sf tree facts
-    have_cmux || { echo null; return 0; }
-    f=$(focus_now) || { echo null; return 0; }
-    IFS="|" read -r wid ws pane sf <<<"$f"
-    tree=$(cmux_json tree --all </dev/null 2>/dev/null) || { echo null; return 0; }
-    facts=$(jq -c --arg ws "$(upper "$ws")" --arg sf "$(upper "$sf")" '
-        first(.windows[]?.workspaces[]? | select((.id | ascii_upcase) == $ws)
-              | {workspace: (.title // ""),
-                 tab: (first(.panes[]?.surfaces[]? | select((.id | ascii_upcase) == $sf) | .title // "") // null)})
-        // null' <<<"$tree" 2>/dev/null) || facts=null
-    [[ -n "$facts" && "$facts" != null ]] || { echo null; return 0; }
-    # A workspace name two hats share says nothing, and a tab name two tabs
-    # share names no session: no guess is made either way.
-    jq -c --argjson f "$facts" '
-        [.entries[]? | select(.workspace == $f.workspace)] as $in
-        | ($in | map(.hat) | unique) as $hats
-        | if ($hats | length) != 1 then null
-          else [$in[] | select($f.tab != null and .tab == $f.tab)] as $t
-               | {session_id: (if ($t | length) == 1 then $t[0].session_id else null end), hat: $hats[0],
-                  group: ($in[0].group), workspace: $f.workspace} end' < "$snap" 2>/dev/null || echo null
+# queue_where_in <snapshot> <tree>: two lines from one `tree --all` answer.
+# First, what cmux has focused, as "<window>|<workspace>|<pane>|<surface>":
+# the active window, its selected workspace, its focused pane and that pane's
+# selected tab, the same four identify reports; empty when the tree does not
+# say. Second, where the user is, as {session_id, hat, group, workspace},
+# that tab matched against the snapshot's entries; null when the tree does
+# not say or the tab is not one of hatter's. One jq: next runs on a key.
+queue_where_in() {
+    jq -r --slurpfile snap "$1" '
+        (first(.windows[]? | select(.active == true) | . as $w
+               | .workspaces[]? | select(.selected == true) | . as $ws
+               | .panes[]? | select(.focused == true) | . as $p
+               | .surfaces[]? | select(.selected_in_pane == true)
+               | {w: $w.id, ws: $ws, p: $p.id, sf: .}) // null) as $f
+        | (if $f == null then "" else [$f.w, $f.ws.id, $f.p, $f.sf.id] | map(. // "") | join("|") end),
+          (if $f == null then null
+           else {workspace: ($f.ws.title // ""), tab: ($f.sf.title // null)} as $t
+           # A workspace name two hats share says nothing, and a tab name
+           # two tabs share names no session: no guess is made either way.
+           | [($snap[0].entries // [])[] | select(.workspace == $t.workspace)] as $in
+           | ($in | map(.hat) | unique) as $hats
+           | if ($hats | length) != 1 then null
+             else [$in[] | select($t.tab != null and .tab == $t.tab)] as $m
+                  | {session_id: (if ($m | length) == 1 then $m[0].session_id else null end), hat: $hats[0],
+                     group: ($in[0].group), workspace: $t.workspace} end
+           end | tojson)' <<<"$2" 2>/dev/null || printf '\nnull\n'
 }
 
-cmd_next() {
-    local mode="" refresh=0 here="" now age visit quiet passed snap
-    while [[ $# -gt 0 ]]; do
-        case "$1" in
-            --list) mode=list; shift ;;
-            --json) mode=json; shift ;;
-            --refresh) refresh=1; shift ;;
-            --here) [[ -n "${2:-}" ]] || die "--here needs a session id"
-                    here=$(jq -nc --arg s "$2" '{session_id: $s}'); shift 2 ;;
-            -h|--help) usage_cmd next; return 0 ;;
-            *) die "unknown argument: $1  (try: hatter help next)" ;;
-        esac
-    done
-    [[ -n "$mode" ]] || die "hatter next --list shows the queue (--json for programs).
-  Going to the head of the queue is not built yet."
+# queue_here_in <snapshot> <tree>: the second of those.
+queue_here_in() {
+    local w
+    w=$(queue_where_in "$1" "$2" | sed -n 2p)
+    printf '%s\n' "${w:-null}"
+}
 
-    snap="$QUEUE_DIR/snapshot.json"
-    if [[ "$refresh" == 1 ]]; then
-        queue_refresh block
-    else
-        now=$(date +%s)
-        age=$(( now - $(lock_mtime "$snap") ))
-        # In the background, so this read never waits on a server.
-        if [[ ! -s "$snap" ]] || (( age > QUEUE_REFRESH_AFTER )); then
-            ( queue_refresh </dev/null >/dev/null 2>&1 & ) || true
-        fi
-    fi
-    now=$(date +%s)
-    [[ -s "$snap" ]] && jq -e . "$snap" >/dev/null 2>&1 || snap=/dev/null
+# queue_here <snapshot>: the same, asking cmux for its tree. One call.
+queue_here() {
+    local tree
+    have_cmux || { echo null; return 0; }
+    tree=$(cmux_json tree --all </dev/null 2>/dev/null) || { echo null; return 0; }
+    queue_here_in "$1" "$tree"
+}
 
-    visit=$(cat "$QUEUE_DIR/visit-seconds" 2>/dev/null || true)
-    [[ "$visit" =~ ^[0-9]{1,6}$ ]] && visit=$((10#$visit)) && (( visit >= 30 )) || visit=180
-    quiet=true; [[ "$(cfg '.prefs.short_cache_quiet // "on"' 2>/dev/null)" != off ]] || quiet=false
-    passed=$(awk 'NF == 2 && $2 ~ /^[0-9]+$/ { printf "%s{\"session_id\":\"%s\",\"at\":%s}", (n++ ? "," : ""), $1, $2 }
-                  BEGIN { printf "[" } END { print "]" }' "$QUEUE_DIR/passed" 2>/dev/null) || passed='[]'
-    jq -e 'type == "array"' <<<"$passed" >/dev/null 2>&1 || passed='[]'
-    if [[ -z "$here" ]]; then
-        if [[ "$snap" == /dev/null ]]; then here=null; else here=$(queue_here "$snap"); fi
-    fi
-    [[ -n "$here" ]] || here=null
-
-    jq -nr --slurpfile snap "$snap" --argjson now "$now" --argjson here "$here" --argjson passed "$passed" \
+# queue_doc <snapshot> <here>: the queue document (docs/next-json.md) at
+# $now, from the caller's $visit, $quiet and $passed.
+queue_doc() {
+    jq -nc --slurpfile snap "$1" --argjson now "$now" --argjson here "$2" --argjson passed "$passed" \
         --argjson visit "$visit" --argjson quiet "$quiet" --argjson stale "$QUEUE_STALE" \
-        --argjson schema "$QUEUE_SCHEMA" --argjson keep "$QUEUE_LOST_KEEP" --arg mode "$mode" \
+        --argjson schema "$QUEUE_SCHEMA" --argjson keep "$QUEUE_LOST_KEEP" \
         "$PS_JQ_LIB$QUEUE_JQ"'
         ($snap[0] // null) as $s
         | ($s.fetched // null) as $f
@@ -10628,20 +10607,277 @@ cmd_next() {
            # this copy may have had a request since it was read.
            lost: [($s.lost // [])[] | select($old | not) | select(.lost_at > $now - $keep)
                   | pick + {left: null, slack: null, step: "lost"}],
-           short: [$p.short[] | pick]}
-        | if $mode == "json" then . else
-            def where: [.hat, .group, .workspace, .tab] | map(select(. != null and . != "")) | join(" / ");
-            def left: if .left == null then "-" else (.left | dur) end;
-            (if .fetched == null then "No queue yet: reading the hats in the background. Try again in a moment."
-             elif .stale then "The queue is stale (read \(.age | dur) ago), so no session is offered. Refreshing in the background."
-             elif (.queue | length) == 0 then "Nothing to attend to: no warm session is waiting on you."
-             else "\(.queue | length) to attend to, most urgent first (a visit counts \(.visit | dur); read \(.age | dur) ago):" end),
-            (.queue[] | "  \(.position). \(.step | ascii_upcase)  \(where)  \(.status), \(left) left, go within \(.slack | if . < 0 then "0s" else dur end), loses \(if .loss == "context" then "context" else "\((.recache_tokens // .ctx) | tok) of cache" end)  (\(.why))"),
-            (if .overload then "Not every deadline can be met. Give up:", (.give_up[] | "  \(where)  \(left) left  (\(.why))") else empty end),
-            (if (.lost | length) > 0 then "Lost:", (.lost[] | "  \(where): \(.why)") else empty end),
-            (if (.short | length) > 0 then "On a 5 minute cache, not queued:", (.short[] | "  \(where)  \(left) left") else empty end),
-            (if .current != null and .current.step != null then "This session: \(.current.step), \(.current | left) left" else empty end)
-          end'
+           short: [$p.short[] | pick]}'
+}
+
+# Shared by --list and the go-to lines: where an entry is, and its time left.
+QUEUE_SHOW_JQ='
+def where: [.hat, .group, .workspace, .tab] | map(select(. != null and . != "")) | join(" / ");
+def left: if .left == null then "-" else (.left | dur) end;
+def empty_why:
+    if .fetched == null then "No queue yet: reading the hats in the background. Try again in a moment."
+    elif .stale then "The queue is stale (read \(.age | dur) ago), so no session is offered. Refreshing in the background."
+    else "Nothing to attend to: no warm session is waiting on you." end;
+'
+
+# queue_inputs: the caller's $visit, $quiet and $passed, from QUEUE_DIR and
+# the config.
+queue_inputs() {
+    visit=$(cat "$QUEUE_DIR/visit-seconds" 2>/dev/null || true)
+    [[ "$visit" =~ ^[0-9]{1,6}$ ]] && visit=$((10#$visit)) && (( visit >= 30 )) || visit=180
+    quiet=true; [[ "$(cfg '.prefs.short_cache_quiet // "on"' 2>/dev/null)" != off ]] || quiet=false
+    passed=$(awk 'NF == 2 && $2 ~ /^[0-9]+$/ { printf "%s{\"session_id\":\"%s\",\"at\":%s}", (n++ ? "," : ""), $1, $2 }
+                  BEGIN { printf "[" } END { print "]" }' "$QUEUE_DIR/passed" 2>/dev/null) || passed='[]'
+    jq -e 'type == "array"' <<<"$passed" >/dev/null 2>&1 || passed='[]'
+}
+
+# queue_mark_passed <session id>: Next left this session for another. Its
+# older line goes, and lines over two days old with it: a request since
+# clears a mark anyway, so an old one says nothing.
+QUEUE_PASSED_KEEP=172800
+queue_mark_passed() {
+    local sid="$1" at tmp
+    [[ "$sid" =~ ^[A-Za-z0-9._-]+$ ]] || return 0
+    at=$(date +%s)
+    tmp="$QUEUE_DIR/.passed.$$"
+    awk -v s="$sid" -v old="$((at - QUEUE_PASSED_KEEP))" \
+        'NF == 2 && $1 != s && $2 ~ /^[0-9]+$/ && $2 + 0 > old' "$QUEUE_DIR/passed" > "$tmp" 2>/dev/null || true
+    printf '%s %s\n' "$sid" "$at" >> "$tmp"
+    mv -f "$tmp" "$QUEUE_DIR/passed"
+}
+
+cmd_next() {
+    local mode=go refresh=0 here="" now age visit quiet passed snap doc
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --list) mode=list; shift ;;
+            --json) mode=json; shift ;;
+            --refresh) refresh=1; shift ;;
+            --here) [[ -n "${2:-}" ]] || die "--here needs a session id"
+                    here=$(jq -nc --arg s "$2" '{session_id: $s}'); shift 2 ;;
+            -h|--help) usage_cmd next; return 0 ;;
+            *) die "unknown argument: $1  (try: hatter help next)" ;;
+        esac
+    done
+    if [[ "$mode" == go ]]; then
+        next_go "$refresh" "$here"
+        return
+    fi
+
+    snap="$QUEUE_DIR/snapshot.json"
+    if [[ "$refresh" == 1 ]]; then
+        queue_refresh block
+    else
+        now=$(date +%s)
+        age=$(( now - $(lock_mtime "$snap") ))
+        # In the background, so this read never waits on a server.
+        if [[ ! -s "$snap" ]] || (( age > QUEUE_REFRESH_AFTER )); then
+            ( queue_refresh </dev/null >/dev/null 2>&1 & ) || true
+        fi
+    fi
+    now=$(date +%s)
+    [[ -s "$snap" ]] && jq -e . "$snap" >/dev/null 2>&1 || snap=/dev/null
+    queue_inputs
+    if [[ -z "$here" ]]; then
+        if [[ "$snap" == /dev/null ]]; then here=null; else here=$(queue_here "$snap"); fi
+    fi
+    [[ -n "$here" ]] || here=null
+
+    doc=$(queue_doc "$snap" "$here") || die "could not work out the queue"
+    if [[ "$mode" == json ]]; then
+        printf '%s\n' "$doc"
+        return 0
+    fi
+    jq -r "$PS_JQ_LIB$QUEUE_SHOW_JQ"'
+        (if (.queue | length) == 0 or .stale or .fetched == null then empty_why
+         else "\(.queue | length) to attend to, most urgent first (a visit counts \(.visit | dur); read \(.age | dur) ago):" end),
+        (.queue[] | "  \(.position). \(.step | ascii_upcase)  \(where)  \(.status), \(left) left, go within \(.slack | if . < 0 then "0s" else dur end), loses \(if .loss == "context" then "context" else "\((.recache_tokens // .ctx) | tok) of cache" end)  (\(.why))"),
+        (if .overload then "Not every deadline can be met. Give up:", (.give_up[] | "  \(where)  \(left) left  (\(.why))") else empty end),
+        (if (.lost | length) > 0 then "Lost:", (.lost[] | "  \(where): \(.why)") else empty end),
+        (if (.short | length) > 0 then "On a 5 minute cache, not queued:", (.short[] | "  \(where)  \(left) left") else empty end),
+        (if .current != null and .current.step != null then "This session: \(.current.step), \(.current | left) left" else empty end)' <<<"$doc"
+}
+
+# ---------------------------------------------------------------- next, back
+# hatter next (#385): go to the head of the queue. hatter decides the target;
+# the client only puts a tab in front. cmux does it in one focus-panel call,
+# given the tab's surface id, which brings its window and workspace forward
+# too. A client that cannot (no cmux, or cmux not answering) gets the target
+# printed instead.
+#
+# Nothing waits on a server at a keypress. The queue is the snapshot the
+# autosave timer keeps; the surface ids come from cmux's own map of its
+# mirrors (remote.tmux.pane_surfaces), asked for every queued workspace at
+# once, alongside the one tree call that says where the user is. Only a
+# snapshot too old to offer anything, or a target cmux no longer shows, is
+# read again first, and then the pick is made afresh.
+#
+# Next records where it left from in QUEUE_DIR/back, for hatter back, and
+# marks the session it left as passed over. Back, and moving by hand, mark
+# nothing. hatter never moves focus on its own: only these two commands do.
+QUEUE_BACK_FILE_NAME=back
+
+# next_surface <maps dir> <keys file> <hat> <workspace> <tmux window id>:
+# the surface cmux shows that tmux window in, from the map fetched for it.
+next_surface() {
+    local dir="$1" keys="$2" k
+    k=$(awk -F '\t' -v h="$3" -v w="$4" '$2 == h && $3 == w { print $1; exit }' "$keys" 2>/dev/null)
+    [[ -n "$k" && -s "$dir/m.$k" ]] || return 0
+    jq -r --arg w "$5" 'first(.panes[]? | select(.window_id == $w) | .surface_id) // empty' "$dir/m.$k" 2>/dev/null || true
+}
+
+# focus_on_purpose <focus now, or ->: the move about to be made is the point
+# of the run, so nothing puts focus back on exit. Where focus is now is
+# recorded as already known ("-": not needed), so cmux_change does not spend
+# a call asking.
+focus_on_purpose() {
+    HATTER_FOCUS_KEEP=1
+    [[ -n "$HATTER_FOCUS_FILE" && ! -e "$HATTER_FOCUS_FILE" ]] || return 0
+    ( set -C; printf '%s\n' "$1" > "$HATTER_FOCUS_FILE" ) 2>/dev/null || true
+    return 0
+}
+
+# next_clean <dir>: remove next_go's scratch directory, file by file.
+next_clean() {
+    [[ -d "$1" ]] || return 0
+    rm -f "$1"/tree "$1"/keys "$1"/m.*
+    rmdir "$1" 2>/dev/null || true
+}
+
+next_go() {
+    local refresh="$1" given="$2" snap="$QUEUE_DIR/snapshot.json" now visit quiet passed
+    local tree="" here doc pick origin surface="" tries=0 reads=0 dir keys wi k h w d pids
+    local kind hat ws wid where sid
+    mkdir -p "$QUEUE_DIR" 2>/dev/null || die "cannot write $QUEUE_DIR"
+    queue_inputs
+    dir="$QUEUE_DIR/.go.$$"
+    while :; do
+        now=$(date +%s)
+        next_clean "$dir"; mkdir -p "$dir"
+        keys="$dir/keys"
+        # One jq: whether the snapshot can be gone by, and every workspace
+        # with a candidate in it, numbered, with its hat's ssh destination.
+        # Who is queued does not depend on where the user is, only the order
+        # does, so these are mapped while the tree is asked for.
+        # The first line is "fresh" when the snapshot can be gone by.
+        if [[ "$refresh" != 1 ]] && jq -r --argjson n "$now" --argjson s "$QUEUE_STALE" \
+                --slurpfile c "$CONFIG" "$PS_JQ_LIB$QUEUE_JQ"'
+                select(.fetched != null and $n - .fetched <= $s)
+                | "fresh",
+                  ([(.entries // []) | q_at($n)[] | select(q_candidate and .left > 0) | [.hat, .workspace]]
+                   | unique | to_entries[]
+                   | ($c[0].hats[.value[0]].ssh // null) as $d | select($d != null)
+                   | [.key, .value[0], .value[1], $d] | @tsv)' "$snap" > "$keys" 2>/dev/null \
+           && [[ "$(head -n 1 "$keys")" == fresh ]]; then
+            if (( now - $(lock_mtime "$snap") > QUEUE_REFRESH_AFTER )); then
+                ( queue_refresh </dev/null >/dev/null 2>&1 & ) || true
+            fi
+        elif (( reads++ < 2 )); then
+            [[ "$refresh" == 1 ]] || echo "Reading the hats first: the queue is too old to go by." >&2
+            queue_refresh block
+            refresh=0
+            continue
+        else
+            next_clean "$dir"
+            echo "Could not read the hats, and the queue is too old to go by: nothing to go to."
+            return 0
+        fi
+
+        if have_cmux; then
+            ( cmux_json tree --all </dev/null > "$dir/tree" 2>/dev/null || rm -f "$dir/tree" ) &
+            pids=("$!")
+            while IFS=$'\t' read -r k h w d; do
+                # The "fresh" line, and a row with no destination, map nothing.
+                [[ -n "$h" && -n "$d" ]] && ssh_dest_ok "$d" || continue
+                ( cmux_pane_map "$d" "$w" </dev/null > "$dir/m.$k" || rm -f "$dir/m.$k" ) &
+                pids+=("$!")
+            done < "$keys"
+            wait_all "${pids[@]}"
+            tree=$(cat "$dir/tree" 2>/dev/null || true)
+        fi
+
+        origin="" here="$given"
+        if [[ -n "$tree" ]]; then
+            wi=$(queue_where_in "$snap" "$tree")
+            origin=$(sed -n 1p <<<"$wi")
+            [[ -n "$here" ]] || here=$(sed -n 2p <<<"$wi")
+        fi
+        [[ -n "$here" ]] || here=null
+        doc=$(queue_doc "$snap" "$here") || { next_clean "$dir"; die "could not work out the queue"; }
+        # One jq for the pick: "empty" and why, or "go" and the head's place.
+        pick=$(jq -r "$PS_JQ_LIB$QUEUE_SHOW_JQ"'
+            if (.queue | length) == 0 then ["empty", empty_why]
+            else .here.session_id as $me | .queue[0]
+                 | ["go", .hat, .workspace, .window_id, "\(where) (\(.status), \(left) left, \(.step))", ($me // "")] end
+            | map(. // "" | tostring | gsub("[\t\n]"; " ")) | join("\t")' <<<"$doc")
+        IFS=$'\t' read -r kind hat ws wid where sid <<<"$pick"
+        if [[ "$kind" != go ]]; then
+            next_clean "$dir"
+            printf '%s\n' "$hat"
+            return 0
+        fi
+        if [[ -z "$tree" ]]; then
+            next_clean "$dir"
+            echo "Next: $where"
+            echo "This client cannot put a tab in front: go there by hand."
+            return 0
+        fi
+        surface=$(next_surface "$dir" "$keys" "$hat" "$ws" "$wid")
+        [[ -n "$surface" ]] && break
+        # cmux does not show it: the snapshot is behind. Read again and pick
+        # afresh, once.
+        if (( tries++ >= 1 )); then
+            next_clean "$dir"
+            echo "Next: $where"
+            echo "cmux does not show that tab. Open its workspace with: hatter new $ws --focus"
+            return 0
+        fi
+        echo "cmux does not show $where; reading the hats again." >&2
+        refresh=1
+    done
+
+    next_clean "$dir"
+    focus_on_purpose "${origin:--}"
+    cmux_change focus-panel --panel "$surface" >/dev/null 2>&1 </dev/null \
+        || die "cmux would not put $where in front"
+    # A move from somewhere unknown leaves nothing to go back to: an older
+    # record would send back to where an earlier next left from.
+    if [[ -n "$origin" ]]; then
+        printf '%s\n' "$origin" > "$QUEUE_DIR/$QUEUE_BACK_FILE_NAME"
+    else
+        rm -f "$QUEUE_DIR/$QUEUE_BACK_FILE_NAME"
+    fi
+    [[ -z "$sid" ]] || queue_mark_passed "$sid"
+    echo "Next: $where"
+}
+
+# hatter back: where the user was before the last next. Once: the record goes
+# when it is used. The tab first; a tab that has closed leaves its workspace,
+# and a workspace that has closed its window.
+cmd_back() {
+    local f="$QUEUE_DIR/$QUEUE_BACK_FILE_NAME" saved="" win ws pane sf
+    case "${1:-}" in
+        -h|--help) usage_cmd back; return 0 ;;
+        "") ;;
+        *) die "unknown argument: $1  (try: hatter help back)" ;;
+    esac
+    [[ -f "$f" && ! -L "$f" ]] && IFS= read -r saved < "$f" || true
+    IFS='|' read -r win ws pane sf <<<"$saved" || true
+    if [[ -z "$win" ]]; then
+        echo "Nothing to go back to: hatter next has not moved you since the last back."
+        return 0
+    fi
+    have_cmux || { echo "This client cannot put a tab in front."; return 0; }
+    focus_on_purpose -
+    if [[ -n "$sf" ]] && cmux_change focus-panel --panel "$sf" >/dev/null 2>&1 </dev/null; then :
+    elif [[ -n "$ws" ]] && cmux_change select-workspace --workspace "$ws" --window "$win" >/dev/null 2>&1 </dev/null; then
+        cmux_change focus-window --window "$win" >/dev/null 2>&1 </dev/null || true
+    elif cmux_change focus-window --window "$win" >/dev/null 2>&1 </dev/null; then :
+    else
+        die "cmux would not go back: the window it was in has closed"
+    fi
+    rm -f "$f"
+    echo "Back where you were."
 }
 # The Termux widget lists the scripts under ~/.shortcuts as home-screen buttons.
 # One per hat, which opens the workspace picker, and one per recorded
@@ -18444,7 +18680,8 @@ Commands:
   find <terms>...        Find the Claude session working on something, and go to it
   ps [<hat>|--all]       Every tab on a hat: agent status, model, context, idle, age
   state --json           Every hat, group, workspace and tab with its status, as JSON
-  next --list            The Claude sessions to attend to before their cache goes cold
+  next [--list]          Go to the Claude session to attend to next (--list: the queue)
+  back                   Go back to where you were before the last next
   history [--json]       What the watcher and autosave did, and cmux events, newest first
   panel [list|reattach|dismiss]  Events waiting in the desktop app, and their choices
   login [hat]            Log in to Cloudflare Access for hats whose ssh goes through it
@@ -19215,7 +19452,20 @@ For people: hatter list, hatter ps, or the rack.
 USAGE
     ;;
     next) cat <<'USAGE'
+hatter next [--refresh] [--here <session id>]
 hatter next --list | --json [--refresh] [--here <session id>]
+hatter back
+
+hatter next puts the session at the head of the queue in front: its window,
+workspace and tab in cmux. It marks the session you left as passed over, so
+the queue puts it behind the others while there is time. hatter back returns
+to where you were before the last next, once; back and moving by hand mark
+nothing. With nothing in the queue, next says so and stays put. hatter never
+moves you on its own: only these commands do. Without cmux, next prints
+where to go instead.
+
+Both are meant for a key. The hatter app binds them system-wide, so they work
+whichever app is in front; the keys are in its settings (docs/gui.md).
 
 The queue of Claude sessions to attend to before their prompt cache goes cold
 or Claude Code compacts them: warm sessions waiting on you (an approval, a
@@ -19233,11 +19483,14 @@ met, it names the sessions to give up so the rest can be reached.
 The queue is kept current in the background: the autosave timer reads the
 hats every minute (off with "prefs": {"next_queue": "off"}), and --list
 starts a read when its copy is getting old. It never waits on a server, so
-it can be a minute behind. A copy older than 3 minutes offers nothing.
+it can be a minute behind. A copy older than 3 minutes offers nothing:
+--list says so, and next reads the hats first. So does next when cmux no
+longer shows the tab it picked, and then it picks again.
 
 A session on a 5 minute cache is shown with its time left but never queued;
 "prefs": {"short_cache_quiet": "off"} queues it like the rest.
 
+  (none)         go to the head of the queue
   --list         the queue, for people
   --json         the queue as JSON, for programs (docs/next-json.md)
   --refresh      read the hats first and wait for it
@@ -19248,6 +19501,7 @@ The JSON is described in docs/next-json.md:
 https://github.com/smcd-personal/hatter/blob/main/docs/next-json.md
 USAGE
     ;;
+    back) usage_cmd next ;;
     find) cat <<'USAGE'
 hatter find [--all] [--days N] [--hat <hat>] [--limit N] [--go | --no-go] <term>...
 
@@ -20014,6 +20268,7 @@ case "$cmd" in
     ps)        cmd_ps "$@" ;;
     state)     cmd_state "$@" ;;
     next)      cmd_next "$@" ;;
+    back)      cmd_back "$@" ;;
     history)   cmd_history "$@" ;;
     panel)     cmd_panel "$@" ;;
     login)     cmd_login "$@" ;;
