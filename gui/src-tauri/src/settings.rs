@@ -5,6 +5,7 @@
 use std::path::Path;
 
 use serde_json::{json, Map, Value};
+use tauri_plugin_global_shortcut::Shortcut;
 
 /// The filters a setting may turn on at start. The same keys as the page's
 /// "Show only" boxes (gui/ui/app.js, FILTERS).
@@ -19,6 +20,30 @@ pub const EXPANDS: &[&str] = &["auto", "all", "none"];
 pub const REFRESH_MIN: u64 = 5;
 pub const REFRESH_MAX: u64 = 600;
 
+/// The system-wide keys: each names a hatter command, and the arguments it
+/// runs are fixed here, never taken from the settings. More keys are more
+/// rows. Each key works whichever app is in front.
+pub const KEY_ACTIONS: &[(&str, &[&str])] = &[("next", &["next"]), ("back", &["back"])];
+
+/// The keys at first: Control-Option-Command on macOS, where that is the
+/// usual home for keys of one's own, and Control-Alt-Shift elsewhere, since
+/// Windows keeps the Windows key's for itself.
+pub fn default_keys() -> Vec<(String, String)> {
+    let m = if cfg!(target_os = "macos") { "Ctrl+Alt+Cmd" } else { "Ctrl+Alt+Shift" };
+    vec![("next".into(), format!("{m}+N")), ("back".into(), format!("{m}+B"))]
+}
+
+/// A key as typed: empty is off; anything else must be a key the system
+/// can register.
+pub fn parse_key(s: &str) -> Result<Option<Shortcut>, String> {
+    if s.trim().is_empty() {
+        return Ok(None);
+    }
+    s.parse::<Shortcut>()
+        .map(Some)
+        .map_err(|e| format!("{s:?} is not a key hatter can use ({e}); write it like Ctrl+Alt+Cmd+N"))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub refresh_seconds: u64,
@@ -27,6 +52,8 @@ pub struct Settings {
     pub expand: String,
     pub filters: Vec<String>,
     pub close_to_tray: bool,
+    /// (action, key) for each of KEY_ACTIONS, in that order; "" is off.
+    pub keys: Vec<(String, String)>,
 }
 
 impl Default for Settings {
@@ -38,6 +65,7 @@ impl Default for Settings {
             expand: "auto".into(),
             filters: Vec::new(),
             close_to_tray: true,
+            keys: default_keys(),
         }
     }
 }
@@ -51,6 +79,8 @@ impl Settings {
             "expand": self.expand,
             "filters": self.filters,
             "close_to_tray": self.close_to_tray,
+            "keys": self.keys.iter().map(|(a, k)| (a.clone(), Value::String(k.clone())))
+                .collect::<Map<String, Value>>(),
         })
     }
 }
@@ -78,6 +108,7 @@ pub fn parse(v: &Value) -> Result<Settings, String> {
         "expand",
         "filters",
         "close_to_tray",
+        "keys",
     ];
     if let Some(k) = m.keys().find(|k| !known.contains(&k.as_str())) {
         return Err(format!("unknown setting: {k:?}"));
@@ -116,6 +147,24 @@ pub fn parse(v: &Value) -> Result<Settings, String> {
     }
     if let Some(c) = m.get("close_to_tray") {
         s.close_to_tray = c.as_bool().ok_or("close_to_tray must be true or false")?;
+    }
+    if let Some(k) = m.get("keys") {
+        let km = k.as_object().ok_or("keys must be an object")?;
+        if let Some(a) = km.keys().find(|a| !KEY_ACTIONS.iter().any(|(x, _)| x == a)) {
+            return Err(format!("unknown key action: {a:?}"));
+        }
+        let mut seen: Vec<(Shortcut, String)> = Vec::new();
+        for (action, key) in s.keys.iter_mut() {
+            if let Some(v) = km.get(action.as_str()) {
+                *key = v.as_str().ok_or(format!("keys.{action} must be text"))?.trim().to_string();
+            }
+            if let Some(sc) = parse_key(key)? {
+                if let Some((_, other)) = seen.iter().find(|(x, _)| *x == sc) {
+                    return Err(format!("{key} is the key for both {other} and {action}"));
+                }
+                seen.push((sc, action.clone()));
+            }
+        }
     }
     Ok(s)
 }
@@ -175,6 +224,33 @@ mod tests {
         assert_eq!(s.filters, vec!["needs", "working"], "a repeat is kept once");
         assert!(!s.close_to_tray);
         assert_eq!(parse(&s.to_json()).unwrap(), s, "to_json reads back the same");
+    }
+
+    #[test]
+    fn keys_are_taken_checked_and_kept() {
+        let s = parse(&json!({"keys": {"next": " Ctrl+Shift+F9 ", "back": ""}})).unwrap();
+        assert_eq!(s.keys, vec![("next".into(), "Ctrl+Shift+F9".into()), ("back".into(), "".into())],
+                   "trimmed; empty is off");
+        assert_eq!(parse(&s.to_json()).unwrap(), s, "to_json reads back the same");
+        let s = parse(&json!({"keys": {"back": "Alt+F1"}})).unwrap();
+        assert_eq!(s.keys[0], default_keys()[0], "a key left out keeps its default");
+        for bad in [
+            json!({"keys": {"next": "Ctrl+Nonsense"}}),
+            json!({"keys": {"next": 5}}),
+            json!({"keys": {"open": "Ctrl+Alt+O"}}),
+            json!({"keys": ["Ctrl+N"]}),
+            json!({"keys": {"next": "Ctrl+Alt+F2", "back": "Alt+Ctrl+F2"}}),
+        ] {
+            assert!(parse(&bad).is_err(), "{bad} was taken");
+        }
+    }
+
+    #[test]
+    fn the_default_keys_parse() {
+        for (a, k) in default_keys() {
+            assert!(parse_key(&k).unwrap().is_some(), "{a}: {k}");
+        }
+        assert_eq!(default_keys().len(), KEY_ACTIONS.len());
     }
 
     #[test]

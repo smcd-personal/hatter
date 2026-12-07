@@ -38,6 +38,7 @@
     // (tools/gui-shot's budget), before the first 5-second refresh.
     refresh_seconds: 5, theme: "system", sort: "activity", expand: "auto",
     filters: [], close_to_tray: true,
+    keys: { next: "Ctrl+Alt+Cmd+N", back: "Ctrl+Alt+Cmd+B" },
   };
   if (q.get("open") === "all") settings.expand = "all";
   if (q.get("open") === "none") settings.expand = "none";

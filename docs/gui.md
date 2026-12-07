@@ -310,6 +310,21 @@ inside the main window. A change applies at once in every window.
 | At start | Open if there is only one hat, All open, All closed | Open if there is only one hat |
 | Filters on at start | Any of the Show only filters | None |
 | On close | Keep hatter in the menu bar (tray on Windows) | On |
+| Keys: Go to the next session | A key, or empty for off | Ctrl+Option+Cmd+N on macOS, Ctrl+Alt+Shift+N on Windows |
+| Keys: Go back | A key, or empty for off | Ctrl+Option+Cmd+B on macOS, Ctrl+Alt+Shift+B on Windows |
+
+The keys work whichever app is in front: each runs `hatter next` or
+`hatter back` (`hatter help next` says what they do), and what it said
+shows in the menu bar icon's tooltip. The app itself never comes forward. A
+key is written as modifiers and a key joined by `+`, such as
+`Ctrl+Alt+Cmd+N` or `Shift+F9`; `Cmd` is the Command key and `Alt` the
+Option key. A key another app already holds is refused, and the keys before
+stay in force.
+
+cmux has no key of its own for these. Its shortcuts bind cmux's own actions;
+a custom `command` action (a nightly feature) runs in the focused terminal
+or a new tab, which would type into the session in front or open a tab per
+press. The app's keys work in cmux too.
 
 They are kept as JSON in `settings.json` in the app's config directory
 (`~/Library/Application Support/<bundle id>` on macOS, `%APPDATA%\<bundle
@@ -390,6 +405,11 @@ black version in the menu bar, which it tints to suit the bar.
     value of the wrong type or out of range, refuses the lot. There is no
     setting for which `hatter` to run; that stays `HATTER_BIN`, so the page
     can't change what program the app starts.
+  - A key runs a command from a fixed list (`KEY_ACTIONS` in
+    `gui/src-tauri/src/settings.rs`: `hatter next`, `hatter back`). The
+    settings choose only which key, never what it runs. Keys are registered
+    from Rust, so the page is granted none of the global-shortcut plugin's
+    permissions.
 - Nothing listens on a port, so no other program or web page can drive it.
 - The windows are granted only three of Tauri's own permissions
   (`gui/src-tauri/capabilities/default.json`): to listen for the app's

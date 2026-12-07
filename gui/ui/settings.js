@@ -20,6 +20,8 @@
   const SORTS = [["activity", "Latest activity first"], ["name", "Name"]];
   const EXPANDS = [["auto", "Open if there is only one hat"],
                    ["all", "All open"], ["none", "All closed"]];
+  // The system-wide keys, by action (src/settings.rs, KEY_ACTIONS).
+  const KEYS = [["next", "Go to the next session"], ["back", "Go back"]];
   const FILTERS = [["needs", "Needs you"], ["working", "Working"], ["idle", "Idle"],
                    ["snoozed", "Snoozed"], ["asleep", "Asleep"], ["shell", "Shell"]];
 
@@ -95,6 +97,22 @@
     inputs.tray = [t];
     tray.append(t, mac ? " Keep hatter in the menu bar" : " Keep hatter in the tray");
 
+    const keys = el("div", "choices keys");
+    inputs.keys = [];
+    KEYS.forEach(([action, words]) => {
+      const l = el("label", "choice key");
+      const i = el("input");
+      i.type = "text";
+      i.name = "key-" + action;
+      i.value = "";
+      i.setAttribute("spellcheck", "false");
+      i.setAttribute("placeholder", "off");
+      i.addEventListener("change", save);
+      inputs.keys.push(i);
+      l.append(words + " ", i);
+      keys.append(l);
+    });
+
     const msg = el("p", "settings-msg");
     msg.id = "settings-msg";
     msg.setAttribute("role", "status");
@@ -110,6 +128,9 @@
       row("Filters on at start", filters),
       el("h3", "settings-section", "Window"),
       row("On close", tray, "Off: closing the window quits hatter."),
+      el("h3", "settings-section", "Keys"),
+      row("Anywhere", keys, "These work whichever app is in front. Write a key like " +
+          (mac ? "Ctrl+Alt+Cmd+N" : "Ctrl+Alt+Shift+N") + "; leave it empty to turn it off."),
       msg);
   }
 
@@ -127,6 +148,7 @@
     ["theme", "sort", "expand"].forEach(n => inputs[n].forEach(i => { i.checked = i.value === s[n]; }));
     inputs.filters.forEach(i => { i.checked = s.filters.includes(i.value); });
     inputs.tray[0].checked = !!s.close_to_tray;
+    inputs.keys.forEach(i => { i.value = (s.keys || {})[i.name.slice(4)] || ""; });
   }
 
   function read() {
@@ -138,6 +160,7 @@
       expand: pick("expand"),
       filters: inputs.filters.filter(i => i.checked).map(i => i.value),
       close_to_tray: inputs.tray[0].checked,
+      keys: Object.fromEntries(inputs.keys.map(i => [i.name.slice(4), i.value.trim()])),
     };
   }
 
