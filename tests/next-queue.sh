@@ -248,9 +248,10 @@ expect "next --list says it is stale" "$r"
 
 # Where the user is, from cmux: a tab name two tabs share names no session.
 have_cmux() { return 0; }
-focus_now() { echo "win|WS1|pane|SF1"; }
 cmux_json() { printf '%s' "$cmux_tree"; }
-cmux_tree='{"windows":[{"workspaces":[{"id":"ws1","title":"w1","panes":[{"surfaces":[{"id":"sf1","title":"two"}]}]}]}]}'
+cmux_tree='{"windows":[{"id":"win","active":true,"workspaces":[{"id":"ws1","title":"w1","selected":true,
+  "panes":[{"id":"pane","focused":true,"surfaces":[{"id":"sf0","title":"one","selected_in_pane":false},
+                                                  {"id":"sf1","title":"two","selected_in_pane":true}]}]}]}]}'
 expect "here: the focused tab, matched by workspace and tab name" \
     "$(is "$(queue_here "$q/snapshot.json" | jq -r '"\(.session_id) \(.hat) \(.group) \(.workspace)"')" "s2 h1 G w1")"
 jq -c '.entries += [.entries[1] | .session_id = "s9"]' "$q/snapshot.json" > "$work/s"
@@ -277,8 +278,8 @@ out=$(cmd_next --list)
 grep -q '^No queue yet' <<<"$out" && r=y || r=n
 expect "next --list with no snapshot says so" "$r"
 
-out=$( (cmd_next) 2>&1 ) && r=n || r=y
-expect "next without --list or --json is refused" "$r"
+out=$( (cmd_next --bogus) 2>&1 ) && r=n || r=y
+expect "next refuses an argument it does not know" "$r"
 
 [[ "$fails" == 0 ]] || { echo "$fails failed"; exit 1; }
 echo "all passed"

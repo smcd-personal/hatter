@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+# hatter next and hatter back (#385), end to end over a stub cmux and a stub
+# state: no server, no cmux.
+#
+#   - next puts the head of the queue in front with one focus-panel call,
+#     records where it left from, and marks the session it left as passed
+#   - back returns there once, marking nothing; with nothing recorded it says
+#     so and moves nothing; a closed tab falls back to its workspace
+#   - an empty queue says so and moves nothing
+#   - a stale snapshot is read again before the pick; a read that never
+#     lands gives up after two
+#   - a stale target (cmux no longer shows its tab) is read again and picked
+#     afresh; one cmux never shows gives up without moving
+#   - a client that cannot focus prints the target and records nothing
+#   - the passed file keeps one line a session, and drops old lines
+#
+# Needs bash and jq.
+set -euo pipefail
+. "$(dirname "$0")/clean-env.sh"
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+work=$(mktemp -d "${TMPDIR:-/tmp}/hatter-test.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+fails=0
+expect() {
+    if [[ "$2" == y ]]; then echo "ok   $1"; else echo "FAIL $1"; fails=$((fails + 1)); fi
+}
+is() { [[ "$1" == "$2" ]] && echo y || { printf '  got:  %q\n  want: %q\n' "$1" "$2" >&2; echo n; }; }
+
+lib="$work/hatter-lib.sh"
+sed '/^# -* main$/,$d' "$root/bin/hatter" > "$lib"
+export HOME="$work/home" XDG_CONFIG_HOME="$work/home/.config" XDG_STATE_HOME="$work/home/.local/state"
+mkdir -p "$XDG_CONFIG_HOME/hatter"
+printf '{"version":3,"hats":{"h1":{"ssh":"u@h1.example.com"}},"groups":{}}\n' > "$XDG_CONFIG_HOME/hatter/config.json"
+# shellcheck source=/dev/null
+source "$lib"
+set +e
+q="$XDG_STATE_HOME/hatter/queue"
+
+# state_doc <state of s1> [state of s3] [state of s2]: three sessions waiting on the user.
+# s1 (tab "one") and s2 ("two") share workspace w1; s3 ("three") is in w2.
+# Deadlines: s1 1500s, s3 2400s, s2 3000s.
+state_doc() {
+    jq -nc --argjson now "$(date +%s)" --arg st1 "$1" --arg st3 "${2:-warm}" --arg st2 "${3:-warm}" '
+        def tab($s; $t; $d; $st): {title: $t, window_id: "@\($s)", agent: {session_id: $s, status: "waiting",
+            cache: {now: $now, state: $st, ttl: 3600, loss: "money", ctx: 100000, recache_tokens: 100000,
+                    deadline_in: (if $st == "warm" then $d else null end), last_request: ($now - 600), compacted: null}}};
+        {hats: [{name: "h1", groups: [{name: "G", workspaces: [
+            {name: "w1", tabs: [tab("s1"; "one"; 1500; $st1), tab("s2"; "two"; 3000; $st2)]},
+            {name: "w2", tabs: [tab("s3"; "three"; 2400; $st3)]}]}], ungrouped: []}]}'
+}
+cmd_state() { cat "$work/state.json"; }
+fresh() { state_doc "$@" > "$work/state.json"; queue_refresh; }
+
+# The stub cmux: the user is on tab "two" (s2) in w1. Every call is logged.
+have_cmux() { return 0; }
+calls="$work/calls"
+fixture_tree='{"windows":[
+  {"id":"WIN1","active":true,"workspaces":[
+    {"id":"WS1","title":"w1","selected":true,"panes":[{"id":"P1","focused":true,"surfaces":[
+        {"id":"SF-ONE","title":"one","selected_in_pane":false},
+        {"id":"SF-TWO","title":"two","selected_in_pane":true}]}]},
+    {"id":"WS2","title":"w2","selected":false,"panes":[{"id":"P2","focused":true,"surfaces":[
+        {"id":"SF-THREE","title":"three","selected_in_pane":true}]}]}]}]}'
+mkdir -p "$work/maps"
+maps_all() {
+    printf '%s' '{"panes":[{"window_id":"@s1","surface_id":"SF-ONE"},{"window_id":"@s2","surface_id":"SF-TWO"}]}' > "$work/maps/w1"
+    printf '%s' '{"panes":[{"window_id":"@s3","surface_id":"SF-THREE"}]}' > "$work/maps/w2"
+}
+fail_panels=""
+cmux() {
+    local a=("$@")
+    [[ "${a[0]}" != --id-format ]] || a=("${a[@]:2}")
+    printf '%s\n' "${a[*]}" >> "$calls"
+    case "${a[0]}" in
+        tree) printf '%s' "$fixture_tree" ;;
+        rpc) [[ "${a[1]}" == remote.tmux.pane_surfaces ]] || return 1
+             [[ "$(jq -r .host <<<"${a[2]}")" == u@h1.example.com ]] || return 1
+             cat "$work/maps/$(jq -r .session <<<"${a[2]}")" 2>/dev/null || return 1 ;;
+        focus-panel) [[ " $fail_panels " != *" ${a[2]} "* ]] ;;
+        select-workspace|focus-window) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+# Time left moves on while a test runs: compare it as "Nm left".
+mins() { sed -E 's/[0-9]+m left/Nm left/g'; }
+moves() { grep -E '^(focus-panel|select-workspace|focus-window)' "$calls" 2>/dev/null | tr '\n' ';'; }
+reset() { : > "$calls"; rm -f "$q/back" "$q/passed"; maps_all; fail_panels=""; }
+
+# --- next goes, back returns -------------------------------------------------
+fresh warm; reset
+out=$(cmd_next 2>&1)
+expect "next: one focus-panel call, to the head's tab" "$(is "$(moves)" "focus-panel --panel SF-ONE;")"
+expect "next: says where it went" "$(is "$(head -n 1 <<<"$out" | mins)" "Next: h1 / G / w1 / one (waiting, Nm left, calm)")"
+expect "next: records where it left from" "$(is "$(cat "$q/back")" "WIN1|WS1|P1|SF-TWO")"
+expect "next: marks the session it left as passed" "$(is "$(awk '{print $1}' "$q/passed")" "s2")"
+expect "next: the tree and the maps were asked for, nothing else" \
+    "$(is "$(grep -c -v -E '^(tree|rpc remote.tmux.pane_surfaces|focus-panel)' "$calls")" "0")"
+
+: > "$calls"; cp "$q/passed" "$work/passed.before"
+out=$(cmd_back)
+expect "back: one focus-panel call, to the tab it left" "$(is "$(moves)" "focus-panel --panel SF-TWO;")"
+expect "back: says so" "$(is "$out" "Back where you were.")"
+expect "back: the record is used once" "$(is "$([[ -e "$q/back" ]] && echo kept || echo gone)" "gone")"
+expect "back: marks nothing passed" "$(is "$(cmp -s "$q/passed" "$work/passed.before" && echo same || echo changed)" "same")"
+
+: > "$calls"
+out=$(cmd_back)
+expect "back with nothing to go back to: says so" \
+    "$(is "$out" "Nothing to go back to: hatter next has not moved you since the last back.")"
+expect "back with nothing to go back to: moves nothing" "$(is "$(moves)" "")"
+
+# The tab it left has closed: its workspace, then its window.
+printf 'WIN1|WS1|P1|SF-GONE\n' > "$q/back"; : > "$calls"; fail_panels="SF-GONE"
+cmd_back >/dev/null
+expect "back: a closed tab falls back to its workspace" \
+    "$(is "$(moves)" "focus-panel --panel SF-GONE;select-workspace --workspace WS1 --window WIN1;focus-window --window WIN1;")"
+
+# --- empty queue -------------------------------------------------------------
+fresh cold cold cold; reset
+out=$(cmd_next 2>&1)
+expect "empty queue: says so" "$(is "$out" "Nothing to attend to: no warm session is waiting on you.")"
+expect "empty queue: moves nothing, records nothing" \
+    "$(is "$(moves)|$([[ -e "$q/back" || -e "$q/passed" ]] && echo written || echo none)" "|none")"
+
+# --- a stale snapshot is read first ------------------------------------------
+fresh warm; reset
+jq -c '.fetched -= 400' "$q/snapshot.json" > "$work/s" && mv "$work/s" "$q/snapshot.json"
+before=$(jq -r .fetched "$q/snapshot.json")
+out=$(cmd_next 2>&1)
+expect "stale snapshot: said so" "$(is "$(grep -c '^Reading the hats first' <<<"$out")" "1")"
+expect "stale snapshot: read again before the pick" "$(is "$(( $(jq -r .fetched "$q/snapshot.json") > before ))" "1")"
+expect "stale snapshot: then goes" "$(is "$(moves)" "focus-panel --panel SF-ONE;")"
+
+# A read that never lands: give up, rather than read for ever.
+fresh warm; reset
+jq -c '.fetched -= 400' "$q/snapshot.json" > "$work/s" && mv "$work/s" "$q/snapshot.json"
+# The real one is kept as real_queue_refresh, and put back after.
+eval "real_$(declare -f queue_refresh)"
+reads=0; queue_refresh() { reads=$((reads + 1)); echo "$reads" > "$work/reads"; }
+out=$(cmd_next 2>/dev/null)
+expect "a read that never lands: gives up after two" "$(is "$(cat "$work/reads")" "2")"
+expect "a read that never lands: says so, moves nothing" \
+    "$(is "$out|$(moves)" "Could not read the hats, and the queue is too old to go by: nothing to go to.|")"
+queue_refresh() { real_queue_refresh "$@"; }
+
+# --- a stale target ----------------------------------------------------------
+# The snapshot still offers s1, but its tab has closed and it is cold now:
+# cmux's map has no @s1. One read later, s3 is the head.
+fresh warm; reset
+state_doc cold > "$work/state.json"
+printf '%s' '{"panes":[{"window_id":"@s2","surface_id":"SF-TWO"}]}' > "$work/maps/w1"
+out=$(cmd_next 2>&1)
+expect "stale target: read again and picked afresh" "$(is "$(moves)" "focus-panel --panel SF-THREE;")"
+expect "stale target: said why it read again" "$(is "$(grep -c '^cmux does not show h1 / G / w1 / one' <<<"$out")" "1")"
+expect "stale target: goes to the new head" "$(is "$(tail -n 1 <<<"$out" | mins)" "Next: h1 / G / w2 / three (waiting, Nm left, calm)")"
+
+# cmux shows none of them, even after a read: give up without moving.
+fresh warm; reset
+rm -f "$work/maps/w1" "$work/maps/w2"
+out=$(cmd_next 2>&1)
+expect "a target cmux never shows: no move" "$(is "$(moves)|$([[ -e "$q/back" ]] && echo written || echo none)" "|none")"
+expect "a target cmux never shows: says how to open it" \
+    "$(is "$(tail -n 1 <<<"$out")" "cmux does not show that tab. Open its workspace with: hatter new w1 --focus")"
+
+# --- a client that cannot focus ---------------------------------------------
+fresh warm; reset
+have_cmux() { return 1; }
+out=$(cmd_next 2>&1)
+expect "no focus support: prints the target" \
+    "$(is "$(mins <<<"$out")" "Next: h1 / G / w1 / one (waiting, Nm left, calm)
+This client cannot put a tab in front: go there by hand.")"
+expect "no focus support: records nothing, asks cmux nothing" \
+    "$(is "$(wc -l < "$calls" | tr -d ' ')|$([[ -e "$q/back" || -e "$q/passed" ]] && echo written || echo none)" "0|none")"
+printf 'WIN1|WS1|P1|SF-TWO\n' > "$q/back"
+expect "no focus support: back says so" "$(is "$(cmd_back)" "This client cannot put a tab in front.")"
+have_cmux() { return 0; }
+
+# --- the passed file -----------------------------------------------------------
+now=$(date +%s)
+printf 's2 %s\ns9 %s\nold %s\nnot a line\n' "$((now - 60))" "$((now - 30))" "$((now - 200000))" > "$q/passed"
+queue_mark_passed s2
+expect "passed: one line a session, old and broken lines dropped" \
+    "$(is "$(awk '{print $1}' "$q/passed" | tr '\n' ' ')" "s9 s2 ")"
+queue_mark_passed 'bad id;x'
+expect "passed: an id that is not one is not written" "$(is "$(grep -c bad "$q/passed")" "0")"
+
+left=0; for x in "$q"/.go.*; do [[ -e "$x" ]] && left=$((left + 1)); done
+expect "nothing left behind in the queue directory" "$(is "$left" "0")"
+
+[[ "$fails" == 0 ]] || { echo "$fails failed"; exit 1; }
+echo "all passed"
