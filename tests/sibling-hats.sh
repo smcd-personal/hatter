@@ -191,6 +191,22 @@ run "settle_ungrouped alpha W1 '$live' '{}' '' '' 2>/dev/null
 lab=$(jq -r '[.windows[] | select(.id == "W2") | .groups[] | select(.name == "Lab") | .members[]] | sort | join(",")' "$work/layout.json")
 [[ "$lab" == "b1,b2,h1" ]] || fail "after one sync pass beta's Lab holds '$lab', want b1,b2,h1"
 
+# One hat's pass alone (a restore of alpha, or the watcher's run for it) moves
+# beta's sessions into beta's window and must group them there too, not leave
+# them loose until beta is next settled (#393).
+layout "$AFTER_RESTART"
+run "settle_ungrouped alpha W1 '$live' '{}' '' '' 2>/dev/null" >/dev/null
+lab=$(jq -r '[.windows[] | select(.id == "W2") | .groups[] | select(.name == "Lab") | .members[]] | sort | join(",")' "$work/layout.json")
+[[ "$lab" == "b1,b2,h1" ]] || fail "alpha's pass alone: beta's Lab holds '$lab', want b1,b2,h1"
+[[ "$(in_window W2)" == "Lab,lab-1,lab-2" ]] || fail "alpha's pass alone: beta's window holds '$(in_window W2)'"
+
+# Nothing of beta's in alpha's window: alpha's pass leaves beta's window alone.
+layout "$(jq -c '(.windows[] | select(.id == "W1") | .workspaces) |= map(select(.id | startswith("b") | not))' <<<"$AFTER_RESTART")"
+run "settle_ungrouped alpha W1 'ops-1
+ops-2
+web' '{}' '' '' 2>/dev/null" >/dev/null
+grep -qE 'workspace-group add|move-workspace' "$work/calls" && fail "nothing stray: cmux was changed: $(cat "$work/calls")"
+
 # A failed move is said, not counted.
 layout "$AFTER_RESTART"
 out=$(STUB_MOVE_FAIL=1 run "settle_siblings beta W2 '$live'; echo moved=\$SIBLINGS_MOVED" 2>&1)
