@@ -11801,8 +11801,9 @@ settle_ungrouped() {
     settle_siblings "$hat" "$win" "$live"
     # A workspace moved into a sibling's window arrives loose there, and only
     # that hat's own pass groups it: a restore or watcher run for this hat
-    # alone never makes one (#393). Settle each window moved into now, then
-    # put back what the nested pass overwrote.
+    # alone never makes one (#393). Settle each window moved into now. The
+    # nested pass resets SIBLINGS_MOVED, so put that back; SIBLINGS_TOUCHED only
+    # grows, and the windows it adds are ones the caller must re-read too.
     if [[ "$SIBLINGS_MOVED" != 0 && "${SETTLING_SIBLING:-}" != 1 ]]; then
         local moved_n="$SIBLINGS_MOVED" moved_to="$SIBLINGS_TOUCHED" sib sw
         while IFS= read -r sib; do
@@ -11814,7 +11815,7 @@ settle_ungrouped() {
             SETTLING_SIBLING=0
         done < <(cfg --arg h "$host" --arg l "$hat" '.hats | to_entries[]
                   | select(.key != $l and .value.ssh == $h and (.value.disabled | not)) | .key')
-        SIBLINGS_MOVED="$moved_n" SIBLINGS_TOUCHED="$moved_to"
+        SIBLINGS_MOVED="$moved_n"
     fi
     if [[ "$SIBLINGS_MOVED" != 0 ]] || grep -qxF -- "$win" <<<"$SIBLINGS_TOUCHED"; then
         groups_json="" ws_json=""
