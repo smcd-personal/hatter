@@ -238,6 +238,41 @@ jq '.statusLine.command = "~/.local/bin/hat-statusline"' "$wh/.claude/settings.j
 wire
 expect "wiring: another spelling of hat-statusline is pointed here, never kept" \
     "$(is "$(jq -r .statusLine.command "$wh/.claude/settings.json") $(cat "$wh/.local/state/hatter/statusline-inner")" "$wh/.local/bin/hat-statusline kept-line")"
+# Home .claude files a session in the home directory reads as its project's,
+# ranked above the user settings (#397). CLAUDE_CONFIG_DIR elsewhere.
+oh="$work/overhome"
+mkdir -p "$oh/.claude" "$oh/cfg"
+owire() { HOME="$oh" claude_settings="$oh/cfg/settings.json" bash "$wiring" 2>"$work/owire.err" >/dev/null; }
+echo '{"statusLine": {"type": "command", "command": "'"$oh"'/.claude/statusline.sh"}}' > "$oh/cfg/settings.json"
+echo '{"permissions": {}, "statusLine": {"type": "command", "command": "~/.claude/statusline.sh", "padding": 0}}' > "$oh/.claude/settings.local.json"
+echo '{"model": "opus"}' > "$oh/.claude/settings.json"
+owire
+expect "override: the user settings are wired, their command kept" \
+    "$(is "$(jq -r .statusLine.command "$oh/cfg/settings.json") $(cat "$oh/.local/state/hatter/statusline-inner")" "$oh/.local/bin/hat-statusline $oh/.claude/statusline.sh")"
+expect "override: a local file running the same command (as ~/) is wired, padding kept" \
+    "$(is "$(jq -c .statusLine "$oh/.claude/settings.local.json")" "$(jq -nc --arg c "$oh/.local/bin/hat-statusline" '{type: "command", command: $c, padding: 0}')")"
+expect "override: its other settings stay" "$(is "$(jq -c .permissions "$oh/.claude/settings.local.json")" "{}")"
+expect "override: a home file with no status line gets none" "$(is "$(cat "$oh/.claude/settings.json")" '{"model": "opus"}')"
+before=$(cat "$oh/.claude/settings.local.json")
+owire
+expect "override: a second run changes nothing" "$(is "$(cat "$oh/.claude/settings.local.json")" "$before")"
+echo '{"statusLine": {"type": "command", "command": "other-line"}}' > "$oh/.claude/settings.local.json"
+owire
+expect "override: a different command is left alone" \
+    "$(is "$(jq -r .statusLine.command "$oh/.claude/settings.local.json") $(cat "$oh/.local/state/hatter/statusline-inner")" "other-line $oh/.claude/statusline.sh")"
+expect "override: and provision says so" "$(is "$(grep -c 'other-line' "$work/owire.err")" 1)"
+echo '{"statusLine": {"type": "command", "command": "~/.local/bin/hat-statusline"}}' > "$oh/.claude/settings.local.json"
+owire
+expect "override: another spelling of hat-statusline is pointed here" \
+    "$(is "$(jq -r .statusLine.command "$oh/.claude/settings.local.json")" "$oh/.local/bin/hat-statusline")"
+# The user settings set none: the project file's command is the one kept.
+rm -rf "${work:?}/overhome/.local"
+echo '{"model": "opus"}' > "$oh/cfg/settings.json"
+echo '{"statusLine": {"type": "command", "command": "proj-line"}}' > "$oh/.claude/settings.json"
+rm -f "$oh/.claude/settings.local.json"
+owire
+expect "override: with none in the user settings, the project file's command is kept" \
+    "$(is "$(jq -r .statusLine.command "$oh/.claude/settings.json") $(cat "$oh/.local/state/hatter/statusline-inner")" "$oh/.local/bin/hat-statusline proj-line")"
 mkdir -p "$work/xdgw"
 HOME="$wh" XDG_STATE_HOME="$work/xdgw" claude_settings="$wh/.claude/settings.json" bash "$wiring" >/dev/null 2>&1
 jq '.statusLine.command = "xdg-line"' "$wh/.claude/settings.json" > "$work/s" && cat "$work/s" > "$wh/.claude/settings.json"
