@@ -273,6 +273,24 @@ rm -f "$oh/.claude/settings.local.json"
 owire
 expect "override: with none in the user settings, the project file's command is kept" \
     "$(is "$(jq -r .statusLine.command "$oh/.claude/settings.json") $(cat "$oh/.local/state/hatter/statusline-inner")" "$oh/.local/bin/hat-statusline proj-line")"
+echo '{"statusLine": {"type": "command", "command": "$HOME/bin/my-hat-statusline-wrapper"}}' > "$oh/.claude/settings.json"
+owire
+expect "override: a wrapper whose name holds hat-statusline is not taken for it" \
+    "$(is "$(jq -r .statusLine.command "$oh/.claude/settings.json")" '$HOME/bin/my-hat-statusline-wrapper')"
+echo '{"statusLine": {"type": "command", "command": "$HOME/proj-line"}}' > "$oh/.claude/settings.json"
+printf '%s' "$oh/proj-line" > "$oh/.local/state/hatter/statusline-inner"
+owire
+expect "override: \$HOME/ counts as the home directory" \
+    "$(is "$(jq -r .statusLine.command "$oh/.claude/settings.json")" "$oh/.local/bin/hat-statusline")"
+# No CLAUDE_CONFIG_DIR: the user file is ~/.claude/settings.json, wired once,
+# and settings.local.json beside it is still a project file.
+dh="$work/defhome"
+mkdir -p "$dh/.claude"
+echo '{"statusLine": {"type": "command", "command": "~/.claude/statusline.sh"}}' > "$dh/.claude/settings.json"
+echo '{"statusLine": {"type": "command", "command": "~/.claude/statusline.sh"}}' > "$dh/.claude/settings.local.json"
+HOME="$dh" claude_settings="$dh/.claude/settings.json" bash "$wiring" >"$work/dwire.out" 2>&1
+expect "default config dir: both files wired, the user one once" \
+    "$(is "$(jq -r .statusLine.command "$dh/.claude/settings.json" "$dh/.claude/settings.local.json" | tr '\n' ' ')$(grep -c 'wired into' "$work/dwire.out")" "$dh/.local/bin/hat-statusline $dh/.local/bin/hat-statusline 2")"
 mkdir -p "$work/xdgw"
 HOME="$wh" XDG_STATE_HOME="$work/xdgw" claude_settings="$wh/.claude/settings.json" bash "$wiring" >/dev/null 2>&1
 jq '.statusLine.command = "xdg-line"' "$wh/.claude/settings.json" > "$work/s" && cat "$work/s" > "$wh/.claude/settings.json"

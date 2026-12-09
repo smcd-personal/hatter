@@ -6069,10 +6069,13 @@ mv -f "$HOME/.local/bin/hat-statusline.new" "$HOME/.local/bin/hat-statusline"
 # only one.
 statusline_inner="${XDG_STATE_HOME:-$HOME/.local/state}/hatter/statusline-inner"   # where hat-statusline reads it
 statusline_cmd="$HOME/.local/bin/hat-statusline"
-# A command as the shell would run it: a leading ~/ is the home directory.
+# A command as the shell would run it: a leading ~/ or $HOME/ is the home
+# directory.
 sl_norm() {
     case "$1" in
         "~/"*) printf '%s' "$HOME/${1#"~/"}" ;;
+        '$HOME/'*) printf '%s' "$HOME/${1#'$HOME/'}" ;;
+        '${HOME}/'*) printf '%s' "$HOME/${1#'${HOME}/'}" ;;
         *) printf '%s' "$1" ;;
     esac
 }
@@ -6090,8 +6093,9 @@ wire_statusline() {
         echo "hat-statusline already in $f"
         return 0
     fi
+    # Only the helper itself by path, never a wrapper whose name holds the word.
     case "$cur_sl" in
-        *hat-statusline*)
+        hat-statusline|*/hat-statusline)
             # Another spelling of it (~/.local/bin/..., a synced settings file):
             # kept, it would run itself. Pointed at this one, the kept command stays.
             if jq --arg c "$statusline_cmd" '.statusLine.command = $c' "$f" > "$f.hatter.new" \
@@ -6112,7 +6116,10 @@ wire_statusline() {
         fi
     fi
     mkdir -p "$(dirname "$statusline_inner")"
-    [ -e "$f.hatter.bak" ] || cp "$f" "$f.hatter.bak"
+    if [ ! -e "$f.hatter.bak" ] && ! cp "$f" "$f.hatter.bak"; then
+        echo "WARNING: could not back up $f - status line left alone" >&2
+        return 0
+    fi
     if { [ "$role" = override ] && [ -s "$statusline_inner" ] \
             || { printf '%s' "$cur_sl" > "$statusline_inner.new" && mv "$statusline_inner.new" "$statusline_inner"; }; } \
         && jq --arg c "$statusline_cmd" '
