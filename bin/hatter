@@ -6056,39 +6056,89 @@ mv -f "$HOME/.local/bin/hat-statusline.new" "$HOME/.local/bin/hat-statusline"
 # kept for it to run. Only the command changes: padding and refreshInterval
 # stay. Already hat-statusline: nothing to do. Anything else, a status line
 # set since the last provision included, is kept and wrapped again.
+#
+# The user settings are not the only file that sets the status line. Claude
+# Code ranks project and local settings above them, and a session started in
+# the home directory reads ~/.claude/settings.json and settings.local.json as
+# its project's (when CLAUDE_CONFIG_DIR moves the user settings elsewhere, the
+# first of those is not the user file). A statusLine set there wins, so
+# hat-statusline never runs and no session in the home directory has a record
+# (#397). Each such file that sets one is wired too, when it runs the same
+# command as the one kept, or hat-statusline under another spelling. One that
+# runs a different command is left alone, with a warning: hat-statusline keeps
+# only one.
 statusline_inner="${XDG_STATE_HOME:-$HOME/.local/state}/hatter/statusline-inner"   # where hat-statusline reads it
 statusline_cmd="$HOME/.local/bin/hat-statusline"
-if [ -f "$claude_settings" ] && command -v jq >/dev/null 2>&1; then
-    if ! cur_sl=$(jq -r '.statusLine.command // "" | strings' "$claude_settings" 2>/dev/null); then
-        echo "WARNING: could not read $claude_settings - status line left alone" >&2
-    elif [ "$cur_sl" = "$statusline_cmd" ]; then
-        echo "hat-statusline already in $claude_settings"
-    elif case "$cur_sl" in *hat-statusline*) true ;; *) false ;; esac; then
-        # Another spelling of it (~/.local/bin/..., a synced settings file):
-        # kept, it would run itself. Pointed at this one, the kept command stays.
-        if jq --arg c "$statusline_cmd" '.statusLine.command = $c' "$claude_settings" > "$claude_settings.hatter.new" \
-            && cat "$claude_settings.hatter.new" > "$claude_settings"; then
-            echo "hat-statusline in $claude_settings pointed at $statusline_cmd"
-        else
-            echo "WARNING: could not update $claude_settings - left unchanged" >&2
-        fi
-        rm -f "$claude_settings.hatter.new"
-    else
-        mkdir -p "$(dirname "$statusline_inner")"
-        [ -e "$claude_settings.hatter.bak" ] || cp "$claude_settings" "$claude_settings.hatter.bak"
-        if printf '%s' "$cur_sl" > "$statusline_inner.new" && mv "$statusline_inner.new" "$statusline_inner" \
-            && jq --arg c "$statusline_cmd" '
-                   .statusLine = ((.statusLine // {}) | if type == "object" then . else {} end)
-                                 + {type: "command", command: $c}' \
-                   "$claude_settings" > "$claude_settings.hatter.new" \
-            && cat "$claude_settings.hatter.new" > "$claude_settings"; then
-            if [ -n "$cur_sl" ]; then echo "hat-statusline wired into $claude_settings, running your status line: $cur_sl"
-            else echo "hat-statusline wired into $claude_settings"; fi
-        else
-            echo "WARNING: could not wire hat-statusline into $claude_settings - left unchanged" >&2
-        fi
-        rm -f "$claude_settings.hatter.new"
+# A command as the shell would run it: a leading ~/ or $HOME/ is the home
+# directory.
+sl_norm() {
+    case "$1" in
+        "~/"*) printf '%s' "$HOME/${1#"~/"}" ;;
+        '$HOME/'*) printf '%s' "$HOME/${1#'$HOME/'}" ;;
+        '${HOME}/'*) printf '%s' "$HOME/${1#'${HOME}/'}" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+# wire_statusline <settings file> <user|override>: a user file is always wired,
+# and what it ran becomes the kept command. An override is wired only when it
+# sets a command, and only one hat-statusline can stand in for.
+wire_statusline() {
+    local f=$1 role=$2 cur_sl kept
+    [ -f "$f" ] || return 0
+    if ! cur_sl=$(jq -r '.statusLine.command // "" | strings' "$f" 2>/dev/null); then
+        echo "WARNING: could not read $f - status line left alone" >&2
+        return 0
     fi
+    if [ "$cur_sl" = "$statusline_cmd" ]; then
+        echo "hat-statusline already in $f"
+        return 0
+    fi
+    # Only the helper itself by path, never a wrapper whose name holds the word.
+    case "$cur_sl" in
+        hat-statusline|*/hat-statusline)
+            # Another spelling of it (~/.local/bin/..., a synced settings file):
+            # kept, it would run itself. Pointed at this one, the kept command stays.
+            if jq --arg c "$statusline_cmd" '.statusLine.command = $c' "$f" > "$f.hatter.new" \
+                && cat "$f.hatter.new" > "$f"; then
+                echo "hat-statusline in $f pointed at $statusline_cmd"
+            else
+                echo "WARNING: could not update $f - left unchanged" >&2
+            fi
+            rm -f "$f.hatter.new"
+            return 0 ;;
+    esac
+    if [ "$role" = override ]; then
+        [ -n "$cur_sl" ] || return 0
+        kept=$(cat "$statusline_inner" 2>/dev/null) || kept=""
+        if [ -n "$kept" ] && [ "$(sl_norm "$cur_sl")" != "$(sl_norm "$kept")" ]; then
+            echo "WARNING: $f sets its own status line ($cur_sl), which Claude Code runs instead of hat-statusline in that project; left alone, as hat-statusline keeps one command ($kept). Sessions there report no cache data until the two agree." >&2
+            return 0
+        fi
+    fi
+    mkdir -p "$(dirname "$statusline_inner")"
+    if [ ! -e "$f.hatter.bak" ] && ! cp "$f" "$f.hatter.bak"; then
+        echo "WARNING: could not back up $f - status line left alone" >&2
+        return 0
+    fi
+    if { [ "$role" = override ] && [ -s "$statusline_inner" ] \
+            || { printf '%s' "$cur_sl" > "$statusline_inner.new" && mv "$statusline_inner.new" "$statusline_inner"; }; } \
+        && jq --arg c "$statusline_cmd" '
+               .statusLine = ((.statusLine // {}) | if type == "object" then . else {} end)
+                             + {type: "command", command: $c}' \
+               "$f" > "$f.hatter.new" \
+        && cat "$f.hatter.new" > "$f"; then
+        if [ -n "$cur_sl" ]; then echo "hat-statusline wired into $f, running your status line: $cur_sl"
+        else echo "hat-statusline wired into $f"; fi
+    else
+        echo "WARNING: could not wire hat-statusline into $f - left unchanged" >&2
+    fi
+    rm -f "$f.hatter.new"
+}
+if command -v jq >/dev/null 2>&1; then
+    wire_statusline "$claude_settings" user
+    for sl_file in "$HOME/.claude/settings.json" "$HOME/.claude/settings.local.json"; do
+        [ "$sl_file" = "$claude_settings" ] || wire_statusline "$sl_file" override
+    done
 fi
 # <<< hat-statusline wiring <<<
 
@@ -20069,7 +20119,12 @@ the Mac being involved at all:
                  input, and prints what it prints. Provision keeps that
                  command in ~/.local/state/hatter/statusline-inner, changes
                  only statusLine.command, and wraps again a status line set
-                 since. To undo, put that command back in settings.json.
+                 since. ~/.claude/settings.json and settings.local.json,
+                 which a session in the home directory reads as its
+                 project's and which outrank the user settings, are wired
+                 too when they set the same status line; one that sets a
+                 different one is left alone, with a warning. To undo, put
+                 that command back in each file.
   - hat-snooze   hides a tab until a time and brings it back (see: hatter help
                  snooze), with a systemd timer that checks once a minute
   - hat-hibernate  stops idle Claude sessions and wakes them again (see:
