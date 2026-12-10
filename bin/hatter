@@ -9820,7 +9820,14 @@ def cache_facts:
   | ($o.observed | cnum) as $obs
   | ({"1h": 3600, "5m": 300}[$o.ttl // "" | tostring] // null) as $ttl
   | ($o.expires_at | cnum) as $exp
-  | (($o.ctx | cnum) as $x | if $x != null and $x > 0 then $x else .ctx end) as $ctx
+  # Compacted with no reply since (#400): the compaction was itself a request,
+  # so the record shows a fresh expiry, but the cache it wrote holds the old
+  # conversation and the next prompt starts from the summary. The session is
+  # cold, and the context the transcript gives is from before the compaction.
+  | (($c.compacted | cnum) as $at | ($c.assistant | cnum) as $la
+     | $at != null and ($la == null or $at >= $la)) as $unreplied
+  | (($o.ctx | cnum) as $x
+     | if $x != null and $x > 0 then $x elif $unreplied then null else .ctx end) as $ctx
   | ($s.auto != false and ($o.env.no_auto | env_on | not) and ($o.env.no_compact | env_on | not)) as $auto
   | ($auto and $s.idle != false and ($o.version | vnum) >= 2001290) as $idle_on
   | (($o.env.idle_min | cnum) as $m
@@ -9835,7 +9842,7 @@ def cache_facts:
      else null end) as $why
   | (if $exp != null and $ttl != null then $exp - $ttl else null end) as $lastreq
   | (if $why != null or $now == null then "unknown"
-     elif $exp == null or $exp <= $now then "cold"
+     elif $exp == null or $exp <= $now or $unreplied then "cold"
      else "warm" end) as $state
   | (if $state == "warm" then $exp - $now else null end) as $exp_in
   | (if $state == "warm" and $idle_on and .agent != "" and .status == "waiting" and $ttl == 3600

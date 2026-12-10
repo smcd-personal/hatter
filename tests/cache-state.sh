@@ -163,6 +163,18 @@ out=$(facts '{"cache":null}')
 expect "no cache field at all: unknown" "$(is "$(f "$out" '[.state, .why] | join(" ")')" "unknown no status line data")"
 out=$(facts '{}' '{}' '{}' "{\"compacted\":$((NOW - 900)),\"trigger\":\"auto\"}")
 expect "a compaction marker is reported" "$(is "$(f "$out" '.compacted | "\(.at) \(.trigger)"')" "$((NOW - 900)) auto")"
+# Compacted with no reply since (#400): the compaction's own request renewed
+# the expiry and the status line reads 0 in context, but the cache is of no use
+# to the next prompt. A reply after it makes the session warm again.
+out=$(facts '{"ctx":210000}' '{"ctx":0,"used_pct":0,"recache":null}' '{}' "{\"compacted\":$((NOW - 560)),\"trigger\":\"auto\",\"assistant\":$((NOW - 6000))}")
+expect "compacted after the last reply: cold, no deadline, no pre-compaction context" \
+    "$(is "$(f "$out" '[.state, .deadline_in, .loss, .ctx, .recache_tokens] | map(tostring) | join(" ")')" "cold null null null null")"
+out=$(facts '{"ctx":210000}' '{}' '{}' "{\"compacted\":$((NOW - 900)),\"trigger\":\"auto\",\"assistant\":$((NOW - 600))}")
+expect "compacted before the last reply: warm as before" \
+    "$(is "$(f "$out" '[.state, .deadline_in, .ctx] | map(tostring) | join(" ")')" "warm 3000 120000")"
+out=$(facts '{"ctx":210000}' '{"ctx":0,"used_pct":0}' '{}' "{\"assistant\":$((NOW - 600))}")
+expect "no compaction: a record with 0 in context still falls back to the transcript" \
+    "$(is "$(f "$out" '[.state, .ctx] | map(tostring) | join(" ")')" "warm 210000")"
 expect "no marker, no compaction" "$(is "$(f "$(facts)" '.compacted')" "null")"
 expect "a shell tab has none" "$(is "$(facts '{"status":"shell","agent":"","sid":""}')" "null")"
 expect "a Codex tab has none" "$(is "$(facts '{"agent":"codex"}')" "null")"

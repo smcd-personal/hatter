@@ -141,7 +141,7 @@ different machines never need to agree.
 
 | Field | Meaning |
 |---|---|
-| `state` | `warm`: cached, with a deadline. `cold`: past expiry, or nothing cached; no deadline. `unknown`: no claim, and no deadline |
+| `state` | `warm`: cached, with a deadline. `cold`: past expiry, nothing cached, or compacted with no reply since (the compaction's own request renews the expiry, but the next prompt starts from the summary and reuses none of that cache); no deadline. `unknown`: no claim, and no deadline |
 | `why` | Why `unknown`: `no status line data` (hat-statusline has not run for this session: the hat is not provisioned, the session has not drawn its status line since, or a project or local settings file sets a status line of its own, which provision warns about), `no cache data` (the session has had no response, or Claude Code is older than 2.1.251), or `stale` (the transcript has a reply from the agent more than 2 minutes newer than the status line's last run, so a request went unrecorded; a prompt or a long tool call alone does not count). Null otherwise |
 | `now` | The hat's clock when the document was made |
 | `observed` | When the status line last ran. An old value is fine: an idle session's status line does not run, and what it recorded still holds |
