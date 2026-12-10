@@ -10533,20 +10533,24 @@ def q_at($now): map(.left = (if .deadline == null then null else .deadline - $no
 # queue_lost($old; $now): which of the old candidates (an array of entries)
 # have been lost by now, given the new entries (input). Past its deadline, a
 # session was lost if it was compacted after its last request, or has had no
-# request since its deadline went by, or its cache is cold. A request before
+# request since its deadline went by, or its cache is cold. A compaction after
+# its last request is a loss even before the deadline. A request before
 # the deadline saved it.
 def queue_lost($old; $now; $quiet):
     . as $new
-    | [$old | q_at($now)[] | select(q_candidate and .left <= 0 and (($quiet and .ttl == 300) | not))
+    | [$old | q_at($now)[] | select(q_candidate and (($quiet and .ttl == 300) | not))
        | . as $o
        | (first($new[] | select(.session_id == $o.session_id)) // null) as $n
        | select($n != null and $n.state != "unknown")
-       | select(($n.compacted != null and ($o.last_request == null or $n.compacted > $o.last_request))
+       | ($n.compacted != null and ($o.last_request == null or $n.compacted > $o.last_request)) as $cmp
+       # A compaction is a loss whenever it comes: Claude Code may compact a
+       # little before the deadline, and the session then reads cold (#400).
+       | select(.left <= 0 or $cmp)
+       | select($cmp
                 or $n.state == "cold"
                 or ($n.last_request != null and $n.last_request >= $o.deadline)
                 or ($n.last_request != null and $o.last_request != null and $n.last_request <= $o.last_request))
-       | .loss = (if $n.compacted != null and ($o.last_request == null or $n.compacted > $o.last_request)
-                  then "context" else .loss end)
+       | .loss = (if $cmp then "context" else .loss end)
        | .step = "lost" | .why = q_lost_why | .lost_at = $now];
 '
 

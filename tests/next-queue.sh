@@ -160,6 +160,8 @@ lost() {
         | ('"$1"') | queue_lost($old; '"${2:-1100}"'; true) | map("\(.session_id) \(.loss)") | join(",")'
 }
 expect "lost: compacted after its last request" "$(is "$(lost '[E("x"; null) + {compacted: 1001, last_request: 1001}]')" '"x context"')"
+expect "lost: compacted a little before the deadline, now cold" "$(is "$(lost '[E("x"; null) + {state: "cold", compacted: 950}]' 960)" '"x context"')"
+expect "not yet: cold before the deadline with no compaction" "$(is "$(lost '[E("x"; null) + {state: "cold"}]' 960)" '""')"
 expect "lost: gone cold" "$(is "$(lost '[E("x"; null) + {state: "cold"}]')" '"x money"')"
 expect "lost: a request only after the deadline" "$(is "$(lost '[E("x"; null) + {last_request: 1050}]')" '"x money"')"
 expect "saved: a request before the deadline" "$(is "$(lost '[E("x"; null) + {last_request: 500}]')" '""')"

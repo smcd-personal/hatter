@@ -172,6 +172,10 @@ expect "compacted after the last reply: cold, no deadline, no pre-compaction con
 out=$(facts '{"ctx":210000}' '{}' '{}' "{\"compacted\":$((NOW - 900)),\"trigger\":\"auto\",\"assistant\":$((NOW - 600))}")
 expect "compacted before the last reply: warm as before" \
     "$(is "$(f "$out" '[.state, .deadline_in, .ctx] | map(tostring) | join(" ")')" "warm 3000 120000")"
+out=$(facts '{}' '{}' '{}' "{\"compacted\":$((NOW - 600)),\"assistant\":$((NOW - 600))}")
+expect "compacted the same second as the last reply: cold" "$(is "$(f "$out" '.state')" "cold")"
+out=$(facts '{}' '{}' '{}' "{\"compacted\":$((NOW - 600)),\"assistant\":null}")
+expect "compacted, no reply in the transcript at all: cold" "$(is "$(f "$out" '.state')" "cold")"
 out=$(facts '{"ctx":210000}' '{"ctx":0,"used_pct":0}' '{}' "{\"assistant\":$((NOW - 600))}")
 expect "no compaction: a record with 0 in context still falls back to the transcript" \
     "$(is "$(f "$out" '[.state, .ctx] | map(tostring) | join(" ")')" "warm 210000")"
