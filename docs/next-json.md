@@ -78,7 +78,10 @@ is always given up.
 
 **Lost.** A session in the queue whose deadline passes is lost: compacted
 after its last request, or with no request before its deadline. A request
-before the deadline saved it.
+before the deadline saved it. A compaction after its last request is a loss
+even when it comes a little before the deadline, since Claude Code's idle
+compaction timing is approximate; the session then reads cold and leaves the
+queue with its lost line.
 
 ## Files
 
