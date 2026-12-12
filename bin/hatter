@@ -10669,7 +10669,8 @@ queue_here() {
     wi=$(queue_where_in "$1" "$tree")
     sf=$(sed -n 1p <<<"$wi"); sf=${sf##*|}
     here=$(sed -n 2p <<<"$wi"); [[ -n "$here" ]] || here=null
-    map=$(mktemp "${TMPDIR:-/tmp}/hatter-map.XXXXXX") || { printf '%s\n' "$here"; return 0; }
+    map="$QUEUE_DIR/.here.$$"
+    mkdir -p "$QUEUE_DIR" 2>/dev/null || true
     queue_here_map "$here" "$map"
     [[ -s "$map" ]] && here=$(queue_here_by_surface "$1" "$here" "$sf" "$map")
     rm -f "$map"
@@ -10905,7 +10906,8 @@ next_go() {
                 # map already fetched for its workspace, else one asked for now.
                 h=$(jq -r 'if . != null and .session_id == null then "\(.hat)\t\(.workspace)" else empty end' <<<"${here:-null}" 2>/dev/null) || h=""
                 if [[ -n "$h" ]]; then
-                    k=$(awk -F '\t' -v h="${h%%$'\t'*}" -v w="${h#*$'\t'}" '$2 == h && $3 == w { print $1; exit }' "$keys" 2>/dev/null)
+                    # Through the environment: awk -v would read a backslash as an escape.
+                    k=$(QH="${h%%$'\t'*}" QW="${h#*$'\t'}" awk -F '\t' '$2 == ENVIRON["QH"] && $3 == ENVIRON["QW"] { print $1; exit }' "$keys" 2>/dev/null)
                     if [[ -n "$k" && -s "$dir/m.$k" ]]; then cp "$dir/m.$k" "$dir/m.here"
                     else queue_here_map "$here" "$dir/m.here"; fi
                     [[ -s "$dir/m.here" ]] && here=$(queue_here_by_surface "$snap" "$here" "${origin##*|}" "$dir/m.here")

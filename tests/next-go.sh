@@ -141,6 +141,12 @@ expect "here by surface: found through a map fetched for it" "$(is "$(jq -r '.he
 fixture_tree=$(jq -c '(.windows[0].workspaces[0].panes[0].surfaces) |= map(.title = "* agent text" | .id = "SF-OTHER")' <<<"$saved_tree")
 out=$(cmd_next --json 2>/dev/null)
 expect "here by surface: an unknown surface names no session" "$(is "$(jq -r '"\(.here.session_id) \(.here.workspace)"' <<<"$out")" "null w1")"
+# The pane map cannot be had: no session, as before, and next still goes.
+rm -f "$work/maps/w1"
+out=$(cmd_next --json 2>/dev/null)
+expect "here by surface: no map, no session" "$(is "$(jq -r '"\(.here.session_id) \(.here.workspace)"' <<<"$out")" "null w1")"
+expect "here by surface: no scratch file is left" "$(is "$(ls -A "$q" | grep -c '^\.here')" "0")"
+maps_all
 fixture_tree="$saved_tree"
 
 # Where the user is cannot be told: the move is made, and an older record
