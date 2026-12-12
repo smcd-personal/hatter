@@ -5,7 +5,7 @@
 #     before money, then the larger); nearness allowed and refused at the
 #     15 minute line, and its ranks (workspace, group, hat, compared within
 #     one hat); a passed-over session at the back, back in front when its
-#     slack runs short, and no longer passed over after a request; overload,
+#     slack runs short, and still behind after a request (round robin); overload,
 #     where dropping the cheapest session overall would not make the rest
 #     reachable, and where more than one must go; the exact boundary of each
 #     step; a 5 minute cache session kept out, and queued with quiet off;
@@ -73,7 +73,7 @@ expect "nearness says why" "$(is "$(why "$out" n)" "same workspace")"
 # far behind n has 1260 - 360 = 900 of slack: not over 15 minutes.
 out=$(plan '[E("far"; 1260), E("n"; 3000)]' "$here")
 expect "nearness refused at exactly 15 minutes of slack" "$(is "$(order "$out")" "far n")"
-expect "refused nearness says why" "$(is "$(why "$out" far)" "earliest deadline: a nearer one would leave too little slack")"
+expect "refused nearness says why" "$(is "$(why "$out" far)" "earliest deadline: a preferred one would leave too little slack")"
 out=$(plan '[E("far"; 1261), E("n"; 3000)]' "$here")
 expect "nearness allowed one second over the line" "$(is "$(order "$out")" "n far")"
 out=$(plan '[E("far"; 900), E("n"; 3000)]' "$here")
@@ -91,13 +91,21 @@ expect "ranks say why" "$(is "$(jq -r '[.queue[].why] | join(", ")' <<<"$out")" 
 passed='[{session_id: "p", at: 10}]'
 out=$(plan '[E("p"; 2000), E("q"; 3000)]' null "$passed")
 expect "passed over goes to the back" "$(is "$(order "$out")" "q p")"
-expect "passed over says why" "$(is "$(why "$out" p)" "passed over")"
+expect "passed over says why" "$(is "$(why "$out" p)" "passed over: its turn, left longest ago")"
 expect "passed over is marked" "$(is "$(jq -r '.queue[] | select(.session_id == "p") | .passed' <<<"$out")" "true")"
 out=$(plan '[E("p"; 1260), E("q"; 3000)]' null "$passed")
 expect "passed over returns to the front when its slack runs short" "$(is "$(order "$out")" "p q")"
 expect "and the queue says so" "$(is "$(why "$out" p)" "passed over, back in front: its time is short")"
+# Round robin (#405): answering a session before moving on is a visit; its
+# requests since do not bring it back ahead of the sessions not visited.
 out=$(plan '[E("p"; 2000) + {last_request: 20}, E("q"; 3000)]' null "$passed")
-expect "a request since it was passed over ends it" "$(is "$(order "$out") $(jq -r '.queue[0].passed' <<<"$out")" "p q false")"
+expect "a request since it was left keeps it behind" "$(is "$(order "$out") $(jq -r '.queue[1].passed' <<<"$out")" "q p true")"
+out=$(plan '[E("p"; 2000), E("r"; 2500), E("q"; 3000)]' null '[{session_id: "r", at: 10}, {session_id: "p", at: 20}]')
+expect "never left first, then the one left longest ago" "$(is "$(order "$out")" "q r p")"
+out=$(plan '[E("p"; 1250), E("r"; 3000), E("q"; 3200)]' null '[{session_id: "r", at: 10}, {session_id: "p", at: 20}]')
+expect "the slack guard still wins over the turn" "$(is "$(order "$out") / $(why "$out" p)" "p q r / passed over, back in front: its time is short")"
+out=$(plan '[E("p"; 2000), E("q"; 3000)]' '{session_id: null, hat: "h1", group: "g1", workspace: "w-p"}' "$passed")
+expect "left beats near: a nearer session left with Next waits" "$(is "$(order "$out")" "q p")"
 
 # Overload. a and b cannot both be reached; c, the cheapest overall, can.
 out=$(plan '[E("a"; 240), E("b"; 240) + {ctx: 200000, recache_tokens: 200000}, E("c"; 3600) + {ctx: 1000, recache_tokens: 1000}]')

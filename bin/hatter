@@ -10425,7 +10425,9 @@ def q_near($here):
     elif $here.workspace != null and .workspace == $here.workspace then 0
     elif $here.group != null and .group == $here.group then 1
     else 2 end;
-def q_pref($here): [(if .passed then 1 else 0 end), q_near($here)] + q_edf;
+# Round robin (#405): never left with Next first, then the one left longest
+# ago; nearness, then deadline, within that.
+def q_pref($here): [(.left_at // 0), q_near($here)] + q_edf;
 def q_near_why($n): ["same workspace", "same group", "same hat"][$n];
 
 # Is a session a candidate: warm, needing the user, with a deadline.
@@ -10445,7 +10447,8 @@ def q_reachable($v):
 
 # The order of the sessions that can all be reached. Deadline order, unless
 # every slack stays over Q_ROOM: then, place by place, the most preferred
-# session (not passed over, then nearest) whose choice still leaves every
+# session (never left with Next, else left longest ago, then nearest) whose
+# choice still leaves every
 # slack over Q_ROOM with the rest in deadline order.
 def q_order($v; $here):
     sort_by(q_edf) as $edf
@@ -10464,8 +10467,8 @@ def q_order($v; $here):
             | .placed += [$c | .why = (
                 if $c.session_id != $prefs[0].session_id then
                     (if $c.passed then "passed over, back in front: its time is short"
-                     else "earliest deadline: a nearer one would leave too little slack" end)
-                elif $c.passed then "passed over"
+                     else "earliest deadline: a preferred one would leave too little slack" end)
+                elif $c.passed then "passed over: its turn, left longest ago"
                 elif $n < 3 and $c.session_id != $st.rest[0].session_id then q_near_why($n)
                 else "earliest deadline" end)]
             | .rest |= map(select(.session_id != $c.session_id)))
@@ -10488,8 +10491,9 @@ def queue_plan($here; $passed; $v; $quiet):
     ($here.session_id // null) as $me
     | (if $me == null then null else first(.[] | select(.session_id == $me)) // null end) as $cur
     | map(select($me == null or .session_id != $me) | select(q_candidate)
-          | .session_id as $s | .last_request as $lr
-          | .passed = any($passed[]; .session_id == $s and ($lr == null or $lr <= .at)))
+          | .session_id as $s
+          | .left_at = ([$passed[] | select(.session_id == $s) | .at] | max)
+          | .passed = (.left_at != null))
     | map(select(($quiet and .ttl == 300) | not)) as $long
     | map(select($quiet and .ttl == 300 and .left > 0) | .step = q_step(.left; .left)
           | .why = "5 minute cache: too short to queue") as $short
@@ -10732,8 +10736,9 @@ queue_inputs() {
 }
 
 # queue_mark_passed <session id>: Next left this session for another. Its
-# older line goes, and lines over two days old with it: a request since
-# clears a mark anyway, so an old one says nothing.
+# older line goes, and lines over two days old with it. A mark outlasts the
+# session's requests: answering it before moving on is a visit, and it waits
+# behind the sessions not visited since (#405).
 QUEUE_PASSED_KEEP=172800
 queue_mark_passed() {
     local sid="$1" at tmp
@@ -19570,7 +19575,8 @@ hatter back
 
 hatter next puts the session at the head of the queue in front: its window,
 workspace and tab in cmux. It marks the session you left as passed over, so
-the queue puts it behind the others while there is time. hatter back returns
+the queue puts it behind every session not visited since, even once you have
+answered it (round robin), while there is time. hatter back returns
 to where you were before the last next, once; back and moving by hand mark
 nothing. With nothing in the queue, next says so and stays put. hatter never
 moves you on its own: only these commands do. Without cmux, next prints
