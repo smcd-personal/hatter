@@ -50,7 +50,7 @@ or when a value changes meaning. Adding a field does not change it.
 | `step` | `calm` (slack over 15 minutes), `heads-up` (15 or less), `soon` (5 or less), `now` (2 or less), `lost` (deadline passed) |
 | `loss` | What the deadline takes: `context` (compacted) or `money` (the next prompt writes `recache_tokens` again) |
 | `ctx`, `recache_tokens`, `ttl` | Context in use, tokens re-cached if cold, and the cache lifetime (3600 or 300) |
-| `passed` | Passed over with Next, with no request since |
+| `passed` | Left with Next in the last two days, answered since or not: it waits behind the sessions not visited since (round robin) |
 | `why` | A few words on why it is where it is |
 
 ## Rules
@@ -62,9 +62,10 @@ deadline, and it is waiting on the user (`approval`, `question`, `waiting`,
 **Order.** Earliest deadline first. Ties go to context loss before money,
 then to the larger session.
 
-**Nearness and passed over.** While every session keeps over 15 minutes of
-slack, the queue prefers, place by place, a session not passed over, then
-one near the current tab: same workspace, then same group, then same hat
+**Round robin and nearness.** While every session keeps over 15 minutes of
+slack, the queue prefers, place by place, a session never left with Next,
+then the one left longest ago (so a session you answered and moved on from
+waits until the others have been visited), then one near the current tab: same workspace, then same group, then same hat
 (workspace and group are compared only within one hat). A preferred session
 is placed only if the order that results, with the rest in deadline order,
 still leaves every session over 15 minutes. Otherwise deadline order wins,
@@ -90,7 +91,7 @@ Under `~/.local/state/hatter/queue/` (`$XDG_STATE_HOME` when set):
 | File | Written by | Holds |
 |---|---|---|
 | `snapshot.json` | the autosave timer, every minute, and `next` when its copy is over 50 seconds old (in the background) | the last read of the hats |
-| `passed` | `hatter next` | `<session id> <epoch>` lines, one per session, the session it left; each counts until that session's next request, and lines over two days old are dropped |
+| `passed` | `hatter next` | `<session id> <epoch>` lines, one per session, the session it left and when; a line outlasts the session's requests, and lines over two days old are dropped |
 | `back` | `hatter next` | where it left from, `<window>\|<workspace>\|<pane>\|<surface>` as cmux ids; `hatter back` goes there and removes it |
 | `visit-seconds` | the visit measurement | one whole number of seconds, at least 30 |
 
