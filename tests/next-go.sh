@@ -119,6 +119,36 @@ cmd_back >/dev/null
 expect "back: a closed tab falls back to its workspace" \
     "$(is "$(moves)" "focus-panel --panel SF-GONE;select-workspace --workspace WS1 --window WIN1;focus-window --window WIN1;")"
 
+# cmux shows the terminal title, which an agent sets to its own text, not the
+# tmux window name (#402). The user is on s1, the head, under such a title:
+# found by its surface, left out, and marked passed when next leaves it.
+fresh warm; reset
+saved_tree="$fixture_tree"
+fixture_tree=$(jq -c '(.windows[0].workspaces[0].panes[0].surfaces) |= map(.title = "* agent text \(.id)"
+                         | .selected_in_pane = (.id == "SF-ONE"))' <<<"$fixture_tree")
+cmd_next >/dev/null 2>&1
+expect "here by surface: the session in front is left out, next goes on" "$(is "$(moves)" "focus-panel --panel SF-TWO;")"
+expect "here by surface: the session left is marked passed" "$(is "$(awk '{print $1}' "$q/passed")" "s1")"
+out=$(cmd_next --json 2>/dev/null)
+expect "here by surface: --json names the current session" "$(is "$(jq -r '"\(.here.session_id) \(.current.session_id)"' <<<"$out")" "s1 s1")"
+# Its workspace has no queued session: the map is asked for it alone.
+fresh warm warm cold; reset
+fixture_tree=$(jq -c '(.windows[0].workspaces[0].panes[0].surfaces) |= map(.title = "* agent text"
+                         | .selected_in_pane = (.id == "SF-TWO"))' <<<"$saved_tree")
+out=$(cmd_next --json 2>/dev/null)
+expect "here by surface: found through a map fetched for it" "$(is "$(jq -r '.here.session_id' <<<"$out")" "s2")"
+# A surface the map does not know: no session, as before.
+fixture_tree=$(jq -c '(.windows[0].workspaces[0].panes[0].surfaces) |= map(.title = "* agent text" | .id = "SF-OTHER")' <<<"$saved_tree")
+out=$(cmd_next --json 2>/dev/null)
+expect "here by surface: an unknown surface names no session" "$(is "$(jq -r '"\(.here.session_id) \(.here.workspace)"' <<<"$out")" "null w1")"
+# The pane map cannot be had: no session, as before, and next still goes.
+rm -f "$work/maps/w1"
+out=$(cmd_next --json 2>/dev/null)
+expect "here by surface: no map, no session" "$(is "$(jq -r '"\(.here.session_id) \(.here.workspace)"' <<<"$out")" "null w1")"
+expect "here by surface: no scratch file is left" "$(is "$(ls -A "$q" | grep -c '^\.here')" "0")"
+maps_all
+fixture_tree="$saved_tree"
+
 # Where the user is cannot be told: the move is made, and an older record
 # is not left to send back to the wrong place.
 fresh warm; reset

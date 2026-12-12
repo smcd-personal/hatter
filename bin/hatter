@@ -10630,12 +10630,51 @@ queue_here_in() {
     printf '%s\n' "${w:-null}"
 }
 
-# queue_here <snapshot>: the same, asking cmux for its tree. One call.
+# queue_here_by_surface <snapshot> <here> <surface id> <map file>: here (from
+# queue_where_in) with its session filled in from the focused tab's surface,
+# when the tab name did not name one. cmux shows the terminal title, which an
+# agent sets to its own text, so the tab name seldom matches the tmux window
+# name (#402); the pane map (remote.tmux.pane_surfaces) ties the surface to its
+# tmux window, and the snapshot ties that window to a session.
+queue_here_by_surface() {
+    jq -c --slurpfile snap "$1" --arg sf "$3" --slurpfile m "$4" '
+        if . == null or .session_id != null or $sf == "" then .
+        else . as $h
+             | (first(($m[0] // {}).panes[]? | select(.surface_id == $sf) | .window_id) // null) as $wid
+             | [($snap[0].entries // [])[] | select($wid != null and .hat == $h.hat
+                                                    and .workspace == $h.workspace and .window_id == $wid)] as $e
+             | if ($e | length) == 1 then .session_id = $e[0].session_id else . end end' <<<"$2" 2>/dev/null \
+        || printf '%s\n' "$2"
+}
+
+# queue_here_map <here> <file>: write the pane map of here's workspace to the
+# file, asking cmux, when here names a hat and workspace but no session.
+queue_here_map() {
+    local hat ws dest
+    hat=$(jq -r 'if . != null and .session_id == null then .hat // empty else empty end' <<<"$1" 2>/dev/null) || hat=""
+    ws=$(jq -r '.workspace // empty' <<<"$1" 2>/dev/null) || ws=""
+    [[ -n "$hat" && -n "$ws" ]] || return 0
+    dest=$(jq -r --arg h "$hat" '.hats[$h].ssh // empty' "$CONFIG" 2>/dev/null) || dest=""
+    [[ -n "$dest" ]] && ssh_dest_ok "$dest" || return 0
+    cmux_pane_map "$dest" "$ws" </dev/null > "$2" || rm -f "$2"
+    return 0
+}
+
+# queue_here <snapshot>: the same, asking cmux for its tree, and for the pane
+# map of the workspace in front when its tab name names no session.
 queue_here() {
-    local tree
+    local tree wi here sf map
     have_cmux || { echo null; return 0; }
     tree=$(cmux_json tree --all </dev/null 2>/dev/null) || { echo null; return 0; }
-    queue_here_in "$1" "$tree"
+    wi=$(queue_where_in "$1" "$tree")
+    sf=$(sed -n 1p <<<"$wi"); sf=${sf##*|}
+    here=$(sed -n 2p <<<"$wi"); [[ -n "$here" ]] || here=null
+    map="$QUEUE_DIR/.here.$$"
+    mkdir -p "$QUEUE_DIR" 2>/dev/null || true
+    queue_here_map "$here" "$map"
+    [[ -s "$map" ]] && here=$(queue_here_by_surface "$1" "$here" "$sf" "$map")
+    rm -f "$map"
+    printf '%s\n' "$here"
 }
 
 # queue_doc <snapshot> <here>: the queue document (docs/next-json.md) at
@@ -10861,7 +10900,19 @@ next_go() {
         if [[ -n "$tree" ]]; then
             wi=$(queue_where_in "$snap" "$tree")
             origin=$(sed -n 1p <<<"$wi")
-            [[ -n "$here" ]] || here=$(sed -n 2p <<<"$wi")
+            if [[ -z "$here" ]]; then
+                here=$(sed -n 2p <<<"$wi")
+                # The tab name named no session: by its surface, through the
+                # map already fetched for its workspace, else one asked for now.
+                h=$(jq -r 'if . != null and .session_id == null then "\(.hat)\t\(.workspace)" else empty end' <<<"${here:-null}" 2>/dev/null) || h=""
+                if [[ -n "$h" ]]; then
+                    # Through the environment: awk -v would read a backslash as an escape.
+                    k=$(QH="${h%%$'\t'*}" QW="${h#*$'\t'}" awk -F '\t' '$2 == ENVIRON["QH"] && $3 == ENVIRON["QW"] { print $1; exit }' "$keys" 2>/dev/null)
+                    if [[ -n "$k" && -s "$dir/m.$k" ]]; then cp "$dir/m.$k" "$dir/m.here"
+                    else queue_here_map "$here" "$dir/m.here"; fi
+                    [[ -s "$dir/m.here" ]] && here=$(queue_here_by_surface "$snap" "$here" "${origin##*|}" "$dir/m.here")
+                fi
+            fi
         fi
         [[ -n "$here" ]] || here=null
         doc=$(queue_doc "$snap" "$here") || { next_clean "$dir"; die "could not work out the queue"; }
