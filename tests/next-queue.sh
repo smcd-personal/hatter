@@ -73,7 +73,7 @@ expect "nearness says why" "$(is "$(why "$out" n)" "same workspace")"
 # far behind n has 1260 - 360 = 900 of slack: not over 15 minutes.
 out=$(plan '[E("far"; 1260), E("n"; 3000)]' "$here")
 expect "nearness refused at exactly 15 minutes of slack" "$(is "$(order "$out")" "far n")"
-expect "refused nearness says why" "$(is "$(why "$out" far)" "earliest deadline: a nearer one would leave too little slack")"
+expect "refused nearness says why" "$(is "$(why "$out" far)" "earliest deadline: a preferred one would leave too little slack")"
 out=$(plan '[E("far"; 1261), E("n"; 3000)]' "$here")
 expect "nearness allowed one second over the line" "$(is "$(order "$out")" "n far")"
 out=$(plan '[E("far"; 900), E("n"; 3000)]' "$here")
@@ -91,7 +91,7 @@ expect "ranks say why" "$(is "$(jq -r '[.queue[].why] | join(", ")' <<<"$out")" 
 passed='[{session_id: "p", at: 10}]'
 out=$(plan '[E("p"; 2000), E("q"; 3000)]' null "$passed")
 expect "passed over goes to the back" "$(is "$(order "$out")" "q p")"
-expect "passed over says why" "$(is "$(why "$out" p)" "passed over")"
+expect "passed over says why" "$(is "$(why "$out" p)" "passed over: its turn, left longest ago")"
 expect "passed over is marked" "$(is "$(jq -r '.queue[] | select(.session_id == "p") | .passed' <<<"$out")" "true")"
 out=$(plan '[E("p"; 1260), E("q"; 3000)]' null "$passed")
 expect "passed over returns to the front when its slack runs short" "$(is "$(order "$out")" "p q")"
@@ -102,6 +102,8 @@ out=$(plan '[E("p"; 2000) + {last_request: 20}, E("q"; 3000)]' null "$passed")
 expect "a request since it was left keeps it behind" "$(is "$(order "$out") $(jq -r '.queue[1].passed' <<<"$out")" "q p true")"
 out=$(plan '[E("p"; 2000), E("r"; 2500), E("q"; 3000)]' null '[{session_id: "r", at: 10}, {session_id: "p", at: 20}]')
 expect "never left first, then the one left longest ago" "$(is "$(order "$out")" "q r p")"
+out=$(plan '[E("p"; 1250), E("r"; 3000), E("q"; 3200)]' null '[{session_id: "r", at: 10}, {session_id: "p", at: 20}]')
+expect "the slack guard still wins over the turn" "$(is "$(order "$out") / $(why "$out" p)" "p q r / passed over, back in front: its time is short")"
 out=$(plan '[E("p"; 2000), E("q"; 3000)]' '{session_id: null, hat: "h1", group: "g1", workspace: "w-p"}' "$passed")
 expect "left beats near: a nearer session left with Next waits" "$(is "$(order "$out")" "q p")"
 

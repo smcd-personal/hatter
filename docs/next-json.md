@@ -65,7 +65,8 @@ then to the larger session.
 **Round robin and nearness.** While every session keeps over 15 minutes of
 slack, the queue prefers, place by place, a session never left with Next,
 then the one left longest ago (so a session you answered and moved on from
-waits until the others have been visited), then one near the current tab: same workspace, then same group, then same hat
+waits until the others have been visited; sessions that start waiting keep
+going ahead of it until its slack runs short), then one near the current tab: same workspace, then same group, then same hat
 (workspace and group are compared only within one hat). A preferred session
 is placed only if the order that results, with the rest in deadline order,
 still leaves every session over 15 minutes. Otherwise deadline order wins,

@@ -10447,7 +10447,8 @@ def q_reachable($v):
 
 # The order of the sessions that can all be reached. Deadline order, unless
 # every slack stays over Q_ROOM: then, place by place, the most preferred
-# session (left with Next least recently, then nearest) whose choice still leaves every
+# session (never left with Next, else left longest ago, then nearest) whose
+# choice still leaves every
 # slack over Q_ROOM with the rest in deadline order.
 def q_order($v; $here):
     sort_by(q_edf) as $edf
@@ -10466,8 +10467,8 @@ def q_order($v; $here):
             | .placed += [$c | .why = (
                 if $c.session_id != $prefs[0].session_id then
                     (if $c.passed then "passed over, back in front: its time is short"
-                     else "earliest deadline: a nearer one would leave too little slack" end)
-                elif $c.passed then "passed over"
+                     else "earliest deadline: a preferred one would leave too little slack" end)
+                elif $c.passed then "passed over: its turn, left longest ago"
                 elif $n < 3 and $c.session_id != $st.rest[0].session_id then q_near_why($n)
                 else "earliest deadline" end)]
             | .rest |= map(select(.session_id != $c.session_id)))
