@@ -137,6 +137,10 @@ n=$(moves)
 [[ "$n" == 1 ]] || { cat "$work/calls" >&2; fail "one owner: the pass moved $n times, want 1"; }
 [[ "$(where shared)" == W1 ]] || fail "one owner: shared is in '$(where shared)', want W1 (alpha's)"
 [[ "$(recorded_by shared)" == "Unassigned@alpha" ]] || fail "one owner: recorded by '$(recorded_by shared)'"
+# The move is noted, so the watcher does not take the reorders it causes for
+# news (tests/watch.sh has the watcher's side).
+grep -q ' X1$' "$work/cfg/hatter/autosave/self-moves" 2>/dev/null \
+    || fail "one owner: the move was not noted for the watcher: $(cat "$work/cfg/hatter/autosave/self-moves" 2>&1)"
 run "$PASS" >/dev/null
 n=$(moves)
 [[ "$n" == 0 ]] || fail "one owner: the second pass moved $n times, want 0"

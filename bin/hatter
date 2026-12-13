@@ -12043,7 +12043,9 @@ cmd_group() {
 # A session two of the hats record has two homes, and sending it to one would
 # have the other's pass send it back, without end (#407). So such a session is
 # not moved at all, and said once (sibling_claims_note); heal_sibling_claims
-# clears the cases that are hatter's own doing before this runs.
+# clears the cases that are hatter's own doing before this runs. Each move is
+# noted for the watcher (self_move_note), which then does not take the
+# reorders it causes for a change to sync.
 SIBLINGS_MOVED=0
 SIBLINGS_TOUCHED=""
 settle_siblings() {
@@ -12071,6 +12073,7 @@ settle_siblings() {
     while IFS=$'\x1f' read -r id title to owner there; do
         [[ -n "$id" ]] || continue
         if cmux_change move-workspace-to-window --workspace "$id" --window "$to" >/dev/null 2>&1 </dev/null; then
+            self_move_note "$id"
             echo "  $owner / $title: moved from $there's window to its own" >&2
             SIBLINGS_MOVED=$((SIBLINGS_MOVED + 1))
             grep -qxF -- "$to" <<<"$SIBLINGS_TOUCHED" || SIBLINGS_TOUCHED+="$to"$'\n'
@@ -12201,6 +12204,38 @@ heal_sibling_claims() {
         echo "  $s: recorded under $from and $keep, which share a server; kept for $keep, out of $from's $UNASSIGNED" >&2
     done <<<"$drops"
     return 0
+}
+
+# The watcher acts on cmux's events, and a settle that moves a workspace
+# between sibling windows makes some: cmux reorders both windows once it has
+# moved. Those are hatter's doing, already settled, and a sync for them is a
+# second pass that has nothing to do, or, while a session had two owners,
+# moved it straight back (#407). So each move is noted here, one
+# "<epoch> <workspace id>" line, and the watcher passes over a reorder of only
+# workspaces moved in the last WATCH_SELF_MOVES_TTL seconds (watch_own_moves).
+WATCH_SELF_MOVES_TTL=20
+self_move_note() {
+    local f="$AUTOSAVE_DIR/self-moves" now
+    [[ -n "$1" ]] || return 0
+    mkdir -p "$AUTOSAVE_DIR" 2>/dev/null || return 0
+    now=$(date +%s)
+    { awk -v now="$now" -v ttl="$WATCH_SELF_MOVES_TTL" '$1 + ttl >= now' "$f" 2>/dev/null || true
+      printf '%s %s\n' "$now" "$(upper "$1")"; } > "$f.$$" 2>/dev/null \
+        && mv -f "$f.$$" "$f" 2>/dev/null || rm -f "$f.$$"
+    return 0
+}
+
+# watch_own_moves <ids, comma-separated>: whether hatter itself moved every
+# one of them in the last WATCH_SELF_MOVES_TTL seconds.
+watch_own_moves() {
+    local f="$AUTOSAVE_DIR/self-moves"
+    [[ -n "$1" && -s "$f" ]] || return 1
+    awk -v now="$(date +%s)" -v ttl="$WATCH_SELF_MOVES_TTL" -v ids="$(upper "$1")" '
+        BEGIN { n = split(ids, want, ",") }
+        $1 + ttl >= now { mine[$2] = 1 }
+        END { if (n == 0) exit 1
+              for (i = 1; i <= n; i++) if (want[i] == "" || !(want[i] in mine)) exit 1
+              exit 0 }' "$f"
 }
 
 # settle_ungrouped <hat> <window> <live sessions> [windows] [groups] [workspaces]
@@ -13465,6 +13500,9 @@ WATCH_MAX_WAIT=5     # but never hold an action longer than this
 #                           new window's placeholder. Nor is one replayed
 #                           from more than a minute ago (the cursor), which
 #                           nobody has just added.
+#   reordered<TAB>ids       a window's order changed, moving these workspaces
+#                           (comma-separated); a sync, unless hatter itself
+#                           just moved every one of them (watch_own_moves)
 #   sync                    the layout changed
 # and "eof" once the stream ends. Heartbeats are asked for and dropped here:
 # they keep a stream whose reader has gone from outliving it for long.
@@ -13530,6 +13568,9 @@ WATCH_JQ='def at: (.occurred_at // "" | tostring | sub("[.][0-9]+"; "") | (try f
                    and ((($p.tab_count // 0) | tonumber? // 0) > 1))
             and ((($e | at) // now) > (now - 60))
          then .out = "created\t\($e.workspace_id // $e.payload.workspace_id? // "")\t\($e.payload.title)"
+       elif $e.name == "workspace.reordered"
+            and ([$e.payload | objects | .moved_workspace_ids? | arrays | .[] | strings] | length > 0)
+         then .out = "reordered\t\([$e.payload.moved_workspace_ids[] | strings | gsub("[\t\n\r,]"; "")] | join(","))"
        elif (($e.name // "") | tostring | test("^(workspace[.](created|closed|reordered)|surface[.](created|closed))$"))
          then .out = "sync"
        else . end;
@@ -15587,6 +15628,15 @@ watch_stream() {
                         [[ -z "${HATTER_WATCH_DRY:-}" ]] || echo "noted $w ($sf)"
                     fi
                     sync=1 ;;
+                reordered$'\t'*)
+                    # The order cmux settled on after a move of hatter's own
+                    # between sibling windows: no news, and a sync for it is
+                    # how one move became a loop (#407).
+                    if watch_own_moves "${line#reordered?}"; then
+                        [[ -z "${HATTER_WATCH_DRY:-}" ]] || echo "own move ${line#reordered?}"
+                    else
+                        sync=1
+                    fi ;;
                 sync) sync=1 ;;
                 eof) break ;;
             esac
@@ -19085,7 +19135,9 @@ Snapshots of config.json, kept separately from git.
 The watcher reacts at once but only to what cmux reports: renames and group
 changes send no event, so the timer still catches those within a minute, and
 anything that happened while the watcher was down. It restarts itself when
-hatter is reinstalled. Log: ~/.config/hatter/autosave/watch.log
+hatter is reinstalled. A reorder that only follows hatter's own move of a
+workspace between two hats' windows (see: hatter help hat) is not synced
+again. Log: ~/.config/hatter/autosave/watch.log
 
 A workspace you add with cmux's own New Workspace is a local shell on the Mac.
 In a hat's window the watcher takes it for a new remote workspace: 10 seconds
