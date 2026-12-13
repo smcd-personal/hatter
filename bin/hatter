@@ -1016,8 +1016,16 @@ remember_session() {
     # A session the group already records keeps its place in the group's
     # order: a reattach goes through here, and deleting and adding it again
     # moved it to the end, which the workspace's placing then followed (#341).
+    # A hat on the same server is the exception: it shares the tmux, so the
+    # name there is this very session, and an Unassigned of that hat that
+    # records it lets go, or the session would have two homes (#407).
     jq_write --arg g "$group" --arg s "$session" '
         (.groups[$g].hat // null) as $h
+        | (if $h == null then "" else .hats[$h].ssh // "" end) as $ssh
+        | ([.hats | to_entries[] | select($ssh != "" and .key != $h and .value.ssh == $ssh) | .key]) as $sib
+        | .groups |= with_entries(if .value.managed == true and (.value.hat as $x | $sib | index($x))
+                                     and .value.sessions
+                                  then del(.value.sessions[$s]) else . end)
         | if (.groups[$g].sessions // {}) | has($s) then
             .groups |= with_entries(if .key != $g and (.value.hat // null) == $h and .value.sessions
                                     then del(.value.sessions[$s]) else . end)
@@ -12031,15 +12039,25 @@ cmd_group() {
 # Sets SIBLINGS_MOVED to how many it moved, and adds each window it moved one
 # into to SIBLINGS_TOUCHED, one per line: what a caller read of those windows
 # is stale. Never fails. A hat with no sibling costs one config read.
+#
+# A session two of the hats record has two homes, and sending it to one would
+# have the other's pass send it back, without end (#407). So such a session is
+# not moved at all, and said once (sibling_claims_note); heal_sibling_claims
+# clears the cases that are hatter's own doing before this runs. Each move is
+# noted for the watcher (self_move_note), which then does not take the
+# reorders it causes for a change to sync.
 SIBLINGS_MOVED=0
 SIBLINGS_TOUCHED=""
 settle_siblings() {
-    local hat="$1" win="$2" live="$3" host sibs sib sw took=0 plan="" id title to owner there
+    local hat="$1" win="$2" live="$3" host sibs sib sw took=0 plan="" id title to owner there twice
     SIBLINGS_MOVED=0
     host=$(hat_ssh "$hat" 2>/dev/null) || return 0
     sibs=$(cfg --arg h "$host" --arg l "$hat" '.hats | to_entries[]
               | select(.key != $l and .value.ssh == $h and (.value.disabled | not)) | .key')
     [[ -n "$sibs" && -n "$win" ]] || return 0
+    twice=$(cfg -c --arg l "$hat" --arg live "$live" "$SIBLING_CLAIMS_JQ"' | [.[] | .s as $s
+              | select($live | split("\n") | index($s)) | {s: .s, hats: [.claims[].hat] | unique}]') || twice='[]'
+    sibling_claims_note "$host" "$twice"
 
     # Plan from one look at cmux, then let go of it before changing anything.
     if [[ "$CMUX_SNAP" != 1 ]]; then cmux_snapshot; took=1; fi
@@ -12047,14 +12065,15 @@ settle_siblings() {
         [[ -n "$sib" ]] || continue
         sw=$(find_hat_window "$sib" 2>/dev/null) || sw=""
         [[ -n "$sw" && "$sw" != "$win" ]] || continue
-        plan+="$(sibling_plan "$sw" "$win" "$hat" "$sib" "$live")"$'\n'
-        plan+="$(sibling_plan "$win" "$sw" "$sib" "$hat" "$live")"$'\n'
+        plan+="$(sibling_plan "$sw" "$win" "$hat" "$sib" "$live" "$twice")"$'\n'
+        plan+="$(sibling_plan "$win" "$sw" "$sib" "$hat" "$live" "$twice")"$'\n'
     done <<<"$sibs"
     [[ "$took" == 1 ]] && cmux_snapshot_drop
 
     while IFS=$'\x1f' read -r id title to owner there; do
         [[ -n "$id" ]] || continue
         if cmux_change move-workspace-to-window --workspace "$id" --window "$to" >/dev/null 2>&1 </dev/null; then
+            self_move_note "$id"
             echo "  $owner / $title: moved from $there's window to its own" >&2
             SIBLINGS_MOVED=$((SIBLINGS_MOVED + 1))
             grep -qxF -- "$to" <<<"$SIBLINGS_TOUCHED" || SIBLINGS_TOUCHED+="$to"$'\n'
@@ -12065,28 +12084,158 @@ settle_siblings() {
     return 0
 }
 
-# sibling_plan <from window> <to window> <owner hat> <from hat> <live sessions>
+# sibling_plan <from window> <to window> <owner hat> <from hat> <live sessions> [<twice>]
 # The workspaces of <owner hat>'s running sessions that are out of place in
 # <from hat>'s window, as settle_siblings moves them: one line each,
 # "<workspace>\x1f<title>\x1f<to window>\x1f<owner hat>\x1f<from hat>".
+# <twice> is settle_siblings' JSON list of sessions more than one hat records;
+# none of those is planned.
 sibling_plan() {
-    local from="$1" to="$2" owner="$3" there="$4" live="$5" ws gs
+    local from="$1" to="$2" owner="$3" there="$4" live="$5" twice="${6:-[]}" ws gs
     ws=$(window_ws_json "$from" 2>/dev/null) || return 0
     gs=$(window_groups_json "$from" 2>/dev/null) || return 0
     jq -r --argjson g "$gs" --arg live "$live" --arg to "$to" --arg o "$owner" --arg t "$there" \
+          --argjson twice "$twice" \
           --argjson own "$(cfg -c --arg l "$owner" '[.groups | to_entries[] | select(.value.hat == $l)
                              | .value.sessions | keys_unsorted[]?]')" \
           --argjson theirs "$(cfg -c --arg l "$there" '[.groups | to_entries[]
                              | select(.value.hat == $l and (.value.managed | not))
                              | (.value.name // .key)]')" '
         ($live | split("\n")) as $l
+        | [$twice[]?.s] as $two
         # Each workspace in a real group of the hat whose window this is.
         | ([$g.groups[]? | select(.name as $n | $theirs | index($n)) | .member_workspace_ids[]?]) as $kept
         | .workspaces[]?
         | select((.title // "") as $x | ($own | index($x)) and ($l | index($x)))
+        | select((.title // "") as $x | $two | index($x) | not)
         | select(.id as $i | $kept | index($i) | not)
         | [.id, .title, $to, $o, $t] | join("\u001f")' <<<"$ws" 2>/dev/null || true
     return 0
+}
+
+# The sessions that groups of two or more hats on <hat>'s server record,
+# counting only hats that are not disabled: hats on one server share its tmux,
+# so they are one session with two owners. Run as cfg --arg l <hat>; prints a
+# JSON list of {s: <session>, claims: [{hat, g: <group key>, m: <managed>}]},
+# empty for a hat with no ssh destination.
+SIBLING_CLAIMS_JQ='.hats[$l].ssh as $h
+    | if ($h // "") == "" then [] else
+        [.hats | to_entries[] | select(.value.ssh == $h and (.value.disabled | not)) | .key] as $on
+        | [.groups | to_entries[] | select(.value.hat as $x | $on | index($x))
+           | {hat: .value.hat, g: .key, m: (.value.managed == true), ss: (.value.sessions // {} | keys_unsorted)}
+           | {hat, g, m, s: .ss[]}]
+        | group_by(.s)
+        | map(select(([.[].hat] | unique | length) > 1) | {s: .[0].s, claims: map({hat, g, m})})
+      end'
+
+# sibling_claims_note <host> <twice>: say each session settle_siblings leaves
+# alone because more than one hat records it, once, not at every pass. What
+# was said is kept per server in the autosave directory, and a session that
+# no longer has two owners is let go of, so it is said again if it comes back.
+sibling_claims_note() {
+    local host="$1" twice="$2" f="$AUTOSAVE_DIR/sibling-claims" said s hats rest
+    said=$(awk -F '\037' -v h="$host" '$1 == h { print $2 }' "$f" 2>/dev/null) || said=""
+    [[ "$twice" != '[]' || -n "$said" ]] || return 0
+    while IFS=$'\x1f' read -r s hats; do
+        [[ -n "$s" ]] || continue
+        grep -qxF -- "$s" <<<"$said" && continue
+        warn "'$s' is recorded under more than one hat on $host ($hats), so its workspace is left where it is: keep it in one group (hatter new $(watch_word "$s") --group <name>)"
+    done < <(jq -r '.[] | [.s, (.hats | join(", "))] | join("\u001f")' <<<"$twice")
+    mkdir -p "$AUTOSAVE_DIR" 2>/dev/null || return 0
+    rest=$(awk -F '\037' -v h="$host" '$1 != h' "$f" 2>/dev/null) || rest=""
+    { [[ -z "$rest" ]] || printf '%s\n' "$rest"
+      jq -r --arg h "$host" '.[] | "\($h)\u001f\(.s)"' <<<"$twice"; } > "$f.$$" 2>/dev/null \
+        && mv -f "$f.$$" "$f" 2>/dev/null || rm -f "$f.$$"
+    return 0
+}
+
+# heal_sibling_claims <hat>: hats on one server share its sessions, and a
+# session two of them record has two owners, whose windows settle_siblings
+# would pass its workspace between for ever (#407). Each is left with one
+# owner where hatter made the second itself: only Unassigned groups give way,
+# never a group the user made. A session some real group records leaves every
+# Unassigned; one that only Unassigned groups record stays in one: that of the
+# hat whose window shows its workspace, else the first of them by name. Where
+# its workspace is cannot be known while cmux cannot be read, and then nothing
+# changes this time. Two real groups are left as they are, for the user.
+# The config is backed up before it changes. Costs one config read when no
+# session is recorded twice.
+heal_sibling_claims() {
+    local hat="$1" twice hats h w shown='{}' took=0 drops s from g keep
+    twice=$(cfg -c --arg l "$hat" "$SIBLING_CLAIMS_JQ") || return 0
+    [[ "$twice" != '[]' ]] || return 0
+    # Where each claiming hat's window is, and what it shows, only when needed:
+    # a session real groups record needs no look at cmux.
+    if jq -e 'any(.[]; [.claims[] | select(.m | not)] | length == 0)' <<<"$twice" >/dev/null; then
+        cmux_alive || return 0
+        if [[ "$CMUX_SNAP" != 1 ]]; then cmux_snapshot; took=1; fi
+        [[ "$CMUX_SNAP" == 1 ]] || return 0
+        hats=$(jq -r '[.[].claims[].hat] | unique[]' <<<"$twice")
+        while IFS= read -r h; do
+            [[ -n "$h" ]] || continue
+            w=$(find_hat_window "$h" 2>/dev/null) || w=""
+            [[ -n "$w" ]] || continue
+            shown=$(jq -c --arg h "$h" --argjson ws "$(window_ws_json "$w" 2>/dev/null || echo '{}')" \
+                '.[$h] = [$ws.workspaces[]?.title // empty]' <<<"$shown")
+        done <<<"$hats"
+        [[ "$took" == 1 ]] && cmux_snapshot_drop
+    fi
+    # "<session>\x1f<hat it leaves>\x1f<its group>\x1f<hat it stays with>"
+    drops=$(jq -r --argjson shown "$shown" '.[] | .s as $s
+        | [.claims[] | select(.m | not)] as $real
+        | [.claims[] | select(.m)] as $man
+        | if ($man | length) == 0 then empty
+          elif ($real | length) > 0 then
+            ([$real[].hat] | unique | join(", ")) as $k | $man[] | [$s, .hat, .g, $k]
+          else
+            ([$man[].hat] | unique) as $hs
+            | (first($hs[] | select(. as $x | ($shown[$x] // []) | index($s))) // $hs[0]) as $k
+            | $man[] | select(.hat != $k) | [$s, .hat, .g, $k]
+          end
+        | join("\u001f")' <<<"$twice")
+    [[ -n "$drops" ]] || return 0
+    backup_config
+    jq_write --argjson d "$(jq -R 'split("\u001f") | {s: .[0], g: .[2]}' <<<"$drops" | jq -sc .)" '
+        reduce $d[] as $x (.; if .groups[$x.g].managed == true
+                              then del(.groups[$x.g].sessions[$x.s]) else . end)
+        | '"$PRUNE_UNASSIGNED"
+    while IFS=$'\x1f' read -r s from g keep; do
+        [[ -n "$s" ]] || continue
+        echo "  $s: recorded under $from and $keep, which share a server; kept for $keep, out of $from's $UNASSIGNED" >&2
+    done <<<"$drops"
+    return 0
+}
+
+# The watcher acts on cmux's events, and a settle that moves a workspace
+# between sibling windows makes some: cmux reorders both windows once it has
+# moved. Those are hatter's doing, already settled, and a sync for them is a
+# second pass that has nothing to do, or, while a session had two owners,
+# moved it straight back (#407). So each move is noted here, one
+# "<epoch> <workspace id>" line, and the watcher passes over a reorder of only
+# workspaces moved in the last WATCH_SELF_MOVES_TTL seconds (watch_own_moves).
+WATCH_SELF_MOVES_TTL=20
+self_move_note() {
+    local f="$AUTOSAVE_DIR/self-moves" now
+    [[ -n "$1" ]] || return 0
+    mkdir -p "$AUTOSAVE_DIR" 2>/dev/null || return 0
+    now=$(date +%s)
+    { awk -v now="$now" -v ttl="$WATCH_SELF_MOVES_TTL" '$1 + ttl >= now' "$f" 2>/dev/null || true
+      printf '%s %s\n' "$now" "$(upper "$1")"; } > "$f.$$" 2>/dev/null \
+        && mv -f "$f.$$" "$f" 2>/dev/null || rm -f "$f.$$"
+    return 0
+}
+
+# watch_own_moves <ids, comma-separated>: whether hatter itself moved every
+# one of them in the last WATCH_SELF_MOVES_TTL seconds.
+watch_own_moves() {
+    local f="$AUTOSAVE_DIR/self-moves"
+    [[ -n "$1" && -s "$f" ]] || return 1
+    awk -v now="$(date +%s)" -v ttl="$WATCH_SELF_MOVES_TTL" -v ids="$(upper "$1")" '
+        BEGIN { n = split(ids, want, ",") }
+        $1 + ttl >= now { mine[$2] = 1 }
+        END { if (n == 0) exit 1
+              for (i = 1; i <= n; i++) if (want[i] == "" || !(want[i] in mine)) exit 1
+              exit 0 }' "$f"
 }
 
 # settle_ungrouped <hat> <window> <live sessions> [windows] [groups] [workspaces]
@@ -12112,6 +12261,9 @@ settle_ungrouped() {
     key=$(unassigned_key "$hat")
     host=$(hat_ssh "$hat")
 
+    # 0. A session a sibling hat records as well has two homes (#407).
+    heal_sibling_claims "$hat"
+
     # 1. The config. The caller's list may be minutes old (the rack's is), so
     # anything about to be recorded is checked against the server once more.
     un=$(hat_unrecorded "$hat" "$live")
@@ -12136,10 +12288,14 @@ settle_ungrouped() {
     done <<<"$un"
     if [[ "$entries" != '{}' ]]; then
         group_exists "$key" || register_group "$key" "$hat"
-        # Checked again inside the write: a session some group of the hat has
-        # recorded since (another hatter, say) stays where it was put.
+        # Checked again inside the write: a session some group of the hat, or
+        # of a hat on the same server, has recorded since (another hatter, say)
+        # stays where it was put. Recorded here as well, it would have two
+        # homes (#407).
         jq_write --arg g "$key" --arg l "$hat" --argjson e "$entries" '
-            ([.groups | to_entries[] | select(.key != $g and .value.hat == $l)
+            .hats[$l].ssh as $h
+            | ([.hats | to_entries[] | select(.key == $l or (($h // "") != "" and .value.ssh == $h)) | .key]) as $same
+            | ([.groups | to_entries[] | select(.key != $g and (.value.hat as $x | $same | index($x)))
               | .value.sessions // {} | keys_unsorted[]]) as $taken
             | .groups[$g].sessions += ($e | with_entries(select(.key as $s | $taken | index($s) | not)))
             | '"$PRUNE_UNASSIGNED"
@@ -12471,6 +12627,17 @@ sync_once() {
         # which changes nothing, nothing is said about where a session is, and
         # settling is told not to touch cmux for this hat ("-"), so it cannot
         # make a second Unassigned.
+        # What hats on the same server record: their sessions run here too,
+        # and cmux mirrors them into this window as well. One of them shown in
+        # this window's Unassigned is a stray for settle_siblings to send home,
+        # not a session of this hat's; recorded here too, it would have two
+        # homes, and go back and forth between them (#407).
+        local sibrec
+        sibrec=$(cfg --arg l "$hat" --arg h "$host" '
+            [.hats | to_entries[] | select(.key != $l and ($h != "") and .value.ssh == $h
+                                           and (.value.disabled | not)) | .key] as $sib
+            | .groups[] | select(.hat as $x | $sib | index($x)) | .sessions // {} | keys_unsorted[]')
+
         local gread=1 wread=1 cmux_read=1
         groups_json=$(window_groups_json "$w" 2>/dev/null) || { groups_json='{"groups":[]}'; gread=0; }
         ws_json=$(window_ws_json "$w" 2>/dev/null) || { ws_json='{"workspaces":[]}'; wread=0; }
@@ -12526,6 +12693,10 @@ sync_once() {
                 title=$(jq -r --arg r "$wref" '.workspaces[] | select(.id==$r) | .title' <<<"$ws_json")
                 [[ -z "$title" || "$title" == "null" ]] && continue
                 grep -qxF "$title" <<<"$live" || continue
+                if [[ "$gname" == "$UNASSIGNED" ]] && grep -qxF -- "$title" <<<"$sibrec"; then
+                    echo "  $hat / $gname / $title  left to the hat on this server that records it"
+                    continue
+                fi
 
                 windows=$(jq -c --arg s "$title" '.[$s] // []' <<<"$wjson")
                 renamed+=$(jq -r --arg h "$host" '.[] | select(.was) | "\($h)\u001f\(.id)"' <<<"$windows")$'\n'
@@ -13329,6 +13500,9 @@ WATCH_MAX_WAIT=5     # but never hold an action longer than this
 #                           new window's placeholder. Nor is one replayed
 #                           from more than a minute ago (the cursor), which
 #                           nobody has just added.
+#   reordered<TAB>ids       a window's order changed, moving these workspaces
+#                           (comma-separated); a sync, unless hatter itself
+#                           just moved every one of them (watch_own_moves)
 #   sync                    the layout changed
 # and "eof" once the stream ends. Heartbeats are asked for and dropped here:
 # they keep a stream whose reader has gone from outliving it for long.
@@ -13394,6 +13568,9 @@ WATCH_JQ='def at: (.occurred_at // "" | tostring | sub("[.][0-9]+"; "") | (try f
                    and ((($p.tab_count // 0) | tonumber? // 0) > 1))
             and ((($e | at) // now) > (now - 60))
          then .out = "created\t\($e.workspace_id // $e.payload.workspace_id? // "")\t\($e.payload.title)"
+       elif $e.name == "workspace.reordered"
+            and ([$e.payload | objects | .moved_workspace_ids? | arrays | .[] | strings] | length > 0)
+         then .out = "reordered\t\([$e.payload.moved_workspace_ids[] | strings | gsub("[\t\n\r,]"; "")] | join(","))"
        elif (($e.name // "") | tostring | test("^(workspace[.](created|closed|reordered)|surface[.](created|closed))$"))
          then .out = "sync"
        else . end;
@@ -15451,6 +15628,15 @@ watch_stream() {
                         [[ -z "${HATTER_WATCH_DRY:-}" ]] || echo "noted $w ($sf)"
                     fi
                     sync=1 ;;
+                reordered$'\t'*)
+                    # The order cmux settled on after a move of hatter's own
+                    # between sibling windows: no news, and a sync for it is
+                    # how one move became a loop (#407).
+                    if watch_own_moves "${line#reordered?}"; then
+                        [[ -z "${HATTER_WATCH_DRY:-}" ]] || echo "own move ${line#reordered?}"
+                    else
+                        sync=1
+                    fi ;;
                 sync) sync=1 ;;
                 eof) break ;;
             esac
@@ -18949,7 +19135,9 @@ Snapshots of config.json, kept separately from git.
 The watcher reacts at once but only to what cmux reports: renames and group
 changes send no event, so the timer still catches those within a minute, and
 anything that happened while the watcher was down. It restarts itself when
-hatter is reinstalled. Log: ~/.config/hatter/autosave/watch.log
+hatter is reinstalled. A reorder that only follows hatter's own move of a
+workspace between two hats' windows (see: hatter help hat) is not synced
+again. Log: ~/.config/hatter/autosave/watch.log
 
 A workspace you add with cmux's own New Workspace is a local shell on the Mac.
 In a hat's window the watcher takes it for a new remote workspace: 10 seconds
@@ -19847,6 +20035,16 @@ other's window; restore and sync move them back to their own hat's window.
 One you drag into a group of the other hat stays there. A hat whose sessions
 are all in the other's window, as after `hat add` takes over some of its
 groups, gets a new window at its next restore.
+
+A session on such a server belongs to one of the hats only. One that no group
+records goes into the Unassigned of one hat, never of two, and one that a
+group of either hat records stays out of the other's Unassigned. When the
+config already records a session under two of them, a real group keeps it
+over an Unassigned, and between two Unassigned groups the hat whose window
+shows it keeps it (else the first hat by name); the config is backed up
+first. A session two real groups record is yours to settle: it is moved
+between no windows until it is in one group (`hatter new <session> --group
+<name>`), and sync says so once.
 
 Disabling a hat keeps its shape and ends what runs in it. It syncs first, so
 the config holds the hat's groups, workspaces and tabs as they are now; asks

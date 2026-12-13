@@ -142,6 +142,27 @@ SLEEP 3")
 expect "no sync while the lock is held" \
     "$([[ "$(grep -c '^sync' <<<"$out")" == 1 ]] && echo y)" "$out"
 
+# A reorder of only workspaces hatter itself just moved between sibling
+# windows is its own doing, and is not synced: a sync for it was how one move
+# became a loop (#407). One of a workspace it did not move, or moved too long
+# ago, still syncs, as does one that names no workspace (the burst above).
+reord() { printf '{"type":"event","name":"workspace.reordered","workspace_id":"%s","payload":{"moved_workspace_ids":[%s]}}\n' "$1" "$2"; }
+mkdir -p "$work/ownmove/config/hatter/autosave"
+printf '%s WS-M\n%s WS-N\n%s WS-OLD\n' "$(date +%s)" "$(date +%s)" "$(( $(date +%s) - 300 ))" \
+    > "$work/ownmove/config/hatter/autosave/self-moves"
+out=$(watch ownmove <<<"$ack
+SLEEP 2
+$(reord ws-m '"ws-m","WS-N"')
+SLEEP 2
+$(reord WS-M '"WS-M","WS-X"')
+SLEEP 2
+$(reord WS-OLD '"WS-OLD"')
+SLEEP 2")
+expect "a reorder of hatter's own moves does not sync" \
+    "$(grep -qx 'own move ws-m,WS-N' <<<"$out" && echo y)" "$out"
+expect "  one that also moved another workspace does, as does one of an old move" \
+    "$([[ "$(grep -c '^sync' <<<"$out")" == 3 ]] && echo y)" "$out"
+
 # The event journal (#204): every frame but heartbeats, filed by the day the
 # event happened; days past the limit are dropped when a stream opens.
 j="$work/journal/config/hatter/autosave/events"
