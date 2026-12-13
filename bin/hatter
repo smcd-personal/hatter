@@ -1016,8 +1016,16 @@ remember_session() {
     # A session the group already records keeps its place in the group's
     # order: a reattach goes through here, and deleting and adding it again
     # moved it to the end, which the workspace's placing then followed (#341).
+    # A hat on the same server is the exception: it shares the tmux, so the
+    # name there is this very session, and an Unassigned of that hat that
+    # records it lets go, or the session would have two homes (#407).
     jq_write --arg g "$group" --arg s "$session" '
         (.groups[$g].hat // null) as $h
+        | (if $h == null then "" else .hats[$h].ssh // "" end) as $ssh
+        | ([.hats | to_entries[] | select($ssh != "" and .key != $h and .value.ssh == $ssh) | .key]) as $sib
+        | .groups |= with_entries(if .value.managed == true and (.value.hat as $x | $sib | index($x))
+                                     and .value.sessions
+                                  then del(.value.sessions[$s]) else . end)
         | if (.groups[$g].sessions // {}) | has($s) then
             .groups |= with_entries(if .key != $g and (.value.hat // null) == $h and .value.sessions
                                     then del(.value.sessions[$s]) else . end)
@@ -12089,6 +12097,78 @@ sibling_plan() {
     return 0
 }
 
+# The sessions that groups of two or more hats on <hat>'s server record,
+# counting only hats that are not disabled: hats on one server share its tmux,
+# so they are one session with two owners. Run as cfg --arg l <hat>; prints a
+# JSON list of {s: <session>, claims: [{hat, g: <group key>, m: <managed>}]},
+# empty for a hat with no ssh destination.
+SIBLING_CLAIMS_JQ='.hats[$l].ssh as $h
+    | if ($h // "") == "" then [] else
+        [.hats | to_entries[] | select(.value.ssh == $h and (.value.disabled | not)) | .key] as $on
+        | [.groups | to_entries[] | select(.value.hat as $x | $on | index($x))
+           | {hat: .value.hat, g: .key, m: (.value.managed == true), ss: (.value.sessions // {} | keys_unsorted)}
+           | {hat, g, m, s: .ss[]}]
+        | group_by(.s)
+        | map(select(([.[].hat] | unique | length) > 1) | {s: .[0].s, claims: map({hat, g, m})})
+      end'
+
+# heal_sibling_claims <hat>: hats on one server share its sessions, and a
+# session two of them record has two owners, whose windows settle_siblings
+# would pass its workspace between for ever (#407). Each is left with one
+# owner where hatter made the second itself: only Unassigned groups give way,
+# never a group the user made. A session some real group records leaves every
+# Unassigned; one that only Unassigned groups record stays in one: that of the
+# hat whose window shows its workspace, else the first of them by name. Where
+# its workspace is cannot be known while cmux cannot be read, and then nothing
+# changes this time. Two real groups are left as they are, for the user.
+# The config is backed up before it changes. Costs one config read when no
+# session is recorded twice.
+heal_sibling_claims() {
+    local hat="$1" twice hats h w shown='{}' took=0 drops s from g keep
+    twice=$(cfg -c --arg l "$hat" "$SIBLING_CLAIMS_JQ") || return 0
+    [[ "$twice" != '[]' ]] || return 0
+    # Where each claiming hat's window is, and what it shows, only when needed:
+    # a session real groups record needs no look at cmux.
+    if jq -e 'any(.[]; [.claims[] | select(.m | not)] | length == 0)' <<<"$twice" >/dev/null; then
+        cmux_alive || return 0
+        if [[ "$CMUX_SNAP" != 1 ]]; then cmux_snapshot; took=1; fi
+        [[ "$CMUX_SNAP" == 1 ]] || return 0
+        hats=$(jq -r '[.[].claims[].hat] | unique[]' <<<"$twice")
+        while IFS= read -r h; do
+            [[ -n "$h" ]] || continue
+            w=$(find_hat_window "$h" 2>/dev/null) || w=""
+            [[ -n "$w" ]] || continue
+            shown=$(jq -c --arg h "$h" --argjson ws "$(window_ws_json "$w" 2>/dev/null || echo '{}')" \
+                '.[$h] = [$ws.workspaces[]?.title // empty]' <<<"$shown")
+        done <<<"$hats"
+        [[ "$took" == 1 ]] && cmux_snapshot_drop
+    fi
+    # "<session>\x1f<hat it leaves>\x1f<its group>\x1f<hat it stays with>"
+    drops=$(jq -r --argjson shown "$shown" '.[] | .s as $s
+        | [.claims[] | select(.m | not)] as $real
+        | [.claims[] | select(.m)] as $man
+        | if ($man | length) == 0 then empty
+          elif ($real | length) > 0 then
+            ([$real[].hat] | unique | join(", ")) as $k | $man[] | [$s, .hat, .g, $k]
+          else
+            ([$man[].hat] | unique) as $hs
+            | (first($hs[] | select(. as $x | ($shown[$x] // []) | index($s))) // $hs[0]) as $k
+            | $man[] | select(.hat != $k) | [$s, .hat, .g, $k]
+          end
+        | join("\u001f")' <<<"$twice")
+    [[ -n "$drops" ]] || return 0
+    backup_config
+    jq_write --argjson d "$(jq -R 'split("\u001f") | {s: .[0], g: .[2]}' <<<"$drops" | jq -sc .)" '
+        reduce $d[] as $x (.; if .groups[$x.g].managed == true
+                              then del(.groups[$x.g].sessions[$x.s]) else . end)
+        | '"$PRUNE_UNASSIGNED"
+    while IFS=$'\x1f' read -r s from g keep; do
+        [[ -n "$s" ]] || continue
+        echo "  $s: recorded under $from and $keep, which share a server; kept for $keep, out of $from's $UNASSIGNED" >&2
+    done <<<"$drops"
+    return 0
+}
+
 # settle_ungrouped <hat> <window> <live sessions> [windows] [groups] [workspaces]
 #
 # No session runs outside a group. A running session of <hat> that no group
@@ -12111,6 +12191,9 @@ settle_ungrouped() {
     [[ -n "$live" ]] || return 0
     key=$(unassigned_key "$hat")
     host=$(hat_ssh "$hat")
+
+    # 0. A session a sibling hat records as well has two homes (#407).
+    heal_sibling_claims "$hat"
 
     # 1. The config. The caller's list may be minutes old (the rack's is), so
     # anything about to be recorded is checked against the server once more.
@@ -12136,10 +12219,14 @@ settle_ungrouped() {
     done <<<"$un"
     if [[ "$entries" != '{}' ]]; then
         group_exists "$key" || register_group "$key" "$hat"
-        # Checked again inside the write: a session some group of the hat has
-        # recorded since (another hatter, say) stays where it was put.
+        # Checked again inside the write: a session some group of the hat, or
+        # of a hat on the same server, has recorded since (another hatter, say)
+        # stays where it was put. Recorded here as well, it would have two
+        # homes (#407).
         jq_write --arg g "$key" --arg l "$hat" --argjson e "$entries" '
-            ([.groups | to_entries[] | select(.key != $g and .value.hat == $l)
+            .hats[$l].ssh as $h
+            | ([.hats | to_entries[] | select(.key == $l or (($h // "") != "" and .value.ssh == $h)) | .key]) as $same
+            | ([.groups | to_entries[] | select(.key != $g and (.value.hat as $x | $same | index($x)))
               | .value.sessions // {} | keys_unsorted[]]) as $taken
             | .groups[$g].sessions += ($e | with_entries(select(.key as $s | $taken | index($s) | not)))
             | '"$PRUNE_UNASSIGNED"
@@ -12471,6 +12558,17 @@ sync_once() {
         # which changes nothing, nothing is said about where a session is, and
         # settling is told not to touch cmux for this hat ("-"), so it cannot
         # make a second Unassigned.
+        # What hats on the same server record: their sessions run here too,
+        # and cmux mirrors them into this window as well. One of them shown in
+        # this window's Unassigned is a stray for settle_siblings to send home,
+        # not a session of this hat's; recorded here too, it would have two
+        # homes, and go back and forth between them (#407).
+        local sibrec
+        sibrec=$(cfg --arg l "$hat" --arg h "$host" '
+            [.hats | to_entries[] | select(.key != $l and ($h != "") and .value.ssh == $h
+                                           and (.value.disabled | not)) | .key] as $sib
+            | .groups[] | select(.hat as $x | $sib | index($x)) | .sessions // {} | keys_unsorted[]')
+
         local gread=1 wread=1 cmux_read=1
         groups_json=$(window_groups_json "$w" 2>/dev/null) || { groups_json='{"groups":[]}'; gread=0; }
         ws_json=$(window_ws_json "$w" 2>/dev/null) || { ws_json='{"workspaces":[]}'; wread=0; }
@@ -12526,6 +12624,10 @@ sync_once() {
                 title=$(jq -r --arg r "$wref" '.workspaces[] | select(.id==$r) | .title' <<<"$ws_json")
                 [[ -z "$title" || "$title" == "null" ]] && continue
                 grep -qxF "$title" <<<"$live" || continue
+                if [[ "$gname" == "$UNASSIGNED" ]] && grep -qxF -- "$title" <<<"$sibrec"; then
+                    echo "  $hat / $gname / $title  left to the hat on this server that records it"
+                    continue
+                fi
 
                 windows=$(jq -c --arg s "$title" '.[$s] // []' <<<"$wjson")
                 renamed+=$(jq -r --arg h "$host" '.[] | select(.was) | "\($h)\u001f\(.id)"' <<<"$windows")$'\n'
