@@ -15552,9 +15552,10 @@ watch_reattach() {
 #
 # A clipboard a password manager marked concealed or transient is never
 # rewritten, and read only by the check for a CR. The clipboard's text is
-# never logged, kept or passed as an argument: it goes from one process to
-# the next over pipes, and the log says only that the guard acted, with the
-# byte counts before and after.
+# never logged, kept or passed as an argument: pbpaste pipes it to grep for
+# the CR check, and the rewrite happens inside one osascript, which reads,
+# checks and sets it without it leaving the process. The log says only that
+# the guard acted, with the byte counts before and after.
 #
 # HATTER_FRONT_APP stands in for the bundle id of the app in front, and
 # HATTER_PASTEBOARD names a private pasteboard to use instead of the
@@ -15564,69 +15565,73 @@ WATCH_PASTE_AT=""        # the second of the last look
 WATCH_PASTE_ASN=""       # the front app at the last look, and whether it was cmux
 WATCH_PASTE_CMUX=0
 WATCH_PASTE_MIRRORED=""  # "<surface> TAB <workspace title>" for tabs known to be mirrored
-WATCH_PASTE_LOCAL=""     # surfaces known not to be
-WATCH_PASTE_FAILED=""    # the clipboard change count a rewrite failed on
+WATCH_PASTE_LOCAL=""     # "<surface> TAB <until>" for tabs known not to be, until then
+WATCH_PASTE_LOCAL_FOR=60
+WATCH_PASTE_DONE=""      # the clipboard change count the guard is done with
 PASTE_CAP=5
 # One script, three modes, all on the clipboard (or $HATTER_PASTEBOARD):
-#   probe          "<change count> <secret|plain>"
-#   read           the plain text, as UTF-8, to stdout; nothing for a secret
-#   write <count>  stdin, as UTF-8, becomes the plain text, unless the
-#                  clipboard changed since <count> or is a secret; prints
-#                  "ok <bytes>" or why not. A write that fails puts the old
-#                  text back. HATTER_PASTE_FAIL_SET makes it fail, and is
-#                  heeded only with HATTER_PASTEBOARD (the tests).
+#   probe        "<change count> <secret|plain>"
+#   read         the plain text, as UTF-8, to stdout; nothing for a secret
+#                (only the tests, and the CR check on a private pasteboard)
+#   fix <count>  the rewrite, in this one process: unless the clipboard
+#                changed since <count>, is a secret, has no text or has no
+#                CR (answers changed, secret, empty, nocr), each CRLF and
+#                each lone CR in its plain text becomes LF, and it answers
+#                "ok <bytes before> <bytes after>". A set that fails puts
+#                the old text back and answers "refused".
+#                HATTER_PASTE_FAIL_SET makes the set fail, and is heeded
+#                only with HATTER_PASTEBOARD (the tests).
 PASTE_JS='ObjC.import("AppKit"); ObjC.import("stdlib");
 function run(argv) {
   var env = $.NSProcessInfo.processInfo.environment;
   var name = env.objectForKey("HATTER_PASTEBOARD");
   var pb = name.isNil() ? $.NSPasteboard.generalPasteboard : $.NSPasteboard.pasteboardWithName(name);
+  var plain = "public.utf8-plain-text";
   function secret() {
     var t = ObjC.deepUnwrap(pb.types) || [];
     return t.indexOf("org.nspasteboard.ConcealedType") >= 0 || t.indexOf("org.nspasteboard.TransientType") >= 0;
   }
+  function bytes(s) { return s.lengthOfBytesUsingEncoding($.NSUTF8StringEncoding); }
   if (argv[0] === "probe") return pb.changeCount + " " + (secret() ? "secret" : "plain");
   if (argv[0] === "read") {
     if (secret()) $.exit(2);
-    var s = pb.stringForType("public.utf8-plain-text");
+    var s = pb.stringForType(plain);
     if (!s.isNil()) $.NSFileHandle.fileHandleWithStandardOutput.writeData(s.dataUsingEncoding($.NSUTF8StringEncoding));
     $.exit(0);
   }
-  if (argv[0] === "write") {
-    var d = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
-    if (d.length == 0) return "empty";
-    var text = $.NSString.alloc.initWithDataEncoding(d, $.NSUTF8StringEncoding);
-    if (text.isNil()) return "unreadable";
+  if (argv[0] === "fix") {
     if (pb.changeCount != Number(argv[1])) return "changed";
     if (secret()) return "secret";
-    // Kept to put back: a set that fails after the clear would leave the
-    // clipboard empty. The forced failure is for the tests, on a private
-    // pasteboard only.
-    var old = pb.stringForType("public.utf8-plain-text");
+    var old = pb.stringForType(plain);
+    if (old.isNil() || old.length == 0) return "empty";
+    var text = old.js;
+    if (!/\r/.test(text)) return "nocr";
+    var fixed = $(text.replace(/\r\n?/g, "\n"));
     var fail = !name.isNil() && !env.objectForKey("HATTER_PASTE_FAIL_SET").isNil();
     pb.clearContents;
-    if (!fail && pb.setStringForType(text, "public.utf8-plain-text")) return "ok " + d.length;
-    if (!old.isNil()) { pb.clearContents; pb.setStringForType(old, "public.utf8-plain-text"); }
+    if (!fail && pb.setStringForType(fixed, plain)) return "ok " + bytes(old) + " " + bytes(fixed);
+    // Never leave the clipboard empty: put the old text back.
+    pb.clearContents;
+    pb.setStringForType(old, plain);
     return "refused";
   }
   return "unknown";
 }'
 
-# paste_guard_fix: stdin to stdout, each CRLF and each lone CR made LF. Bytes
-# in, bytes out: a CR or LF byte is never part of a UTF-8 sequence.
-paste_guard_fix() { LC_ALL=C perl -0777 -pe 's/\r\n?/\n/g'; }
-
 paste_js() { wall_cap "$PASTE_CAP" osascript -l JavaScript -e "$PASTE_JS" "$@"; }
 paste_probe() { paste_js probe </dev/null 2>/dev/null; }
 paste_read() { paste_js read </dev/null 2>/dev/null; }
-paste_write() { paste_js write "$1" 2>/dev/null; }
+paste_fix() { paste_js fix "$1" </dev/null 2>/dev/null; }
 
 # paste_has_cr: the clipboard's plain text has a CR. pbpaste is the cheap
-# read; the byte looked for is the same in any encoding it picks.
+# read. It writes text in the locale's encoding, and with none (launchd
+# gives the watcher only PATH and HOME) it may write nothing at all for text
+# with characters outside ASCII, so it is given UTF-8.
 paste_has_cr() {
     if [[ -n "${HATTER_PASTEBOARD:-}" ]]; then
         LC_ALL=C grep -q $'\r' < <(paste_read)
     else
-        LC_ALL=C grep -q $'\r' < <(pbpaste 2>/dev/null)
+        LC_ALL=C grep -q $'\r' < <(LC_ALL=en_US.UTF-8 pbpaste 2>/dev/null)
     fi
 }
 
@@ -15654,13 +15659,13 @@ paste_guard_on() { [[ "$(cfg '.prefs.paste_guard // "on"' 2>/dev/null)" != off ]
 
 # paste_hosts <workspace title>: the ssh destinations that could mirror a
 # session of that name, one per line: the hats that record it first, then
-# every other hat that is not disabled.
+# every other hat that is not disabled. A group with no hat adds none.
 paste_hosts() {
     cfg --arg s "$1" '.hats as $h
-        | ([.groups[]? | select((.sessions // {}) | has($s)) | .hat] + ($h | keys_unsorted))
-        | map(select($h[.] != null and ($h[.].disabled | not)) | $h[.].ssh // empty
+        | ([.groups[]? | select((.sessions // {}) | has($s)) | .hat // empty] + ($h | keys_unsorted))
+        | map(select(type == "string" and $h[.] != null and ($h[.].disabled | not)) | $h[.].ssh // empty
               | select(. != "" and (startswith("-") | not)))
-        | reduce .[] as $x ([]; if index([$x]) then . else . + [$x] end) | .[]' 2>/dev/null
+        | reduce .[] as $x ([]; if index([$x]) then . else . + [$x] end) | .[]'
 }
 
 # paste_map_has <pane map> <surface>: cmux's pane map for a session says it is
@@ -15670,21 +15675,26 @@ paste_map_has() {
         '.mirrored == true and any(.panes[]?; (.surface_id // "" | ascii_upcase) == $sf)' <<<"$1" >/dev/null 2>&1
 }
 
-# paste_focus_mirrored: the focused tab is one cmux mirrors from tmux; sets
-# PASTE_TITLE to its workspace's title. Not run in a subshell: a tab is looked
-# up once, and the answer kept for as long as the stream runs, since a tab
-# never changes between the two. An answer cmux could not give in full is not
-# kept.
+# paste_focus_mirrored <now>: the focused tab is one cmux mirrors from tmux;
+# sets PASTE_TITLE to its workspace's title. Not run in a subshell: the
+# answer is kept. A mirrored tab stays one for as long as the stream runs. A
+# tab found not to be is asked about again after WATCH_PASTE_LOCAL_FOR
+# seconds: a brand-new tab, or one whose mirror is reconnecting after a wake,
+# can be missing from cmux's map for a while. An answer cmux could not give
+# in full is not kept at all.
 PASTE_TITLE=""
 paste_focus_mirrored() {
-    local id ws sf title tree host map line sure=1
+    local now="$1" id ws sf title tree hosts host map line upto sure=1
     PASTE_TITLE=""
     id=$(cmux --id-format both identify --no-caller --json 2>/dev/null </dev/null \
         | jq -r '.focused | select(.window_id != null and .is_browser_surface != true)
                  | [(.workspace_id // ""), (.surface_id // "")] | @tsv' 2>/dev/null) || return 1
     IFS=$'\t' read -r ws sf <<<"$id" || true
     [[ -n "$ws" && -n "$sf" ]] || return 1
-    case $'\n'"$WATCH_PASTE_LOCAL" in *$'\n'"$sf"$'\n'*) return 1 ;; esac
+    while IFS=$'\t' read -r line upto; do
+        [[ "$line" == "$sf" && "$upto" =~ ^[0-9]+$ ]] || continue
+        (( upto <= now )) || return 1
+    done <<<"$WATCH_PASTE_LOCAL"
     while IFS=$'\t' read -r line title; do
         [[ "$line" != "$sf" ]] || { PASTE_TITLE=$title; return 0; }
     done <<<"$WATCH_PASTE_MIRRORED"
@@ -15692,9 +15702,15 @@ paste_focus_mirrored() {
     title=$(jq -r --arg w "$ws" 'first(.windows[]?.workspaces[]? | select(.id == $w) | .title // empty) // empty' \
         <<<"$tree" 2>/dev/null) || title=""
     [[ -n "$title" ]] || return 1
-    # Kept to a bound: a watcher runs for weeks, and tabs come and go.
+    # Kept to a bound: a watcher runs for weeks, and tabs come and go. Local
+    # answers that have run out, and any older one for this tab, go first.
+    WATCH_PASTE_LOCAL=$(AWK_N="$now" AWK_S="$sf" awk -F '\t' \
+        '($1 "") != (ENVIRON["AWK_S"] "") && $2 + 0 > ENVIRON["AWK_N"] + 0 { print }' <<<"$WATCH_PASTE_LOCAL")
+    [[ -z "$WATCH_PASTE_LOCAL" ]] || WATCH_PASTE_LOCAL+=$'\n'
     [[ $(printf '%s' "$WATCH_PASTE_LOCAL$WATCH_PASTE_MIRRORED" | grep -c .) -lt 200 ]] \
         || { WATCH_PASTE_LOCAL=""; WATCH_PASTE_MIRRORED=""; }
+    # A config hatter cannot read is no answer.
+    hosts=$(paste_hosts "$title" 2>/dev/null) || { hosts=""; sure=0; }
     while IFS= read -r host; do
         [[ -n "$host" ]] || continue
         if ! map=$(cmux_pane_map "$host" "$title" </dev/null) || [[ -z "$map" ]]; then
@@ -15705,41 +15721,41 @@ paste_focus_mirrored() {
             PASTE_TITLE=$title
             return 0
         fi
-    done < <(paste_hosts "$title")
-    [[ "$sure" == 0 ]] || WATCH_PASTE_LOCAL+="$sf"$'\n'
+    done <<<"$hosts"
+    [[ "$sure" == 0 ]] || WATCH_PASTE_LOCAL+="$sf"$'\t'"$((now + WATCH_PASTE_LOCAL_FOR))"$'\n'
     return 1
 }
 
 # watch_paste_guard <now>: one look, at most once a second. Each check costs
-# more than the one before it, and the first that fails ends the look.
+# more than the one before it, and the first that fails ends the look. Once
+# the guard has dealt with a clipboard (its change count), it leaves that
+# one alone: a rewrite that failed is not tried again every second, nor one
+# whose text turned out to have nothing to do.
 watch_paste_guard() {
-    local now="$1" title probe count kind before res
+    local now="$1" title probe count kind res word before after
     [[ "$now" != "$WATCH_PASTE_AT" ]] || return 0
     WATCH_PASTE_AT=$now
     paste_front_is_cmux || return 0
     paste_guard_on || return 0
     paste_has_cr || return 0
-    paste_focus_mirrored || return 0
+    paste_focus_mirrored "$now" || return 0
     title=$PASTE_TITLE
     probe=$(paste_probe) || return 0
     read -r count kind <<<"$probe" || true
-    [[ "$count" =~ ^-?[0-9]+$ && "$kind" == plain ]] || return 0
-    # A rewrite that failed is not tried again on the same clipboard.
-    [[ "$count" != "$WATCH_PASTE_FAILED" ]] || return 0
-    before=$(paste_read | wc -c | tr -d ' ') || before="?"
-    # The answer is the writer's: a read that refused (a secret) fails the
-    # pipeline, and the writer then says "empty".
-    res=$(paste_read | paste_guard_fix | paste_write "$count") || true
+    [[ "$count" =~ ^-?[0-9]+$ ]] || return 0
+    [[ "$count" != "$WATCH_PASTE_DONE" ]] || return 0
+    WATCH_PASTE_DONE=$count
+    [[ "$kind" == plain ]] || return 0
+    res=$(paste_fix "$count") || true
     case "$res" in
         "ok "*)
-            WATCH_PASTE_FAILED=""
+            read -r word before after <<<"$res" || true
             watch_rec paste ok "" "$title" "" \
-                "paste guard: made the clipboard's line endings LF for a paste into '$title' ($before bytes before, ${res#ok } after)" ;;
-        # It changed under us (to a secret, or to no text, the read gives
-        # nothing): no failure, and the next look starts again.
-        changed|secret|empty) ;;
+                "paste guard: made the clipboard's line endings LF for a paste into '$title' ($before bytes before, $after after)" ;;
+        # It changed under us, or there was nothing to do after all: no
+        # failure. A new copy is a new change count, and looked at afresh.
+        changed|secret|empty|nocr) ;;
         *)
-            WATCH_PASTE_FAILED=$count
             watch_rec paste failed "" "$title" "" \
                 "paste guard: the clipboard has carriage returns, but could not rewrite it (${res:-no answer})" ;;
     esac
