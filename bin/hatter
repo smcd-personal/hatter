@@ -15556,8 +15556,10 @@ watch_reattach() {
 # tab just left is the one most likely to be out of date. So leaving any tab,
 # by any means, schedules two refreshes: one WATCH_QUEUE_AFTER seconds on, and
 # one WATCH_QUEUE_AGAIN on, since the server only has the new deadline once
-# the reply starts and the status line redraws. Each leave pushes both back,
-# so clicking through tabs settles into one pair. A full refresh reads every
+# the reply starts and the status line redraws. The first is set by the first
+# leave and stays put, so cycling through tabs without a pause still gets a
+# read within seconds; the second moves to each later leave, so a burst of
+# clicks costs two reads and the last tab left is read after it settles. A full refresh reads every
 # hat in about a second, so no mapping from the tab to its hat is needed.
 WATCH_QUEUE_AFTER=${HATTER_WATCH_QUEUE_AFTER:-5}
 WATCH_QUEUE_AGAIN=${HATTER_WATCH_QUEUE_AGAIN:-20}
@@ -15567,7 +15569,7 @@ WATCH_QUEUE_AGAIN_AT=0
 watch_queue_left() {
     local now
     now=$(date +%s)
-    WATCH_QUEUE_AT=$((now + WATCH_QUEUE_AFTER))
+    [[ "$WATCH_QUEUE_AT" != 0 ]] || WATCH_QUEUE_AT=$((now + WATCH_QUEUE_AFTER))
     WATCH_QUEUE_AGAIN_AT=$((now + WATCH_QUEUE_AGAIN))
 }
 

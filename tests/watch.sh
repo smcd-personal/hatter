@@ -275,8 +275,9 @@ win() { printf '{"type":"event","name":"%s","window_id":"%s"%s}\n' "$1" "$2" "${
 for e in "$(ev surface.focused WS-A SF-1 bonsplit_selection)" \
          "$(ev workspace.selected WS-A '' '')" \
          "$(win window.focused W-1)" \
-         "$(win window.unkeyed W-1)"; do
-    name=$(jq -r .name <<<"$e")
+         "$(win window.unkeyed W-1)" \
+         "$(win window.focused W-2 ",\"occurred_at\":\"$(date -u +%Y-%m-%dT%H:%M:%S).123Z\"")"; do
+    name=$(jq -r '.name + (if .occurred_at then " (stamped now)" else "" end)' <<<"$e")
     out=$(watch "left-$name" "${q[@]}" <<<"$ack
 SLEEP 2
 $e
@@ -294,6 +295,23 @@ $(ev surface.focused WS-B SF-3 '')
 SLEEP 5")
 expect "clicking through tabs settles into one pair of refreshes" \
     "$([[ "$(grep -c '^queue refresh' <<<"$out")" == 2 ]] && echo y)" "$out"
+
+# Leaves every second for 4 seconds: the first refresh (1s) is not pushed
+# back past the first leave, so it comes while the cycling goes on.
+out=$(watch left-cycle "${q[@]}" HATTER_WATCH_QUEUE_AFTER=2 <<<"$ack
+SLEEP 2
+$(ev surface.focused WS-A SF-1 '')
+SLEEP 0.9
+$(ev surface.focused WS-A SF-2 '')
+SLEEP 0.9
+$(ev surface.focused WS-A SF-1 '')
+SLEEP 0.9
+$(ev surface.focused WS-A SF-2 '')
+SLEEP 0.9
+$(ev surface.focused WS-A SF-1 '')
+SLEEP 0.5")
+expect "cycling through tabs without a pause still refreshes" \
+    "$(grep -q '^queue refresh' <<<"$out" && echo y)" "$out"
 
 out=$(watch left-none "${q[@]}" <<<"$ack
 SLEEP 2
