@@ -13504,6 +13504,9 @@ WATCH_MAX_WAIT=5     # but never hold an action longer than this
 #                           (comma-separated); a sync, unless hatter itself
 #                           just moved every one of them (watch_own_moves)
 #   sync                    the layout changed
+#   left                    the user left a tab, workspace or window, or cmux
+#                           (#410): the queue snapshot is refreshed soon after
+#                           (watch_queue). Not from a replay over a minute old.
 # and "eof" once the stream ends. Heartbeats are asked for and dropped here:
 # they keep a stream whose reader has gone from outliving it for long.
 #
@@ -13530,6 +13533,7 @@ WATCH_MAX_WAIT=5     # but never hold an action longer than this
 # With nothing known, as when list-windows could not be read, it falls back
 # to selection alone until the first window event.
 WATCH_JQ='def at: (.occurred_at // "" | tostring | sub("[.][0-9]+"; "") | (try fromdateiso8601 catch null));
+  def fresh: ((at // now) > (now - 60));
   (foreach (inputs | fromjson? | objects) as $e
     ({sel: ([$seed[] | {(.): true}] | add // {}), kw: ([$keys | to_entries[] | select(.value == true) | .key][0] // null),
      known: (($keys | length) > 0), at: {}, out: null};
@@ -13545,12 +13549,17 @@ WATCH_JQ='def at: (.occurred_at // "" | tostring | sub("[.][0-9]+"; "") | (try f
          | if $win == null then .
            elif $e.name == "window.keyed" then .kw = $win | .known = true
            else (if .kw == $win then .kw = null else . end) | .known = true end
+         # Losing the keyboard is leaving cmux; gaining it leaves nothing.
+         | (if $e.name == "window.unkeyed" and ($e | fresh) then .out = "left" else . end)
        elif $e.name == "workspace.selected" then
          ($e.payload.workspace_id? // $e.workspace_id // null) as $w
          | ($e.payload.previous_workspace_id? // null) as $p
          | ($e | at) as $t
          | (if $p != null then .sel[$p] = false | .at[$p] = $t else . end)
          | (if $w != null then .sel[$w] = true | .at[$w] = $t else . end)
+         | (if $e | fresh then .out = "left" else . end)
+       elif ($e.name == "surface.focused" or $e.name == "window.focused") and ($e | fresh)
+         then .out = "left"
        elif $e.name == "surface.created" and $e.payload.origin? == "detach_attach"
          then .out = "heal\t\($e.workspace_id // "")\t\($e.surface_id // $e.payload.surface_id? // "")"
        elif $e.name == "workspace.closed" then
@@ -15542,6 +15551,44 @@ watch_reattach() {
 # sync that reads cmux mid-change can write that half-way layout back after
 # the command ends. So the sync waits, and runs at the first quiet second
 # after the lock goes. A lock old enough to be stale does not hold it up.
+# Refresh on leave (#410). The queue hatter next reads is a snapshot the timer
+# takes once a minute, but typing in a session moves its deadline at once: the
+# tab just left is the one most likely to be out of date. So leaving any tab,
+# by any means, schedules two refreshes: one WATCH_QUEUE_AFTER seconds on, and
+# one WATCH_QUEUE_AGAIN on, since the server only has the new deadline once
+# the reply starts and the status line redraws. The first is set by the first
+# leave and stays put, so cycling through tabs without a pause still gets a
+# read within seconds; the second moves to each later leave, so a burst of
+# clicks costs two reads and the last tab left is read after it settles. A full refresh reads every
+# hat in about a second, so no mapping from the tab to its hat is needed.
+WATCH_QUEUE_AFTER=${HATTER_WATCH_QUEUE_AFTER:-5}
+WATCH_QUEUE_AGAIN=${HATTER_WATCH_QUEUE_AGAIN:-20}
+WATCH_QUEUE_AT=0
+WATCH_QUEUE_AGAIN_AT=0
+
+watch_queue_left() {
+    local now
+    now=$(date +%s)
+    [[ "$WATCH_QUEUE_AT" != 0 ]] || WATCH_QUEUE_AT=$((now + WATCH_QUEUE_AFTER))
+    WATCH_QUEUE_AGAIN_AT=$((now + WATCH_QUEUE_AGAIN))
+}
+
+# watch_act's part: run a refresh that is due, in the background. "block"
+# waits out one already running, which may have read the hats before the
+# leave, and then reads afresh.
+watch_queue() {
+    local now due=0
+    [[ "$WATCH_QUEUE_AT" != 0 || "$WATCH_QUEUE_AGAIN_AT" != 0 ]] || return 0
+    now=$(date +%s)
+    if (( WATCH_QUEUE_AT > 0 && now >= WATCH_QUEUE_AT )); then WATCH_QUEUE_AT=0; due=1; fi
+    if (( WATCH_QUEUE_AGAIN_AT > 0 && now >= WATCH_QUEUE_AGAIN_AT )); then WATCH_QUEUE_AGAIN_AT=0; due=1; fi
+    [[ "$due" == 1 ]] || return 0
+    [[ "$(cfg '.prefs.next_queue // "on"' 2>/dev/null)" != off ]] || return 0
+    if [[ -n "${HATTER_WATCH_DRY:-}" ]]; then echo "queue refresh"; return 0; fi
+    ( queue_refresh block </dev/null >/dev/null 2>&1 & ) || true
+    return 0
+}
+
 watch_act() {
     local w sf mtime
     watch_wake_tick
@@ -15558,6 +15605,7 @@ watch_act() {
     watch_ready
     watch_working
     watch_adopt
+    watch_queue
     # A reattach that is due again (#229) is a close to look at, like one
     # that just came in.
     local retry=0
@@ -15638,6 +15686,7 @@ watch_stream() {
                         sync=1
                     fi ;;
                 sync) sync=1 ;;
+                left) watch_queue_left ;;
                 eof) break ;;
             esac
             now=$(date +%s)
