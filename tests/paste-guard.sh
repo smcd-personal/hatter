@@ -14,8 +14,10 @@
 #     a second
 #   - the CR check reads the clipboard as UTF-8 under launchd's bare locale
 #   - on macOS, the osascript layer itself, on a private pasteboard: the
-#     rewrite (CRLF, lone CR, UTF-8), secrets, a stale count, a failed set
-#     that puts the old text back, and text with no CR left as it was
+#     rewrite (CRLF, lone CR, UTF-8), secrets, a stale count early or late,
+#     a set that fails or throws and puts the old text back, and text with
+#     no CR left as it was
+#   - under HATTER_WATCH_DRY it looks but does not act
 #
 # Needs bash, jq and perl.
 set -euo pipefail
@@ -102,7 +104,7 @@ paste_fix() {
 
 # The stub cmux: window W1 shows "dev", mirrored from h1, with tab SF-M, plus
 # a local tab SF-L in the same workspace; the focused tab is $focus.
-focus="SF-M"; browser=false; map_extra=""
+focus="SF-M"; browser=false; map_extra=""; map_fail=""; map_mirrored=true
 fixture_tree='{"windows":[{"id":"W1","workspaces":[{"id":"WS1","title":"dev"}]}]}'
 cmux() {
     local a=("$@")
@@ -112,9 +114,9 @@ cmux() {
         identify) jq -nc --arg s "$focus" --argjson b "$browser" \
                       '{focused: {window_id: "W1", workspace_id: "WS1", surface_id: $s, is_browser_surface: $b}}' ;;
         tree) printf '%s' "$fixture_tree" ;;
-        rpc) [[ "${a[1]}" == remote.tmux.pane_surfaces ]] || return 1
+        rpc) [[ "${a[1]}" == remote.tmux.pane_surfaces && -z "$map_fail" ]] || return 1
              [[ "$(jq -r '"\(.host) \(.session)"' <<<"${a[2]}")" == "u@h1.example.com dev" ]] || return 1
-             jq -nc --arg x "$map_extra" '{mirrored: true, panes: ([{surface_id: "sf-m", window_id: "@1"}]
+             jq -nc --arg x "$map_extra" --argjson m "$map_mirrored" '{mirrored: $m, panes: ([{surface_id: "sf-m", window_id: "@1"}]
                  + (if $x == "" then [] else [{surface_id: $x, window_id: "@2"}] end))}' ;;
         *) return 1 ;;
     esac
@@ -131,7 +133,8 @@ look() {
 }
 reset() {
     WATCH_PASTE_MIRRORED=""; WATCH_PASTE_LOCAL=""; WATCH_PASTE_DONE=""
-    focus="SF-M"; browser=false; map_extra=""
+    focus="SF-M"; browser=false; map_extra=""; map_fail=""; map_mirrored=true
+    unset HATTER_WATCH_DRY
     change_before_probe=""; change_after_probe=""; change_kind=plain; fail_set=""; text_missing=""
     export HATTER_FRONT_APP=$CMUX_BUNDLE
     config_on
@@ -286,6 +289,39 @@ expect "failed: a new copy is tried" "$(is "$(clip_bytes)" "$(want 'c\nd')")"
 reset; clip_set 'a\nb'; look; : > "$calls"; watch_paste_guard "$tick"
 expect "once a second: a second look in the same second does nothing" "$(is "$(wc -l < "$calls" | tr -d ' ')" "0")"
 
+# cmux cannot give the pane map: no answer, so the tab is not kept as local,
+# and the next look asks again. Once the map answers, it is rewritten.
+reset; clip_set 'a\r\nb'; map_fail=1
+look
+expect "map fails: untouched, nothing kept as local" "$(is "$(clip_bytes)/$WATCH_PASTE_LOCAL" "$(want 'a\r\nb')/")"
+map_fail=""; look
+expect "map fails: the next look asks again, and rewrites" "$(is "$(asked rpc)/$(clip_bytes)" "1/$(want 'a\nb')")"
+
+# A map that lists the tab but says the session is not mirrored is no mirror.
+reset; clip_set 'a\r\nb'; map_mirrored=false
+look
+expect "not mirrored by the map: untouched" "$(is "$(clip_bytes)" "$(want 'a\r\nb')")"
+
+# What is kept is kept to a bound: past 200 answers it starts again.
+reset; clip_set 'a\r\nb'; focus="SF-L"
+for i in 1 2 3 4 5; do WATCH_PASTE_LOCAL+="SF-OLD$i"$'\t'"$((tick + 1000))"$'\n'; done
+look
+expect "bound: under 200, the answers kept stay" "$(is "$(grep -c . <<<"$WATCH_PASTE_LOCAL")" "6")"
+reset; clip_set 'a\r\nb'; focus="SF-L"
+for i in $(seq 200); do WATCH_PASTE_LOCAL+="SF-OLD$i"$'\t'"$((tick + 1000))"$'\n'; done
+look
+expect "bound: at 200, they go, and only this tab's is kept" "$(is "$(grep -c . <<<"$WATCH_PASTE_LOCAL")" "1")"
+
+# A dry run looks but does not act, and says what it would do.
+reset; clip_set 'a\r\nb'; export HATTER_WATCH_DRY=1
+look
+expect "dry run: untouched, the fix not asked" "$(is "$(clip_bytes)/$(asked fix)" "$(want 'a\r\nb')/0")"
+expect "dry run: says what it would do, no run record" \
+    "$(is "$out/$([[ -e "$AUTOSAVE_DIR/history.jsonl" ]] && echo record)" "paste guard dev/")"
+look
+expect "dry run: said once a copy" "$(is "$out" "")"
+unset HATTER_WATCH_DRY
+
 # --- which hats could mirror a session ------------------------------------------
 # A group with no hat that records the session (as "Unassigned" can) adds no
 # host, and does not lose the real one.
@@ -397,15 +433,23 @@ if [[ "$(uname -s)" == Darwin ]] && command -v osascript >/dev/null 2>&1; then
         expect "macOS: no CR, its other types kept" "$(is "$(pb_extra public.html)" "extra")"
         # A set that fails puts the old text back rather than leave it empty.
         pb_set 'oldRNtext'
-        expect "macOS: a failed set says so" "$(is "$(HATTER_PASTE_FAIL_SET=1 paste_fix "$(count)")" "refused")"
+        expect "macOS: a failed set says so" "$(is "$(HATTER_PASTE_HOOK=fail-set paste_fix "$(count)")" "refused")"
         expect "macOS: a failed set puts the old text back" "$(is "$(bytes)" "$(want 'old\r\ntext')")"
+        # A set that throws, after the clear, does the same.
+        pb_set 'oldRNtext'
+        expect "macOS: a set that throws says refused" "$(is "$(HATTER_PASTE_HOOK=throw paste_fix "$(count)")" "refused")"
+        expect "macOS: a set that throws puts the old text back" "$(is "$(bytes)" "$(want 'old\r\ntext')")"
+        # A copy made while the fix ran, after its first check: left alone.
+        pb_set 'oldRNtext'
+        expect "macOS: a late copy is changed" "$(is "$(HATTER_PASTE_HOOK=late-copy paste_fix "$(count)")" "changed")"
+        expect "macOS: a late copy is left as it was" "$(is "$(paste_read)" "late")"
         pb_set 'oldRNtext'
         expect "macOS: without the failure the set lands" "$(is "$(paste_fix "$(count)")/$(bytes)" "ok 9 8/$(want 'old\ntext')")"
         # The forced failure is never heeded on the real clipboard: with no
         # private pasteboard the script must not look at it. Checked in the
         # script's text, since running it would touch the clipboard.
-        expect "macOS: the forced failure needs a private pasteboard" \
-            "$(grep -q 'fail = !name.isNil() && ' <<<"$PASTE_JS" && echo y || echo n)"
+        expect "macOS: the test hooks need a private pasteboard" \
+            "$(grep -q 'hook = (name.isNil() || h.isNil()) ? ""' <<<"$PASTE_JS" && echo y || echo n)"
     else
         echo "skip macOS: no pasteboard to test on here"
     fi

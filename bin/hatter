@@ -15577,10 +15577,13 @@ PASTE_CAP=5
 #                changed since <count>, is a secret, has no text or has no
 #                CR (answers changed, secret, empty, nocr), each CRLF and
 #                each lone CR in its plain text becomes LF, and it answers
-#                "ok <bytes before> <bytes after>". A set that fails puts
-#                the old text back and answers "refused".
-#                HATTER_PASTE_FAIL_SET makes the set fail, and is heeded
-#                only with HATTER_PASTEBOARD (the tests).
+#                "ok <bytes before> <bytes after>". The change count is
+#                checked again just before the clear; a set that fails or
+#                throws puts the old text back and answers "refused".
+#                HATTER_PASTE_HOOK is the tests', heeded only with
+#                HATTER_PASTEBOARD: "fail-set" makes the set fail, "throw"
+#                makes it throw, and "late-copy" copies something new just
+#                before that last check.
 PASTE_JS='ObjC.import("AppKit"); ObjC.import("stdlib");
 function run(argv) {
   var env = $.NSProcessInfo.processInfo.environment;
@@ -15607,12 +15610,19 @@ function run(argv) {
     var text = old.js;
     if (!/\r/.test(text)) return "nocr";
     var fixed = $(text.replace(/\r\n?/g, "\n"));
-    var fail = !name.isNil() && !env.objectForKey("HATTER_PASTE_FAIL_SET").isNil();
-    pb.clearContents;
-    if (!fail && pb.setStringForType(fixed, plain)) return "ok " + bytes(old) + " " + bytes(fixed);
+    var done = "ok " + bytes(old) + " " + bytes(fixed);
+    var h = env.objectForKey("HATTER_PASTE_HOOK");
+    var hook = (name.isNil() || h.isNil()) ? "" : h.js;
+    if (hook === "late-copy") { pb.clearContents; pb.setStringForType($("late"), plain); }
+    // A copy made while this ran is left alone.
+    if (pb.changeCount != Number(argv[1])) return "changed";
+    try {
+      pb.clearContents;
+      if (hook === "throw") throw new Error("forced");
+      if (hook !== "fail-set" && pb.setStringForType(fixed, plain)) return done;
+    } catch (e) {}
     // Never leave the clipboard empty: put the old text back.
-    pb.clearContents;
-    pb.setStringForType(old, plain);
+    try { pb.clearContents; pb.setStringForType(old, plain); } catch (e) {}
     return "refused";
   }
   return "unknown";
@@ -15730,7 +15740,8 @@ paste_focus_mirrored() {
 # more than the one before it, and the first that fails ends the look. Once
 # the guard has dealt with a clipboard (its change count), it leaves that
 # one alone: a rewrite that failed is not tried again every second, nor one
-# whose text turned out to have nothing to do.
+# whose text turned out to have nothing to do. Under HATTER_WATCH_DRY it
+# looks but only prints what it would rewrite.
 watch_paste_guard() {
     local now="$1" title probe count kind res word before after
     [[ "$now" != "$WATCH_PASTE_AT" ]] || return 0
@@ -15746,6 +15757,7 @@ watch_paste_guard() {
     [[ "$count" != "$WATCH_PASTE_DONE" ]] || return 0
     WATCH_PASTE_DONE=$count
     [[ "$kind" == plain ]] || return 0
+    if [[ -n "${HATTER_WATCH_DRY:-}" ]]; then echo "paste guard $title"; return 0; fi
     res=$(paste_fix "$count") || true
     case "$res" in
         "ok "*)
@@ -19506,10 +19518,13 @@ the focused tab is mirrored from tmux, a clipboard whose text has a CR is
 rewritten: each CRLF and each lone CR becomes LF, and the clipboard keeps
 only its plain text. A clipboard a password manager marks concealed or
 transient is left alone. The log says when it acted, with the size before
-and after, never the text. A paste within about a second of the copy can
-beat it, as can one while the watcher is busy with a restore. Turn it off
-with "prefs": {"paste_guard": "off"}. The guard is there for a cmux bug, and
-can go once cmux fixes it: https://github.com/manaflow-ai/cmux/issues/82803
+and after, never the text. It looks only while cmux is in front, so the
+time that counts starts when you switch to cmux, or to the mirrored tab,
+not at the copy: a paste within about 1 to 1.5 seconds of that switch can
+beat it (a little longer the first time it sees a tab), as can one while
+the watcher is busy with a restore. Turn it off with "prefs":
+{"paste_guard": "off"}. The guard is there for a cmux bug, and can go once
+cmux fixes it: https://github.com/manaflow-ai/cmux/issues/82803
 
 The log also says when the event stream resumes, from which event, and
 whether cmux had already dropped some of what happened while the watcher was
