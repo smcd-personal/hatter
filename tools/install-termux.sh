@@ -115,22 +115,55 @@ pkgs_for() {
         *) echo "$1" ;;
     esac
 }
-missing=()
-for c in bash ssh ssh-keygen jq git curl; do
-    command -v "$c" >/dev/null 2>&1 || missing+=("$(pkgs_for "$c")")
-done
-[[ "$WANT_MOSH" == 1 ]] && ! command -v mosh >/dev/null 2>&1 && missing+=(mosh)
-if [[ ${#missing[@]} -eq 0 ]]; then
+# A tool counts only if it runs. Termux packages rarely say which library
+# version they need, so installing one into a Termux whose other packages are
+# out of date can leave a binary that will not link (#413): Android's linker
+# then prints "CANNOT LINK EXECUTABLE" and exits. Termux's answer is to
+# upgrade everything first, which is what happens below whenever a package
+# is missing or broken.
+runs() {
+    local out
+    case "$1" in
+        ssh) out=$("$1" -V 2>&1 </dev/null) || true ;;
+        ssh-keygen) out=$("$1" -h 2>&1 </dev/null) || true ;;   # usage, but it ran
+        *) out=$("$1" --version 2>&1 </dev/null) || true ;;
+    esac
+    [[ "$out" != *"CANNOT LINK EXECUTABLE"* ]]
+}
+check_packages() {
+    missing=(); broken=()
+    for c in bash ssh ssh-keygen jq git curl; do
+        if ! command -v "$c" >/dev/null 2>&1; then missing+=("$(pkgs_for "$c")")
+        elif ! runs "$c"; then broken+=("$c")
+        fi
+    done
+    if [[ "$WANT_MOSH" == 1 ]] && ! command -v mosh >/dev/null 2>&1; then missing+=(mosh); fi
+    return 0
+}
+check_packages
+if [[ ${#missing[@]} -eq 0 && ${#broken[@]} -eq 0 ]]; then
     ok "all present"
 elif [[ "$TERMUX" == 1 ]]; then
-    # shellcheck disable=SC2207
-    missing=($(printf '%s\n' "${missing[@]}" | sort -u))
-    note "installing ${missing[*]}"
-    pkg install -y "${missing[@]}" || die "pkg install failed"
-    ok "installed ${missing[*]}"
+    [[ ${#broken[@]} -eq 0 ]] || note "${broken[*]} will not run (a library is out of date)"
+    note "upgrading Termux's packages first, as Termux asks before an install"
+    # Keep any config file the user changed, rather than stopping to ask.
+    pkg upgrade -y -o Dpkg::Options::=--force-confold || die "pkg upgrade failed"
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        # shellcheck disable=SC2207
+        missing=($(printf '%s\n' "${missing[@]}" | sort -u))
+        note "installing ${missing[*]}"
+        pkg install -y "${missing[@]}" || die "pkg install failed"
+    fi
+    check_packages
+    [[ ${#missing[@]} -eq 0 ]] || die "still missing after pkg install: ${missing[*]}"
+    [[ ${#broken[@]} -eq 0 ]] || die "${broken[*]} still will not run after pkg upgrade - run 'pkg upgrade' by hand and look at what it says"
+    ok "packages installed and running"
 else
-    die "not in Termux, and missing: ${missing[*]} - install them, then run this again"
+    [[ ${#missing[@]} -eq 0 ]] || die "not in Termux, and missing: ${missing[*]} - install them, then run this again"
+    die "${broken[*]} will not run - reinstall them, then run this again"
 fi
+# Tests stop here: the steps after need the network.
+[[ "${INSTALL_TERMUX_STOP:-}" != packages ]] || exit 0
 
 # ----------------------------------------------------------------- 2. hatter
 

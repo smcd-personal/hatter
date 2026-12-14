@@ -60,7 +60,7 @@ bash install-termux.sh --config-remote you@shell.example.com:git/dotfiles.git
 [`tools/install-termux.sh`](../tools/install-termux.sh) checks each step
 before it acts, so running it again is safe and doubles as a health check:
 
-1. installs bash, openssh, jq, git and curl with `pkg`, if missing
+1. installs bash, openssh, jq, git and curl with `pkg`, if missing or if one will not run (an out-of-date library), upgrading Termux's packages first
 2. installs `hatter` to `$PREFIX/bin`, or replaces it if it has changed
 3. uses your ssh key (`~/.ssh/id_ed25519`, or the first `id_*` there), or
    makes a new one
