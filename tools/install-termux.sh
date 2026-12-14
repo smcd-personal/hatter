@@ -137,7 +137,11 @@ check_packages() {
         elif ! runs "$c"; then broken+=("$c")
         fi
     done
-    if [[ "$WANT_MOSH" == 1 ]] && ! command -v mosh >/dev/null 2>&1; then missing+=(mosh); fi
+    if [[ "$WANT_MOSH" == 1 ]]; then
+        if ! command -v mosh-client >/dev/null 2>&1; then missing+=(mosh)
+        elif ! runs mosh-client; then broken+=(mosh-client)
+        fi
+    fi
     return 0
 }
 check_packages

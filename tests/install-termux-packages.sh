@@ -48,7 +48,7 @@ STUB
     ln -s "$(command -v bash)" "$d/bin/bash" 2>/dev/null || true
     env -i HOME="$d/home" PATH="$d/bin:$work/sys" PREFIX="$d/prefix/com.termux/files/usr" \
         INSTALL_TERMUX_STOP=packages "$@" \
-        bash "$here/../tools/install-termux.sh" --non-interactive 2>&1 && echo "rc=0" || echo "rc=$?"
+        bash "$here/../tools/install-termux.sh" --non-interactive ${INSTALL_ARGS:-} 2>&1 && echo "rc=0" || echo "rc=$?"
 }
 all="ssh ssh-keygen jq git curl"
 
@@ -82,7 +82,18 @@ rm -f "$work/stuck/upgraded"
 out=$(env -i HOME="$work/stuck/home" PATH="$work/stuck/bin:$work/sys" PREFIX="$work/stuck/prefix/com.termux/files/usr" \
       INSTALL_TERMUX_STOP=packages bash "$here/../tools/install-termux.sh" --non-interactive 2>&1 && echo rc=0 || echo "rc=$?")
 expect "a tool still broken after the upgrade stops the install with the fix" \
-    "$(grep -q "ssh still will not run after pkg upgrade" <<<"$out" && grep -q 'rc=1' <<<"$out" && echo y)" "$out"
+    "$(grep -q "ssh still will not run after pkg upgrade" <<<"$out" && grep -q 'rc=1' <<<"$out" \
+       && [[ ! -e "$work/stuck/upgraded" ]] && grep -q '^pkg upgrade' "$work/stuck/calls" && echo y)" "$out"
+
+out=$(run both "ssh ssh-keygen git curl" "git")
+expect "missing and broken together: one upgrade, then the install" \
+    "$([[ "$(cat "$work/both/calls")" == $'pkg upgrade -y -o Dpkg::Options::=--force-confold\npkg install -y jq' ]] \
+       && grep -q 'git will not run' <<<"$out" && grep -q 'rc=0' <<<"$out" && echo y)" "$out$(cat "$work/both/calls")"
+
+out=$(INSTALL_ARGS=--mosh run mosh "$all mosh-client" "mosh-client")
+expect "with --mosh, a mosh that will not link is upgraded too" \
+    "$(grep -q 'mosh-client will not run' <<<"$out" && grep -q '^pkg upgrade' "$work/mosh/calls" \
+       && grep -q 'rc=0' <<<"$out" && echo y)" "$out"
 
 rm -f "$work/broken/upgraded"
 out=$(env -i HOME="$work/healthy/home" PATH="$work/broken/bin:$work/sys" INSTALL_TERMUX_STOP=packages \

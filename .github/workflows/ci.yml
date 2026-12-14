@@ -116,7 +116,11 @@ jobs:
           # against a newer OpenSSL will not link otherwise (#413).
           pkg upgrade -y -o Dpkg::Options::=--force-confold >/dev/null
           pkg install -y openssh tmux >/dev/null
-          sshd
+          if ! out=$(sshd 2>&1); then
+            echo "$out"
+            dpkg -s openssh openssl 2>/dev/null | grep -E '^(Package|Version)'
+            fail "sshd did not start: Termux's packages are out of step upstream (#413)"
+          fi
           mkdir -p ~/.ssh
           printf 'Host termux-ci\n  HostName 127.0.0.1\n  Port 8022\n' > ~/.ssh/config
           mkdir -p ~/.config/hatter
