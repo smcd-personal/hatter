@@ -15572,10 +15572,13 @@ PASTE_CAP=5
 #   read           the plain text, as UTF-8, to stdout; nothing for a secret
 #   write <count>  stdin, as UTF-8, becomes the plain text, unless the
 #                  clipboard changed since <count> or is a secret; prints
-#                  "ok <bytes>" or why not
+#                  "ok <bytes>" or why not. A write that fails puts the old
+#                  text back. HATTER_PASTE_FAIL_SET makes it fail, and is
+#                  heeded only with HATTER_PASTEBOARD (the tests).
 PASTE_JS='ObjC.import("AppKit"); ObjC.import("stdlib");
 function run(argv) {
-  var name = $.NSProcessInfo.processInfo.environment.objectForKey("HATTER_PASTEBOARD");
+  var env = $.NSProcessInfo.processInfo.environment;
+  var name = env.objectForKey("HATTER_PASTEBOARD");
   var pb = name.isNil() ? $.NSPasteboard.generalPasteboard : $.NSPasteboard.pasteboardWithName(name);
   function secret() {
     var t = ObjC.deepUnwrap(pb.types) || [];
@@ -15595,8 +15598,15 @@ function run(argv) {
     if (text.isNil()) return "unreadable";
     if (pb.changeCount != Number(argv[1])) return "changed";
     if (secret()) return "secret";
+    // Kept to put back: a set that fails after the clear would leave the
+    // clipboard empty. The forced failure is for the tests, on a private
+    // pasteboard only.
+    var old = pb.stringForType("public.utf8-plain-text");
+    var fail = !name.isNil() && !env.objectForKey("HATTER_PASTE_FAIL_SET").isNil();
     pb.clearContents;
-    return pb.setStringForType(text, "public.utf8-plain-text") ? "ok " + d.length : "refused";
+    if (!fail && pb.setStringForType(text, "public.utf8-plain-text")) return "ok " + d.length;
+    if (!old.isNil()) { pb.clearContents; pb.setStringForType(old, "public.utf8-plain-text"); }
+    return "refused";
   }
   return "unknown";
 }'
@@ -15717,13 +15727,17 @@ watch_paste_guard() {
     # A rewrite that failed is not tried again on the same clipboard.
     [[ "$count" != "$WATCH_PASTE_FAILED" ]] || return 0
     before=$(paste_read | wc -c | tr -d ' ') || before="?"
-    res=$(paste_read | paste_guard_fix | paste_write "$count") || res=""
+    # The answer is the writer's: a read that refused (a secret) fails the
+    # pipeline, and the writer then says "empty".
+    res=$(paste_read | paste_guard_fix | paste_write "$count") || true
     case "$res" in
         "ok "*)
             WATCH_PASTE_FAILED=""
             watch_rec paste ok "" "$title" "" \
                 "paste guard: made the clipboard's line endings LF for a paste into '$title' ($before bytes before, ${res#ok } after)" ;;
-        changed|secret) ;;   # it changed under us: the next look starts again
+        # It changed under us (to a secret, or to no text, the read gives
+        # nothing): no failure, and the next look starts again.
+        changed|secret|empty) ;;
         *)
             WATCH_PASTE_FAILED=$count
             watch_rec paste failed "" "$title" "" \

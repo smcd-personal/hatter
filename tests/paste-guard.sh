@@ -70,14 +70,14 @@ unset HATTER_PASTEBOARD
 pbpaste() { echo "read pbpaste" >> "$calls"; cat "$clip"; }
 clip_set() { printf "$1" > "$clip"; echo "${2:-plain}" > "$clip.kind"; echo $(( $(cat "$clip.count" 2>/dev/null || echo 0) + 1 )) > "$clip.count"; }
 clip_bytes() { od -An -c < "$clip" | tr -s ' \n' ' '; }
-change_on_read=""
+change_on_read=""; change_kind=plain
 paste_probe() { echo probe >> "$calls"; echo "$(cat "$clip.count") $(cat "$clip.kind")"; }
 paste_read() {
     echo read >> "$calls"
     [[ "$(cat "$clip.kind")" != secret ]] || return 2
     cat "$clip"
     # Someone copies something new once the guard has looked at the kind.
-    [[ -z "$change_on_read" ]] || ! grep -q '^probe' "$calls" || clip_set "$change_on_read"
+    [[ -z "$change_on_read" ]] || ! grep -q '^probe' "$calls" || clip_set "$change_on_read" "$change_kind"
 }
 fail_write=""
 paste_write() {
@@ -85,6 +85,7 @@ paste_write() {
     [[ $# == 1 && "$1" =~ ^[0-9]+$ ]] || { echo "badargs"; return 0; }
     echo "write $1" >> "$calls"
     local text; text=$(cat; echo .); text=${text%.}
+    [[ -n "$text" ]] || { echo empty; return 0; }
     [[ -z "$fail_write" ]] || { echo refused; return 0; }
     [[ "$(cat "$clip.count")" == "$1" ]] || { echo changed; return 0; }
     [[ "$(cat "$clip.kind")" != secret ]] || { echo secret; return 0; }
@@ -123,7 +124,7 @@ look() {
 }
 reset() {
     WATCH_PASTE_MIRRORED=""; WATCH_PASTE_LOCAL=""; WATCH_PASTE_FAILED=""
-    focus="SF-M"; browser=false; change_on_read=""; fail_write=""
+    focus="SF-M"; browser=false; change_on_read=""; change_kind=plain; fail_write=""
     export HATTER_FRONT_APP=$CMUX_BUNDLE
     config_on
     rm -f "$AUTOSAVE_DIR/history.jsonl"
@@ -216,6 +217,19 @@ expect "changed under it: nothing logged" "$(is "$out" "")"
 change_on_read=""; look
 expect "changed under it: the next look rewrites the new copy" "$(is "$(clip_bytes)" "$(want 'new\ncopy')")"
 
+# It turns into a password manager's copy after the guard looked: the read
+# gives nothing, so the write is "empty". No failure: no record, and the next
+# copy is looked at as usual.
+reset; clip_set 'a\r\nb'; change_on_read='pw\r\nx'; change_kind=secret
+look
+expect "turned secret: untouched" "$(is "$(clip_bytes)" "$(want 'pw\r\nx')")"
+expect "turned secret: the write had nothing" "$(is "$(asked write)" "1")"
+expect "turned secret: nothing logged, no run record" \
+    "$(is "$out/$([[ -e "$AUTOSAVE_DIR/history.jsonl" ]] && echo record)" "/")"
+expect "turned secret: not marked failed" "$(is "$WATCH_PASTE_FAILED" "")"
+change_on_read=""; clip_set 'c\r\nd'; look
+expect "turned secret: the next copy is rewritten" "$(is "$(clip_bytes)" "$(want 'c\nd')")"
+
 # A rewrite that fails is logged once, and not tried again on the same copy.
 reset; clip_set 'a\r\nb'; fail_write=1
 look
@@ -299,6 +313,20 @@ if [[ "$(uname -s)" == Darwin ]] && command -v osascript >/dev/null 2>&1; then
         done
         pb_set 'aRb'; p=$(paste_probe)
         expect "macOS: empty input writes nothing" "$(is "$(printf '' | paste_write "${p%% *}")" "empty")"
+        # A set that fails puts the old text back rather than leave it empty.
+        pb_set 'oldRNtext'; p=$(paste_probe)
+        expect "macOS: a failed set says so" \
+            "$(is "$(printf 'new' | HATTER_PASTE_FAIL_SET=1 paste_write "${p%% *}")" "refused")"
+        expect "macOS: a failed set puts the old text back" \
+            "$(is "$(paste_read | od -An -c | tr -s ' \n' ' ')" "$(want 'old\r\ntext')")"
+        pb_set 'oldRNtext'; p=$(paste_probe)
+        expect "macOS: without the failure the set lands" \
+            "$(is "$(printf 'new' | paste_write "${p%% *}")/$(paste_read)" "ok 3/new")"
+        # The forced failure is never heeded on the real clipboard: with no
+        # private pasteboard the script must not look at it. Checked in the
+        # script's text, since running it would touch the clipboard.
+        expect "macOS: the forced failure needs a private pasteboard" \
+            "$(grep -q 'fail = !name.isNil() && ' <<<"$PASTE_JS" && echo y || echo n)"
     else
         echo "skip macOS: no pasteboard to test on here"
     fi
