@@ -47,7 +47,9 @@ $(ev surface.created WS-B SF-1 detach_attach)"
 watch() {
     local name=$1 d="$work/$1"; shift
     mkdir -p "$d/config/hatter"
-    echo '{"version":3,"hats":{},"groups":{}}' > "$d/config/hatter/config.json"
+    local conf='{"version":3,"hats":{},"groups":{}}'
+    [[ -z "${WATCH_CONF:-}" ]] || conf=$WATCH_CONF
+    printf '%s\n' "$conf" > "$d/config/hatter/config.json"
     cat > "$d/events"
     : > "$d/calls"
     env XDG_CONFIG_HOME="$d/config" PATH="$work/bin:$PATH" STUB_EVENTS="$d/events" \
@@ -264,6 +266,53 @@ expect "a created event with no payload still syncs" \
     "$(sed -n 4p <<<"$out" | grep -qx 'sync' && echo y)" "$out"
 expect "a replayed old Terminal N is not noted" \
     "$(grep -q '^noted' <<<"$out" || echo y)" "$out"
+
+# Refresh on leave (#410): leaving a tab, workspace or window, or cmux, has
+# the queue snapshot read again soon after, and once more a little later.
+# The delays are shortened here: 1 and 3 seconds.
+q=(HATTER_WATCH_QUEUE_AFTER=1 HATTER_WATCH_QUEUE_AGAIN=3)
+win() { printf '{"type":"event","name":"%s","window_id":"%s"%s}\n' "$1" "$2" "${3:-}"; }
+for e in "$(ev surface.focused WS-A SF-1 bonsplit_selection)" \
+         "$(ev workspace.selected WS-A '' '')" \
+         "$(win window.focused W-1)" \
+         "$(win window.unkeyed W-1)"; do
+    name=$(jq -r .name <<<"$e")
+    out=$(watch "left-$name" "${q[@]}" <<<"$ack
+SLEEP 2
+$e
+SLEEP 5")
+    expect "leaving by $name refreshes the queue, then again" \
+        "$([[ "$(grep -c '^queue refresh' <<<"$out")" == 2 ]] && echo y)" "$out"
+done
+
+out=$(watch left-burst "${q[@]}" <<<"$ack
+SLEEP 2
+$(ev surface.focused WS-A SF-1 '')
+$(ev surface.focused WS-A SF-2 '')
+$(ev workspace.selected WS-B '' '')
+$(ev surface.focused WS-B SF-3 '')
+SLEEP 5")
+expect "clicking through tabs settles into one pair of refreshes" \
+    "$([[ "$(grep -c '^queue refresh' <<<"$out")" == 2 ]] && echo y)" "$out"
+
+out=$(watch left-none "${q[@]}" <<<"$ack
+SLEEP 2
+{\"type\":\"event\",\"name\":\"surface.focused\",\"workspace_id\":\"WS-A\",\"surface_id\":\"SF-1\",\"occurred_at\":\"2020-01-01T00:00:00.000Z\"}
+{\"type\":\"event\",\"name\":\"workspace.selected\",\"workspace_id\":\"WS-A\",\"occurred_at\":\"2020-01-01T00:00:00.000Z\"}
+$(win window.unkeyed W-1 ',"occurred_at":"2020-01-01T00:00:00.000Z"')
+$(win window.keyed W-1)
+$(ev surface.created WS-C SF-2 workspace_initial)
+SLEEP 5")
+expect "a replayed focus, a window gaining the keyboard and layout events refresh nothing" \
+    "$(grep -q '^queue refresh' <<<"$out" || echo y)" "$out"
+
+out=$(WATCH_CONF='{"version":3,"hats":{},"groups":{},"prefs":{"next_queue":"off"}}' \
+      watch left-off "${q[@]}" <<<"$ack
+SLEEP 2
+$(ev surface.focused WS-A SF-1 '')
+SLEEP 5")
+expect "with the queue turned off, leaving refreshes nothing" \
+    "$(grep -q '^queue refresh' <<<"$out" || echo y)" "$out"
 
 [[ "$fails" == 0 ]] || { echo "$fails failed"; exit 1; }
 echo "all passed"

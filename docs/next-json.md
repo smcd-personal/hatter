@@ -91,9 +91,9 @@ Under `~/.local/state/hatter/queue/` (`$XDG_STATE_HOME` when set):
 
 | File | Written by | Holds |
 |---|---|---|
-| `snapshot.json` | the autosave timer, every minute, and `next` when its copy is over 50 seconds old (in the background) | the last read of the hats |
+| `snapshot.json` | the autosave timer, every minute; the watcher, 5 and 20 seconds after you leave a tab, workspace or window, or cmux, however you leave (#410); and `next` when its copy is over 50 seconds old (in the background) | the last read of the hats |
 | `passed` | `hatter next` | `<session id> <epoch>` lines, one per session, the session it left and when; a line outlasts the session's requests, and lines over two days old are dropped |
 | `back` | `hatter next` | where it left from, `<window>\|<workspace>\|<pane>\|<surface>` as cmux ids; `hatter back` goes there and removes it |
 | `visit-seconds` | the visit measurement | one whole number of seconds, at least 30 |
 
-The timer's read is turned off with `"prefs": {"next_queue": "off"}`.
+The timer's and the watcher's reads are turned off with `"prefs": {"next_queue": "off"}`.
