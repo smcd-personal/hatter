@@ -58,7 +58,7 @@ for dir in /usr/bin /bin; do
     for f in "$dir"/*; do
         n=${f##*/}
         case " $all bash " in *" $n "*) continue ;; esac
-        [[ -e "$work/sys/$n" ]] || ln -s "$f" "$work/sys/$n"
+        [[ -e "$work/sys/$n" || -L "$work/sys/$n" ]] || ln -s "$f" "$work/sys/$n"
     done
 done
 
