@@ -10476,14 +10476,16 @@ def q_order($v; $here):
                 | ($st.placed + [$c] + ($st.rest | map(select(.session_id != $c.session_id))))
                 | select(q_ok($v; $base)) | $c) as $c
         | ($c | q_near($here)) as $n
+        # Time short only where it took the earliest deadline over a
+        # preferred one; otherwise it was placed for its own preference.
         | .placed += [$c | .why = (
-            if $c.session_id != $prefs[0].session_id then
+            if $c.session_id == $st.rest[0].session_id and $c.session_id != $prefs[0].session_id then
                 (if $c.passed then "passed over, back in front: its time is short"
                  else "earliest deadline: a preferred one would leave too little slack" end)
             elif $c.passed then "passed over: its turn, left longest ago"
-            elif $n < 3 and $c.session_id != $st.rest[0].session_id then q_near_why($n)
-            elif $c.session_id != $st.rest[0].session_id then "its turn: earlier ones were left with Next"
-            else "earliest deadline" end)]
+            elif $c.session_id == $st.rest[0].session_id then "earliest deadline"
+            elif $n < 3 then q_near_why($n)
+            else "its turn: earlier ones were left with Next" end)]
         | .rest |= map(select(.session_id != $c.session_id)))
     | .placed;
 

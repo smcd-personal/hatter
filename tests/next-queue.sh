@@ -121,6 +121,12 @@ out=$(plan "$tight" "$here2" '[]' 600)
 expect "tight tail, nothing left with Next: deadline order" "$(is "$(order "$out")" "a c t")"
 out=$(plan '[E("a"; 1400), E("b"; 2450), E("c"; 2500), E("t"; 2600)]' "$here2" "$passed2" 600)
 expect "the one left is short itself: it comes back first" "$(is "$(order "$out") / $(why "$out" a)" "a c t / passed over, back in front: its time is short")"
+# Its why names the reason it was placed: u, never left, cannot go first;
+# p, left longest ago, goes in its turn (not "time is short"); x, left last,
+# then takes the earliest deadline because u behind it would leave x short.
+out=$(plan '[E("x"; 2200), E("p"; 2500), E("u"; 3100)]' null '[{session_id: "p", at: 10}, {session_id: "x", at: 30}]' 600)
+expect "why: turn and time told apart" "$(is "$(order "$out") / $(why "$out" p) / $(why "$out" x)" \
+    "p x u / passed over: its turn, left longest ago / passed over, back in front: its time is short")"
 
 # Overload. a and b cannot both be reached; c, the cheapest overall, can.
 out=$(plan '[E("a"; 240), E("b"; 240) + {ctx: 200000, recache_tokens: 200000}, E("c"; 3600) + {ctx: 1000, recache_tokens: 1000}]')
