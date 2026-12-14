@@ -10405,7 +10405,7 @@ QUEUE_LOST_KEEP=900
 # shellcheck disable=SC2016
 QUEUE_JQ='
 # The rules, every threshold here and nowhere else.
-def Q_ROOM: 900;      # nearness and passed-over order only while every slack stays over this
+def Q_ROOM: 900;      # nearness and passed-over order only while each slack stays over this, or no worse than deadline order
 def Q_HEADSUP: 900;   # steps, from slack
 def Q_SOON: 300;
 def Q_NOW: 120;
@@ -10425,7 +10425,6 @@ def q_edf: [.left, (if .loss == "context" then 0 else 1 end), -(.ctx // 0), .ses
 def q_value: if .loss == "context" then 3 * (.ctx // 0) else (.recache_tokens // .ctx // 0) end;
 # Slack at each place of an ordered list: time left, less the visits ahead, less its own.
 def q_slacks($v): . as $l | [range(length) as $i | $l[$i].left - ($i + 1) * $v];
-def q_roomy($v): all(q_slacks($v)[]; . > Q_ROOM);
 # How close to where the user is: 0 same workspace, 1 same group, 2 same hat,
 # 3 elsewhere. Workspace and group are compared within one hat.
 def q_near($here):
@@ -10453,35 +10452,40 @@ def q_reachable($v):
             | .keep |= map(select(.session_id != $m.session_id))
           else . end);
 
-# The order of the sessions that can all be reached. Deadline order, unless
-# every slack stays over Q_ROOM: then, place by place, the most preferred
-# session (never left with Next, else left longest ago, then nearest) whose
-# choice still leaves every
-# slack over Q_ROOM with the rest in deadline order.
+# Can this order stand, against deadline order ($base: session id to its
+# slack there)? Each session keeps over Q_ROOM, or no less than deadline order
+# gives it. The test is per session (#415): one short session holds its own
+# place, and round robin and nearness still order the rest.
+def q_ok($v; $base):
+    . as $l | q_slacks($v) as $s
+    | all(range(length); $s[.] > Q_ROOM or $s[.] >= $base[$l[.].session_id]);
+
+# The order of the sessions that can all be reached: place by place, the most
+# preferred session (never left with Next, else left longest ago, then
+# nearest) whose choice, with the rest in deadline order, passes q_ok. Placing
+# the rest in deadline order always passes, so a place is always filled.
 def q_order($v; $here):
     sort_by(q_edf) as $edf
-    | if ($edf | q_roomy($v)) | not then
-        $edf | map(.why = (if .passed then "passed over, but time is short: deadline order"
-                           else "earliest deadline" end))
-      else
-        {placed: [], rest: $edf}
-        | until(.rest | length == 0;
-            . as $st
-            | ($st.rest | sort_by(q_pref($here))) as $prefs
-            | first($prefs[] as $c
-                    | ($st.placed + [$c] + ($st.rest | map(select(.session_id != $c.session_id))))
-                    | select(q_roomy($v)) | $c) as $c
-            | ($c | q_near($here)) as $n
-            | .placed += [$c | .why = (
-                if $c.session_id != $prefs[0].session_id then
-                    (if $c.passed then "passed over, back in front: its time is short"
-                     else "earliest deadline: a preferred one would leave too little slack" end)
-                elif $c.passed then "passed over: its turn, left longest ago"
-                elif $n < 3 and $c.session_id != $st.rest[0].session_id then q_near_why($n)
-                else "earliest deadline" end)]
-            | .rest |= map(select(.session_id != $c.session_id)))
-        | .placed
-      end;
+    | ($edf | q_slacks($v)) as $bs
+    | ([range($edf | length) as $i | {key: $edf[$i].session_id, value: $bs[$i]}] | from_entries) as $base
+    | {placed: [], rest: $edf}
+    | until(.rest | length == 0;
+        . as $st
+        | ($st.rest | sort_by(q_pref($here))) as $prefs
+        | first($prefs[] as $c
+                | ($st.placed + [$c] + ($st.rest | map(select(.session_id != $c.session_id))))
+                | select(q_ok($v; $base)) | $c) as $c
+        | ($c | q_near($here)) as $n
+        | .placed += [$c | .why = (
+            if $c.session_id != $prefs[0].session_id then
+                (if $c.passed then "passed over, back in front: its time is short"
+                 else "earliest deadline: a preferred one would leave too little slack" end)
+            elif $c.passed then "passed over: its turn, left longest ago"
+            elif $n < 3 and $c.session_id != $st.rest[0].session_id then q_near_why($n)
+            elif $c.session_id != $st.rest[0].session_id then "its turn: earlier ones were left with Next"
+            else "earliest deadline" end)]
+        | .rest |= map(select(.session_id != $c.session_id)))
+    | .placed;
 
 def q_lost_why:
     if .loss == "context" then "context compacted at \(.ctx | tok)"
@@ -20084,8 +20088,9 @@ itself warm and is not in it, nor is a cold, snoozed or stale one.
 Each line says how long the session has, and how soon to go to it: its time
 left, less a visit for each session ahead of it and one for itself, since it
 is only safe once a request is sent. A visit counts 3 minutes until hatter
-has measured yours. Nearer sessions (same workspace, then group, then hat)
-come first only while every session keeps over 15 minutes. The step (calm,
+has measured yours. Sessions not yet left with Next come first, then
+nearer ones (same workspace, then group, then hat), as long as each session
+keeps over 15 minutes, or no less than in deadline order. The step (calm,
 heads-up, soon, now) comes from that slack. When not every deadline can be
 met, it names the sessions to give up so the rest can be reached.
 

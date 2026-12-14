@@ -5,7 +5,8 @@
 #     before money, then the larger); nearness allowed and refused at the
 #     15 minute line, and its ranks (workspace, group, hat, compared within
 #     one hat); a passed-over session at the back, back in front when its
-#     slack runs short, and still behind after a request (round robin); overload,
+#     slack runs short, and still behind after a request (round robin); one
+#     short session holding only its own place, not the whole queue; overload,
 #     where dropping the cheapest session overall would not make the rest
 #     reachable, and where more than one must go; the exact boundary of each
 #     step; a 5 minute cache session kept out, and queued with quiet off;
@@ -89,6 +90,7 @@ expect "ranks say why" "$(is "$(jq -r '[.queue[].why] | join(", ")' <<<"$out")" 
 
 # Passed over.
 passed='[{session_id: "p", at: 10}]'
+passed2='[{session_id: "a", at: 10}]'
 out=$(plan '[E("p"; 2000), E("q"; 3000)]' null "$passed")
 expect "passed over goes to the back" "$(is "$(order "$out")" "q p")"
 expect "passed over says why" "$(is "$(why "$out" p)" "passed over: its turn, left longest ago")"
@@ -106,6 +108,19 @@ out=$(plan '[E("p"; 1250), E("r"; 3000), E("q"; 3200)]' null '[{session_id: "r",
 expect "the slack guard still wins over the turn" "$(is "$(order "$out") / $(why "$out" p)" "p q r / passed over, back in front: its time is short")"
 out=$(plan '[E("p"; 2000), E("q"; 3000)]' '{session_id: null, hat: "h1", group: "g1", workspace: "w-p"}' "$passed")
 expect "left beats near: a nearer session left with Next waits" "$(is "$(order "$out")" "q p")"
+# A short session does not put the whole queue in deadline order (#415).
+# With 10 minute visits, t behind a and c has 2600 - 1800 = 800 of slack:
+# under 15 minutes. From b, a was left with Next; a and c have room.
+here2='{session_id: "b", hat: "h2", group: "g2", workspace: "w-b"}'
+tight='[E("a"; 2400), E("b"; 2450), E("c"; 2500), E("t"; 2600)]'
+out=$(plan "$tight" "$here2" "$passed2" 600)
+expect "tight tail: the session just left waits, no bounce back to it" "$(is "$(order "$out")" "c a t")"
+expect "c first is round robin; a is then too short to go behind t" "$(is "$(why "$out" c) / $(why "$out" a)" "its turn: earlier ones were left with Next / passed over, back in front: its time is short")"
+expect "the tight one keeps its place" "$(is "$(jq -r '.queue[2].slack' <<<"$out")" "800")"
+out=$(plan "$tight" "$here2" '[]' 600)
+expect "tight tail, nothing left with Next: deadline order" "$(is "$(order "$out")" "a c t")"
+out=$(plan '[E("a"; 1400), E("b"; 2450), E("c"; 2500), E("t"; 2600)]' "$here2" "$passed2" 600)
+expect "the one left is short itself: it comes back first" "$(is "$(order "$out") / $(why "$out" a)" "a c t / passed over, back in front: its time is short")"
 
 # Overload. a and b cannot both be reached; c, the cheapest overall, can.
 out=$(plan '[E("a"; 240), E("b"; 240) + {ctx: 200000, recache_tokens: 200000}, E("c"; 3600) + {ctx: 1000, recache_tokens: 1000}]')
