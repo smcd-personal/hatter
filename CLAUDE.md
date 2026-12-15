@@ -68,6 +68,7 @@ branch names, issues, PRs and comments alike.
 - Any hostname not known to be public fails as `host`, listed or not, in CI
   too. Use `example.com`. For a link to a public site that has nothing to do
   with anyone's own setup, add the site to `.leakcheck-allow` in the same PR.
+- Pictures are not scanned. Look at one before committing it.
 - Details the maintainer has deliberately kept public are listed in a private
   accept-list, `~/.config/hatter/leak-accept`. Only the maintainer adds to it.
 - Never bypass a check (`--no-verify`, editing the patterns or the

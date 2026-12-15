@@ -22,3 +22,5 @@
 # Not hosts: macOS apps, and the state files tests write for a hat named dev.
 ^((com\.)?cmuxterm|cmux|wezterm|terminal|chrome|edge|chromium|hatter)\.app$
 ^(server|sessions|seen|told|hats)\.dev$
+# A jq path in bin/hatter.
+^claude\.org$

@@ -35,6 +35,9 @@
 # other people can read.
 
 set -euo pipefail
+# Bytes, not characters: in a UTF-8 locale one invalid byte stops cut and awk
+# part way, and everything after it would go unchecked.
+export LC_ALL=C
 
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/hatter"
 PRIVATE="${HATTER_LEAK_PATTERNS:-$CONFIG_DIR/leak-patterns}"
@@ -51,7 +54,15 @@ ALLOW_BUILTIN='@([a-z0-9-]+\.)*(example\.(com|org|net)|users\.noreply\.github\.c
 # Endings that make a dotted word a hostname. Endings that are also common file
 # types (sh, py, md) or code words (email, in, at) are left out; a real host
 # there needs a private pattern.
-HOST_TLDS='com|org|net|edu|gov|mil|info|biz|io|dev|app|ai|co|cc|me|tv|cloud|xyz|tech|site|online|network|systems|tools|us|uk|ca|au|nz|eu|de|fr|nl|ch|se|fi|dk|es|ie|jp|lan|local|internal|arpa'
+HOST_TLDS='com|org|net|edu|gov|mil|info|biz|io|dev|app|ai|co|cc|me|tv|cloud|xyz|tech|site|online|network|systems|tools|us|uk|ca|au|nz|eu|de|fr|nl|ch|se|fi|dk|es|ie|jp|ru|cn|pl|be|br|kr|cz|pt|lan|local|localdomain|internal|intranet|corp|arpa'
+# Of those, the ones code uses too (console.info): a host only with a subdomain.
+HOST_TLDS_WEAK='info|me|cc'
+# What gets stuck on the end of a host to make a file name (box.example.org.pem).
+HOST_SUFFIX='[.](pem|crt|cer|key|csr|pub|conf|cfg|ini|txt|log|json|ya?ml|html?|md|sock|service|bak|old|orig|backup|tar|gz|zip)|[_-](bak|old|orig|backup|copy|key|cert)'
+# Pictures and fonts are not text, and their bytes match at random.
+NOT_TEXT=(':(top,exclude,icase)*.png' ':(top,exclude,icase)*.jpg' ':(top,exclude,icase)*.jpeg' ':(top,exclude,icase)*.gif' ':(top,exclude,icase)*.webp' ':(top,exclude,icase)*.ico' ':(top,exclude,icase)*.icns' ':(top,exclude,icase)*.woff' ':(top,exclude,icase)*.woff2')
+# Everything else is read as text, whatever .gitattributes says about it.
+DIFF_OPTS=(-U0 --text --no-textconv --no-color --no-ext-diff --src-prefix=a/ --dst-prefix=b/)
 # Words too common to block when they turn up as a hat name.
 HAT_NAME_OK='^(personal|work|dev|ops|test|main|home)$'
 
@@ -116,25 +127,50 @@ accepted() {
 # The text is split into dotted words rather than matched with one regex, so
 # two hosts with a single character between them are both seen.
 host_lines() {
-    awk -v tlds="$HOST_TLDS" '{
-        s = tolower($0); prev = ""
+    awk -v tlds="$HOST_TLDS" -v weak="$HOST_TLDS_WEAK" -v suffix="$HOST_SUFFIX" '
+    BEGIN {
+        tld = "^([a-z0-9_-]+[.])+(" tlds ")$"
+        weakonly = "^[a-z0-9_-]+[.](" weak ")$"
+        suffix = "(" suffix ")$"
+    }
+    {
+        s = tolower($0); gsub(/[.][.]+/, " ", s); prev = ""
         while (match(s, /[a-z0-9._-]+/)) {
             w = substr(s, RSTART, RLENGTH)
             if (RSTART > 1) prev = substr(s, RSTART - 1, 1)
             s = substr(s, RSTART + RLENGTH)
             sub(/^-+/, "", w); sub(/[._-]+$/, "", w)
-            if (w ~ /^\./) {
+            if (w ~ /^[.]/) {
                 # ".hats.dev" is a jq or JavaScript path, not a host. One after
-                # a "*", or with a subdomain, is a host.
-                sub(/^\.+/, "", w)
-                if (prev != "*" && w !~ /\..*\.(com|org|net|io)$/) continue
+                # a "*", or with an ending code does not use, is a host.
+                sub(/^[.]/, "", w)
+                if (prev != "*" && w !~ /[.](com|org|net|io)$/) continue
             }
-            if (w ~ ("^([a-z0-9_-]+\\.)+(" tlds ")$")) print NR "\t" w
+            cut = 0
+            while (w !~ tld && w ~ suffix) { sub(suffix, "", w); cut = 1 }
+            # settings.local.json is a file; box.example.org.json names a host.
+            if (cut && w !~ /[.].*[.]/) continue
+            if (w ~ tld && w !~ weakonly) print NR "\t" w
         }
     }' "$TMP/text" > "$TMP/hosts"
-    cut -f2 "$TMP/hosts" | sort -u | { grep -viEf "$TMP/allow" || true; } > "$TMP/badhosts"
+    cut -f2 "$TMP/hosts" | sort -u > "$TMP/hostnames"
+    grep -viEf "$TMP/allow" "$TMP/hostnames" > "$TMP/badhosts" || [[ $? -eq 1 ]]
     awk -F'\t' 'NR == FNR { bad[$1]; next } $2 in bad && !seen[$1]++ { print $1 }' \
         "$TMP/badhosts" "$TMP/hosts"
+}
+
+# A pattern grep cannot read would match nothing, and the check would pass.
+check_patterns() {
+    local class re bad=0
+    while IFS=$'\t' read -r class re; do
+        grep -qE -- "$re" /dev/null 2>/dev/null || [[ $? -eq 1 ]] ||
+            { echo "leakcheck: a $class pattern is not a valid regex." >&2; bad=1; }
+    done < "$TMP/patterns"
+    while IFS= read -r re; do
+        grep -qE -- "$re" /dev/null 2>/dev/null || [[ $? -eq 1 ]] ||
+            { echo "leakcheck: not a valid regex in .leakcheck-allow: $re" >&2; bad=1; }
+    done < "$TMP/allow"
+    [[ $bad -eq 0 ]] || exit 2
 }
 
 # Input: "location<TAB>text" lines. Prints each match, sets FOUND.
@@ -164,7 +200,8 @@ scan() {
             fi
         done
     done < "$TMP/patterns" > "$TMP/found"
-    for n in $(host_lines); do
+    host_lines > "$TMP/hostlines"
+    for n in $(cat "$TMP/hostlines"); do
         text=$(sed -n "${n}p" "$TMP/text")
         loc=$(sed -n "${n}p" "$input" | cut -f1)
         accepted "${loc%%:*}" "$text" && continue
@@ -180,12 +217,16 @@ scan() {
 }
 
 # A unified diff on stdin -> "file:line<TAB>added text" for every added line.
+# The hunk header says how many lines follow, so an added line that looks like a
+# file header ("++ x") is still read as content.
 added_lines() {
     awk '
-        /^\+\+\+ / { f = substr($0, 5); sub(/^b\//, "", f); next }
-        /^@@ /     { split($3, a, ","); n = substr(a[1], 2) + 0; next }
-        /^\+/      { print f ":" n "\t" substr($0, 2); n++; next }
-        /^ /       { n++ }
+        function count(range,   a) { return split(range, a, ",") > 1 ? a[2] + 0 : 1 }
+        left > 0 && /^-/  { left--; next }
+        left > 0 && /^\+/ { left--; print f ":" n "\t" substr($0, 2); n++; next }
+        left > 0          { next }
+        /^\+\+\+ / { f = substr($0, 5); sub(/\t$/, "", f); sub(/^"?b\//, "", f); next }
+        /^@@ /     { left = count($2) + count($3); split($3, a, ","); n = substr(a[1], 2) + 0 }
     '
 }
 
@@ -213,23 +254,26 @@ root=$(git rev-parse --show-toplevel 2>/dev/null || true)
 if [[ -n "$root" && -f "$root/.leakcheck-allow" ]]; then
     grep -vE '^[[:space:]]*(#|$)' "$root/.leakcheck-allow" >> "$TMP/allow" || true
 fi
+check_patterns
 in="$TMP/input"
 
 case "$mode" in
     --staged)
         {
-            git diff --cached -U0 --no-color --no-ext-diff | added_lines
+            git diff --cached "${DIFF_OPTS[@]}" -- :/ "${NOT_TEXT[@]}" | tr -d '\0' | added_lines
             git diff --cached --name-only --diff-filter=d | text_lines "file name"
         } > "$in" ;;
     --range)
+        # Into a file: a failed command inside "for" would not stop the script.
+        git rev-list "$arg" > "$TMP/commits"
         {
             # Each commit on its own: one that adds a detail is published even
             # when a later one takes it out. --root covers a first commit, -m
             # what a merge changed while resolving conflicts.
-            for c in $(git rev-list "$arg"); do
+            for c in $(cat "$TMP/commits"); do
                 h=$(git rev-parse --short "$c")
-                git diff-tree -p -m --first-parent --root -r -U0 --no-commit-id --no-color --no-ext-diff "$c" |
-                    added_lines | awk -F'\t' -v h="$h" '{ sub(/\t/, " (commit " h ")\t"); print }'
+                git diff-tree -p -m --first-parent --root -r --no-commit-id "${DIFF_OPTS[@]}" "$c" -- :/ "${NOT_TEXT[@]}" |
+                    tr -d '\0' | added_lines | awk -F'\t' -v h="$h" '{ sub(/\t/, " (commit " h ")\t"); print }'
                 git diff-tree -m --first-parent --root -r --no-commit-id --name-only --diff-filter=d "$c" |
                     text_lines "commit $h file name"
                 git log -1 --format='%an <%ae>%n%cn <%ce>' "$c" | text_lines "commit $h author"
@@ -240,9 +284,9 @@ case "$mode" in
         if [[ "$arg" == - ]]; then text_lines text < /dev/stdin > "$in"
         else text_lines "$arg" < "$arg" > "$in"; fi ;;
     --all)
-        git ls-files -z | while IFS= read -r -d '' f; do
-            [[ -f "$f" ]] && grep -Iq . "$f" 2>/dev/null || continue
-            awk -v f="$f" '{ print f ":" NR "\t" $0 }' "$f"
+        git ls-files -z -- :/ "${NOT_TEXT[@]}" | while IFS= read -r -d '' f; do
+            [[ -f "$f" ]] || continue
+            tr -d '\0' < "$f" | text_lines "$f"
         done > "$in"
         git ls-files | text_lines "file name" >> "$in" ;;
 esac

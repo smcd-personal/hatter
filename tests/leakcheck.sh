@@ -55,7 +55,14 @@ blocks "a look-alike ending"           "not-github${dot}com"
 allows "example.com and below"         "you@dev.example.com and example.org"
 allows "GitHub and Claude"             "https://github.com/a/b https://claude.ai/code"
 allows "a site in .leakcheck-allow"    "https://www.public-site${dot}org/page"
-allows "a jq path"                     'jq ".hats${dot}dev, .claude${dot}org"'
+blocks "a domain after a dot"          "suffix=.acme-corp${dot}io"
+blocks "a host after an ellipsis"      "wait...box.acme-corp${dot}org"
+blocks "a host with a file ending"     "cert box.acme-corp${dot}org.pem"
+blocks "a host with two endings"       "box.acme-corp${dot}org_backup.txt"
+blocks "a company-network host"        "box.acme${dot}corp"
+blocks "a code-like ending on a host"  "box.acme-corp${dot}info"
+allows "a jq path"                     ".hats${dot}dev"
+allows "a code word"                   "console${dot}info"
 allows "file names and versions"       "bin/a.sh settings.local.json v1.2.3 x.py"
 
 text "shell.acme-corp${dot}org"
@@ -63,6 +70,45 @@ expect "says it is a host" yes "$(printf '%s' "$out" | grep -q ': host: ' && ech
 check --locations-only --text "$work/text"
 expect "--locations-only does not repeat the host" no \
     "$(printf '%s' "$out" | grep -q 'acme' && echo yes || echo no)"
+
+# --- content that must not slip past the reader
+staged() { # what, wanted: checks what is staged, then unstages it
+    check --staged
+    expect "$1" "$2" "$rc"
+    git rm -rqf --cached . && git add .leakcheck-allow && git clean -fdq
+}
+printf '++ box.acme-corp%sorg\n' "$dot" > notes; git add notes
+staged "reads an added line that looks like a file header" 1
+printf 'a\0b\nbox.acme-corp%sorg\n' "$dot" > notes.bin; git add notes.bin
+staged "reads a file with a NUL byte" 1
+mkdir sub; echo "box.acme-corp${dot}org" > notes; git add notes
+cd sub; check --staged; expect "--staged in a subdirectory reads the whole repo" 1 "$rc"
+check --all; expect "--all in a subdirectory reads the whole repo" 1 "$rc"
+cd ..; git rm -qf --cached notes; rm -rf notes sub
+echo '*.dat -diff' > .gitattributes; echo "box.acme-corp${dot}org" > x.dat; git add .
+staged "reads a file marked -diff" 1
+printf 'caf\351\n' > a; echo "box.acme-corp${dot}org" > z; git add a z
+LC_ALL=en_US.UTF-8 check --all
+expect "--all reads past an invalid byte" 1 "$rc"
+staged "--staged reads past an invalid byte" 1
+echo secretword > "a b.txt"; git add .
+echo '^secretword' > "$HOME/.config/hatter/leak-patterns"
+staged "an anchored pattern works in a file name with a space" 1
+rm "$HOME/.config/hatter/leak-patterns"
+printf 'caf\351\n' > a; git add a
+staged "passes a clean file that is not UTF-8" 0
+
+# --- a check that cannot run must not pass
+check --range "nosuchref..HEAD"
+expect "fails on a range git cannot read" yes "$([[ $rc -ne 0 ]] && echo yes || echo no)"
+cp .leakcheck-allow "$work/allow"
+echo '(unclosed' >> .leakcheck-allow
+blocks_rc2() { text "fine"; expect "$1" 2 "$rc"; }
+blocks_rc2 "fails on a broken regex in .leakcheck-allow"
+cp "$work/allow" .leakcheck-allow
+echo '(unclosed' > "$HOME/.config/hatter/leak-patterns"
+blocks_rc2 "fails on a broken private pattern"
+rm "$HOME/.config/hatter/leak-patterns"
 
 # --- every commit in a range
 echo "box.acme-corp${dot}org" > notes
