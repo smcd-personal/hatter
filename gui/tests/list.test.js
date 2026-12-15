@@ -256,6 +256,53 @@ test("with the pointer over the list, a refresh keeps the rows in place", async 
   assert.notDeepStrictEqual(t.titles(), before, "sorted again on leaving");
 });
 
+// --- review fixes ----------------------------------------------------------------------
+test("a sort heading keeps focus when it sorts and across a refresh", async () => {
+  const t = await load();
+  t.answer(); await t.settle();
+  t.header("ctx").focus();
+  t.sortBy("ctx");
+  assert.strictEqual(t.document.activeElement, t.header("ctx"), "focus on the new heading");
+  t.document.getElementById("refresh").listeners.click();
+  t.answer(); await t.settle();
+  assert.strictEqual(t.document.activeElement, t.header("ctx"), "and after a refresh");
+});
+
+test("two saved tabs with one title are two rows with their own keys", async () => {
+  const t = await load();
+  const doc = JSON.parse(JSON.stringify(fixture));
+  const ws = doc.hats.find(h => h.name === "build").groups[0].workspaces[0];
+  ws.tabs.push(JSON.parse(JSON.stringify(ws.tabs[0])));
+  t.answer(doc); await t.settle();
+  const keys = t.rows().filter(r => r.dataset.title === "notarize").map(r => r.dataset.key);
+  assert.strictEqual(keys.length, 2);
+  assert.notStrictEqual(keys[0], keys[1]);
+});
+
+test("a tab with a comma in its title is named whole when it can't be gone to", async () => {
+  const t = await load();
+  const doc = JSON.parse(JSON.stringify(fixture));
+  doc.hats.find(h => h.name === "build").groups[0].workspaces[0].tabs[0].title = "sign, then notarize";
+  t.answer(doc); await t.settle();
+  t.tree.listeners.dblclick({ target: t.rows().find(r => r.dataset.title === "sign, then notarize") });
+  assert.match(t.document.getElementById("status").textContent, /for sign, then notarize\./);
+});
+
+test("the countdown counts from the start of the read, not its end", async () => {
+  const t = await load();
+  t.pending.shift().res({ ms: 30000, doc: JSON.parse(JSON.stringify(fixture)) }); await t.settle();
+  assert.strictEqual(t.cell("auth refactor", 8).textContent, "2m left", "180s less the 30s read");
+});
+
+test("showing the window again moves the countdown before the read ends", async () => {
+  const t = await load();
+  t.answer(); await t.settle();
+  t.document.hidden = true; t.document.listeners.visibilitychange();
+  t.time.add(240 * 1000);
+  t.document.hidden = false; t.document.listeners.visibilitychange();
+  assert.strictEqual(t.cell("auth refactor", 8).textContent, "expired 1m ago");
+});
+
 (async () => {
   let failed = 0;
   for (const [name, f] of tests) {

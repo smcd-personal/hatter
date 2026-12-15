@@ -75,13 +75,15 @@
         .concat([["", h.ungrouped]]);
       for (const [group, wss] of places) {
         for (const ws of wss) {
-          for (const tab of ws.tabs) {
-            if (!keep(tab)) continue;
+          ws.tabs.forEach((tab, i) => {
+            if (!keep(tab)) return;
             const a = tab.agent;
             const cache = a && a.cache ? a.cache : null;
             out.push({
               hat: h, ws, tab, group,
-              key: h.name + "|" + (tab.window_id || ws.name + "/" + (tab.title || "")),
+              // A tab with no window (saved, hibernated) is known by its
+              // place: two may share a title.
+              key: h.name + "|" + (tab.window_id || ws.name + "/" + i + "/" + (tab.title || "")),
               status: a ? a.status : null,
               model: a && a.model !== "-" ? a.model : "",
               ctx: ctxTokens(a),
@@ -91,7 +93,7 @@
               expiry: expiry(cache),
               compacts: compacts(cache),
             });
-          }
+          });
         }
       }
     }

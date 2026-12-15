@@ -461,15 +461,16 @@ function listRow(r, now) {
   tr.tabIndex = -1;
   const go = canGo(r.hat, r.tab);
   const title = r.tab.title || "untitled tab";
+  tr.dataset.title = title;
   if (go) {
     tr.dataset.hat = r.hat.name;
     tr.dataset.window = r.tab.window_id;
-    tr.dataset.title = title;
     tr.classList.add("can-go");
   }
-  const [expWords] = LIST().expiryWords(r.expiry === null ? null : expiryNow(r.expiry), r.cache);
+  // The cache's words are in their own cell, which the countdown updates;
+  // a label would go stale between refreshes.
   tr.setAttribute("aria-label", title + ", " + st[1] + ", in " + r.ws.name + " on " + r.hat.name +
-    ", cache " + expWords + (go ? "; double-click or Enter to go there" : ""));
+    (go ? "; double-click or Enter to go there" : ""));
   const pill = el("td");
   pill.append(statusPill(st[0], st[1], st[2]));
   const hat = el("td", "hat-cell");
@@ -504,6 +505,8 @@ function renderList() {
   const active = document.activeElement;
   const focused = before.includes(active) ? active.dataset.key : undefined;
   const at = before.indexOf(active);
+  const heading = active && active.tagName === "BUTTON" && active.classList.contains("sort")
+    ? active.dataset.sort : undefined;
   const all = LIST().rows(doc, t => tabMatches(t, on), onlyHat);
   const now = doc.generated || Math.floor(Date.now() / 1000);
   if (!all.length) {
@@ -528,6 +531,10 @@ function renderList() {
   (next || rows[0] || { }).tabIndex = 0;
   if (next) next.focus({ preventScroll: true });
   else if (focused !== undefined) tree.focus({ preventScroll: true });
+  if (heading !== undefined) {
+    const b = [...tree.querySelectorAll("button.sort")].find(x => x.dataset.sort === heading);
+    if (b) b.focus({ preventScroll: true }); else tree.focus({ preventScroll: true });
+  }
   tick();
 }
 
@@ -538,8 +545,7 @@ function focusRow(row) {
 
 function goRow(row) {
   if (row.dataset.window) goTo(row.dataset.hat, row.dataset.window, row.dataset.title);
-  else statusLine.textContent = "There is no running tab to go to for " +
-    (row.getAttribute("aria-label") || "").split(",")[0] + ".";
+  else statusLine.textContent = "There is no running tab to go to for " + row.dataset.title + ".";
 }
 
 function sortBy(key) {
@@ -713,7 +719,9 @@ async function refresh() {
     const r = await invoke("state");
     doc = r.doc;
     lastMs = r.ms;
-    fetchedAt = Date.now();
+    // The hats' clocks were read during the run: count from its start, so
+    // a countdown is never longer than the truth.
+    fetchedAt = Date.now() - r.ms;
     render();
     updated.textContent = "Updated " + new Date().toLocaleTimeString() +
       " · hatter took " + (r.ms / 1000).toFixed(1) + "s";
@@ -769,6 +777,7 @@ function showView(v, scope) {
     clearTimeout(timer); timer = null;
     window.HatterHealth.show(scope);
   } else {
+    tick();
     refresh();
   }
 }
@@ -791,7 +800,7 @@ for (const k of Object.keys(tabs)) {
 document.getElementById("refresh").addEventListener("click", refreshView);
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) { clearTimeout(timer); timer = null; clearTimeout(ticker); ticker = null; }
-  else if (view === "hats") { refresh(); }
+  else if (view === "hats") { tick(); refresh(); }
 });
 
 // The settings dialog in this window; the Settings window has the same form.
