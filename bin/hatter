@@ -20720,6 +20720,15 @@ Each server reached is also told which sessions the config records for it, and
 forgets the tabs that have closed. Its boot-time rebuild (hat-restore) then
 brings back only those, so a workspace closed before a reboot stays closed.
 
+On macOS, sync also notes which hat windows are minimized, in
+~/.local/state/hatter/minimized.json ($XDG_STATE_HOME when set), since cmux
+forgets that when it restarts. After a restart it minimizes those windows
+again as each hat's window comes back, within 15 minutes. Only a window that
+was minimized is touched, never the one you are typing in, and nothing is
+ever unminimized. It needs Accessibility permission (System Settings, Privacy
+& Security) for whatever runs hatter; without it nothing happens and nothing
+asks. Turn it off with "prefs": {"keep_minimized": "off"} in the config.
+
 Then, at a terminal, it offers to back up: commit and push the config as
 `hatter backup` does, without syncing twice. Enter means yes; n skips it this
 time; v (never) stops the question, on every machine the config is cloned to.
