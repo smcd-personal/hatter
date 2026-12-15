@@ -58,7 +58,7 @@ HOST_TLDS='com|org|net|edu|gov|mil|info|biz|io|dev|app|ai|co|cc|me|tv|cloud|xyz|
 # Of those, the ones code uses too (console.info): a host only with a subdomain.
 HOST_TLDS_WEAK='info|me|cc'
 # What gets stuck on the end of a host to make a file name (box.example.org.pem).
-HOST_SUFFIX='[.](pem|crt|cer|key|csr|pub|conf|cfg|ini|txt|log|json|ya?ml|html?|md|sock|service|bak|old|orig|backup|tar|gz|zip)|[_-](bak|old|orig|backup|copy|key|cert)'
+HOST_SUFFIX='[.][a-z0-9]+|[_-](bak|old|orig|backup|copy|key|cert)'
 # Pictures and fonts are not text, and their bytes match at random.
 NOT_TEXT=(':(top,exclude,icase)*.png' ':(top,exclude,icase)*.jpg' ':(top,exclude,icase)*.jpeg' ':(top,exclude,icase)*.gif' ':(top,exclude,icase)*.webp' ':(top,exclude,icase)*.ico' ':(top,exclude,icase)*.icns' ':(top,exclude,icase)*.woff' ':(top,exclude,icase)*.woff2')
 # Everything else is read as text, whatever .gitattributes says about it.
@@ -149,7 +149,7 @@ host_lines() {
             cut = 0
             while (w !~ tld && w ~ suffix) { sub(suffix, "", w); cut = 1 }
             # settings.local.json is a file; box.example.org.json names a host.
-            if (cut && w !~ /[.].*[.]/) continue
+            if (cut && w !~ /[.].*[.]|[.](com|org|net|io)$/) continue
             if (w ~ tld && w !~ weakonly) print NR "\t" w
         }
     }' "$TMP/text" > "$TMP/hosts"
