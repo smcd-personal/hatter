@@ -3,7 +3,7 @@
 #
 #   - queue_plan, the order: plain deadline order; the tie-break (context
 #     before money, then the larger); nearness allowed and refused at the
-#     15 minute line, and its ranks (workspace, group, hat, compared within
+#     urgent line (15 minutes in these tests), and its ranks (workspace, group, hat, compared within
 #     one hat); a passed-over session at the back, back in front when its
 #     slack runs short, and still behind after a request (round robin); one
 #     short session holding only its own place, not the whole queue; overload,
@@ -48,11 +48,33 @@ E='def E($s; $l): {session_id: $s, hat: "h1", group: "g1", workspace: "w-\($s)",
                    status: "waiting", state: "warm", ttl: 3600, loss: "money", ctx: 100000,
                    recache_tokens: 100000, left: $l, last_request: 0};'
 # plan <entries> [here] [passed] [visit] [quiet]: the plan, compact.
+# The tests below name 15 minutes, set with URGENT=900; the default is 30 (#419).
 plan() {
-    jq -nc "$PS_JQ_LIB$QUEUE_JQ$E"'('"$1"') | queue_plan('"${2:-null}"'; '"${3:-[]}"'; '"${4:-180}"'; '"${5:-true}"')'
+    jq -nc --argjson urgent "${URGENT:-900}" "$PS_JQ_LIB$QUEUE_JQ$E"'('"$1"') | queue_plan('"${2:-null}"'; '"${3:-[]}"'; '"${4:-180}"'; '"${5:-true}"')'
 }
 order() { jq -r '[.queue[].session_id] | join(" ")' <<<"$1"; }
 why() { jq -r --arg s "$2" '.queue[] | select(.session_id == $s) | .why' <<<"$1"; }
+
+# --- the urgent line is a setting (#419) -----------------------------------
+# The default is 30 minutes: far at 1500 left, behind n, keeps 1500 - 360 = 1140
+# of slack, which is under 30 minutes (so n does not go first) and over 15.
+unset_plan() { jq -nc "$PS_JQ_LIB$QUEUE_JQ$E"'('"$1"') | queue_plan('"$2"'; []; 180; true)'; }
+here='{hat: "h1", group: "g1", workspace: "w-n"}'
+out=$(unset_plan '[E("far"; 1500), E("n"; 9000)]' "$here")
+expect "default urgent line 30 minutes: deadline order holds at 19 minutes of slack" "$(is "$(order "$out")" "far n")"
+out=$(URGENT=900 plan '[E("far"; 1500), E("n"; 9000)]' "$here")
+expect "urgent line set to 15 minutes: the same queue lets n go first" "$(is "$(order "$out")" "n far")"
+out=$(URGENT=2700 plan '[E("far"; 2500), E("n"; 9000)]' "$here")
+expect "urgent line set to 45 minutes: 2500 left keeps nearness refused" "$(is "$(order "$out")" "far n")"
+stepu() { jq -r '.queue[0].step' <<<"$(unset_plan "[E(\"a\"; $1)]" null)"; }
+expect "default: heads-up at 30 minutes of slack" "$(is "$(stepu 1980) $(stepu 1981)" "heads-up calm")"
+for v in '' 'null' '{}' '"x"' 0 721 -5 2.5 '"45"' 45; do
+    printf '{"version":3,"hats":{},"groups":{},"prefs":{"next_urgent_minutes":%s}}\n' "${v:-null}" | sed 's/:null}}/:null}}/' > "$XDG_CONFIG_HOME/hatter/config.json"
+    case "$v" in 45|'"45"') want=2700 ;; *) want=1800 ;; esac
+    expect "pref next_urgent_minutes=${v:-unset} gives $want seconds" "$(is "$(queue_urgent)" "$want")"
+done
+printf '{"version":3,"hats":{},"groups":{}}\n' > "$XDG_CONFIG_HOME/hatter/config.json"
+expect "no pref: 30 minutes" "$(is "$(queue_urgent)" 1800)"
 
 # --- order -----------------------------------------------------------------
 out=$(plan '[E("a"; 3000), E("b"; 1000), E("c"; 2000)]')
@@ -215,6 +237,9 @@ expect "entries: times moved to this clock" \
 # --- end to end, no server --------------------------------------------------
 now=$(date +%s)
 q="$XDG_STATE_HOME/hatter/queue"
+# These sessions' times are set for a 15 minute urgent line, so set the pref
+# (#419); the first check below runs it as set, and one at the end, as unset.
+printf '{"version":3,"hats":{},"groups":{},"prefs":{"next_urgent_minutes":15}}\n' > "$XDG_CONFIG_HOME/hatter/config.json"
 # state <deadline_in for s1> <state for s1>: a state document with three
 # sessions, as the server clock has it now.
 state_doc() {
@@ -232,6 +257,13 @@ queue_refresh
 expect "refresh writes the snapshot" "$(is "$(jq -r '.entries | map(.session_id) | join(" ")' "$q/snapshot.json")" "s1 s2 s3")"
 expect "refresh leaves no lock" "$(is "$([[ -e "$q/.lock" ]] && echo left || echo gone)" "gone")"
 
+out=$(cmd_next --json --here s2)
+expect "next --json: the pref moves the line (s1 has about 1300 of slack: calm at 15, heads-up at 30)" \
+    "$(is "$(jq -r '.queue[0].step' <<<"$out")" "calm")"
+printf '{"version":3,"hats":{},"groups":{}}\n' > "$XDG_CONFIG_HOME/hatter/config.json"
+out=$(cmd_next --json --here s2)
+expect "next --json: with no pref the same session is heads-up" "$(is "$(jq -r '.queue[0].step' <<<"$out")" "heads-up")"
+printf '{"version":3,"hats":{},"groups":{},"prefs":{"next_urgent_minutes":15}}\n' > "$XDG_CONFIG_HOME/hatter/config.json"
 out=$(cmd_next --json --here s2)
 expect "next --json: deadline order, the current session kept out" "$(is "$(order "$out")" "s1 s3")"
 expect "next --json: here filled in from the session id" \

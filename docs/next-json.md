@@ -47,7 +47,7 @@ or when a value changes meaning. Adding a field does not change it.
 | `status` | `approval`, `question`, `waiting` or `idle`, as in `state --json` |
 | `left` | Seconds to its deadline: the earlier of the cache's expiry and idle compaction. Null on a lost line |
 | `slack` | Seconds before the user must go to it: `left`, less one visit for each session ahead of it in `queue`, less one for itself. Null for `current` and on a lost line |
-| `step` | `calm` (slack over 15 minutes), `heads-up` (15 or less), `soon` (5 or less), `now` (2 or less), `lost` (deadline passed) |
+| `step` | `calm` (slack over the urgent line), `heads-up` (the urgent line or less), `soon` (5 or less), `now` (2 or less), `lost` (deadline passed) |
 | `loss` | What the deadline takes: `context` (compacted) or `money` (the next prompt writes `recache_tokens` again) |
 | `ctx`, `recache_tokens`, `ttl` | Context in use, tokens re-cached if cold, and the cache lifetime (3600 or 300) |
 | `passed` | Left with Next in the last two days, answered since or not: it waits behind the sessions not visited since (round robin) |
@@ -69,7 +69,7 @@ sessions that start waiting keep going ahead of it until its slack runs
 short), then one near the current tab: same workspace, then same group, then
 same hat (workspace and group are compared only within one hat). A preferred
 session is placed only if the order that results, with the rest in deadline
-order, leaves every session either over 15 minutes of slack or with no less
+order, leaves every session either over the urgent line of slack or with no less
 slack than plain deadline order gives it. The test is per session: one
 session short on time keeps its place in deadline order, and round robin
 still orders the others around it (#415). Otherwise the earliest deadline is
@@ -99,5 +99,7 @@ Under `~/.local/state/hatter/queue/` (`$XDG_STATE_HOME` when set):
 | `passed` | `hatter next` | `<session id> <epoch>` lines, one per session, the session it left and when; a line outlasts the session's requests, and lines over two days old are dropped |
 | `back` | `hatter next` | where it left from, `<window>\|<workspace>\|<pane>\|<surface>` as cmux ids; `hatter back` goes there and removes it |
 | `visit-seconds` | the visit measurement | one whole number of seconds, at least 30 |
+
+**The urgent line** is 30 minutes. `"prefs": {"next_urgent_minutes": 45}` sets it, in whole minutes from 1 to 720; anything else is 30. It is where `heads-up` starts and where deadline order takes over from round robin and nearness.
 
 The timer's and the watcher's reads are turned off with `"prefs": {"next_queue": "off"}`.

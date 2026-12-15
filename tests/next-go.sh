@@ -31,7 +31,7 @@ lib="$work/hatter-lib.sh"
 sed '/^# -* main$/,$d' "$root/bin/hatter" > "$lib"
 export HOME="$work/home" XDG_CONFIG_HOME="$work/home/.config" XDG_STATE_HOME="$work/home/.local/state"
 mkdir -p "$XDG_CONFIG_HOME/hatter"
-printf '{"version":3,"hats":{"h1":{"ssh":"u@h1.example.com"}},"groups":{}}\n' > "$XDG_CONFIG_HOME/hatter/config.json"
+printf '{"version":3,"hats":{"h1":{"ssh":"u@h1.example.com"}},"groups":{},"prefs":{"next_urgent_minutes":15}}\n' > "$XDG_CONFIG_HOME/hatter/config.json"
 # shellcheck source=/dev/null
 source "$lib"
 set +e
