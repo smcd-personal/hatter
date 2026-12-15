@@ -12510,6 +12510,159 @@ seen_now() {
     return 0
 }
 
+# ------------------------------------------- minimized hat windows (#423)
+#
+# People minimize the hat windows they are not using, so that the window-cycle
+# shortcut skips them. cmux keeps its windows across a restart (by id) but not
+# whether each was minimized, and it has no minimize command. So each sync
+# records, per hat, whether the hat's window is minimized, and once cmux has
+# started again (a new app process) it minimizes again the windows of the
+# hats it found minimized before, as each hat's window turns up.
+#
+# - The state is $XDG_STATE_HOME/hatter/minimized.json (~/.local/state when
+#   unset), never the config: {instance, hats: {<hat>: {window, minimized}},
+#   pending: {<hat>: <epoch>}}. instance is cmux's process id; pending holds
+#   the hats owed a minimize after a restart, each until MINI_RESTORE_FOR
+#   seconds after it, so a window someone opens by hand much later is left
+#   alone.
+# - A window is found by hat, through find_hat_window, never by title (several
+#   windows can share one). A hat's window is found in macOS accessibility by
+#   its identifier, which cmux sets to "cmux.main.<window id>". Anything else
+#   is ambiguous and nothing is done: no accessibility window with that
+#   identifier (cmux lists only the current Space's windows there) or more
+#   than one, or two hats with the same window.
+# - Only a hat saved as minimized is ever minimized, and nothing is ever
+#   unminimized. A window someone unminimized since is saved as shown, so it
+#   stays shown. A hat with no record is left alone. The window that has the
+#   keyboard is not minimized (that would move focus); it is saved as shown.
+# - It needs accessibility permission for whatever runs hatter. Without it the
+#   script says so without asking (AXIsProcessTrusted, never a prompt), and
+#   nothing happens; so it does on Linux or without osascript. It never fails
+#   a sync. "prefs": {"keep_minimized": "off"} turns it off.
+# - HATTER_AX_APP stands in for cmux's bundle id; "none" turns it off. The
+#   tests set it (tests/clean-env.sh), so they never read the real app.
+MINI_CAP=10
+MINI_RESTORE_FOR=900
+# One script, two modes, on the running app with bundle id <bundle>:
+#   read <bundle>        "pid <n>", then "win <window id> min|shown|unknown"
+#                        for each of its windows whose identifier is cmux's
+#   min <bundle> <id>    minimize the one window whose identifier is
+#                        cmux.main.<id>: "ok", "already", "ambiguous <n>"
+#                        when not exactly one has it, or "failed <AX error>"
+# Either answers "untrusted" without accessibility permission, and "apps <n>"
+# when not exactly one copy of the app runs.
+MINI_JS='ObjC.import("AppKit"); ObjC.import("ApplicationServices");
+function run(argv) {
+  if (!$.AXIsProcessTrusted()) return "untrusted";
+  var apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier($(argv[1] || ""));
+  if (apps.count != 1) return "apps " + apps.count;
+  var pid = apps.objectAtIndex(0).processIdentifier;
+  var app = $.AXUIElementCreateApplication(pid);
+  function attr(el, name) {
+    var r = Ref();
+    if ($.AXUIElementCopyAttributeValue(el, $(name), r) != 0) return undefined;
+    return ObjC.unwrap(ObjC.castRefToObject(r[0]));
+  }
+  var r = Ref();
+  if ($.AXUIElementCopyAttributeValue(app, $("AXWindows"), r) != 0) return "pid " + pid;
+  var wins = ObjC.castRefToObject(r[0]), out = ["pid " + pid], hits = [];
+  var want = (argv[2] || "").toUpperCase();
+  for (var i = 0; i < wins.count; i++) {
+    var w = wins.objectAtIndex(i), id = attr(w, "AXIdentifier"), m = attr(w, "AXMinimized");
+    if (typeof id !== "string" || id.indexOf("cmux.main.") !== 0) continue;
+    var wid = id.slice(10);
+    if (argv[0] === "read") out.push("win " + wid + " " + (m === true ? "min" : m === false ? "shown" : "unknown"));
+    else if (wid.toUpperCase() === want) hits.push([w, m]);
+  }
+  if (argv[0] === "read") return out.join("\n");
+  if (argv[0] !== "min") return "unknown";
+  if (hits.length !== 1) return "ambiguous " + hits.length;
+  if (hits[0][1] === true) return "already";
+  var e = $.AXUIElementSetAttributeValue(hits[0][0], $("AXMinimized"), $.NSNumber.numberWithBool(true));
+  return e == 0 ? "ok" : "failed " + e;
+}'
+
+mini_on() { [[ "$(cfg '.prefs.keep_minimized // "on"' 2>/dev/null)" != off ]]; }
+mini_can() { [[ "$(uname -s 2>/dev/null)" == Darwin ]] && command -v osascript >/dev/null 2>&1; }
+mini_file() { printf '%s/hatter/minimized.json' "${XDG_STATE_HOME:-$HOME/.local/state}"; }
+mini_js() { wall_cap "$MINI_CAP" osascript -l JavaScript -e "$MINI_JS" "$@" </dev/null 2>/dev/null; }
+
+# mini_track <hat TAB window lines>: record each hat's window as minimized or
+# shown, and after a cmux restart minimize those owed it. sync calls it with
+# the windows it found. Prints a line for each window it minimizes or leaves;
+# never fails.
+mini_track() {
+    local pairs="$1" app="${HATTER_AX_APP:-$CMUX_BUNDLE}" f state wins ax pid now old hat w n st key res dup
+    [[ "$app" != none ]] || return 0
+    mini_on || return 0
+    mini_can || return 0
+    wins=$(cmux_json list-windows 2>/dev/null </dev/null \
+        | jq -r '.[]? | select(.id != null) | [(.id | ascii_upcase), (.key == true | tostring)] | @tsv' 2>/dev/null) \
+        || return 0
+    [[ -n "$wins" ]] || return 0
+    ax=$(mini_js read "$app") || return 0
+    pid=$(awk '$1 == "pid" && $2 ~ /^[0-9]+$/ { print $2; exit }' <<<"$ax")
+    # No permission, no app or two of them: nothing is known, nothing kept.
+    [[ -n "$pid" ]] || return 0
+    f=$(mini_file)
+    state=$(jq -c 'if type == "object" then . else {} end' "$f" 2>/dev/null) || state=""
+    [[ -n "$state" ]] || state='{}'
+    now=$(date +%s)
+    old=$(jq -r '.instance // "" | tostring' <<<"$state")
+    if [[ -n "$old" && "$old" != "$pid" ]]; then
+        # cmux started again: every hat saved minimized is owed a minimize.
+        state=$(jq -c --argjson due $((now + MINI_RESTORE_FOR)) '.pending =
+            ([.hats // {} | to_entries[] | select(.value.minimized == true) | {key, value: $due}] | from_entries)' <<<"$state")
+    fi
+    state=$(jq -c --arg pid "$pid" --argjson now "$now" '.instance = $pid
+        | .hats = (.hats // {})
+        | .pending = ((.pending // {}) | with_entries(select((.value | type) == "number" and .value > $now)))' <<<"$state")
+    # A window two hats claim is no hat's for this.
+    dup=$(awk -F '\t' 'NF >= 2 && $2 != "" { print toupper($2) }' <<<"$pairs" | sort | uniq -d)
+    while IFS=$'\t' read -r hat w; do
+        [[ -n "$hat" && -n "$w" ]] || continue
+        w=$(upper "$w")
+        if [[ -n "$dup" ]] && grep -qxF -- "$w" <<<"$dup"; then continue; fi
+        key=$(AWK_W="$w" awk -F '\t' '$1 == ENVIRON["AWK_W"] { print $2; exit }' <<<"$wins")
+        [[ -n "$key" ]] || continue
+        n=$(AWK_W="$w" awk '$1 == "win" && toupper($2) == ENVIRON["AWK_W"] { n++ } END { print n + 0 }' <<<"$ax")
+        st=$(AWK_W="$w" awk '$1 == "win" && toupper($2) == ENVIRON["AWK_W"] { print $3; exit }' <<<"$ax")
+        if [[ "$(jq -r --arg h "$hat" '.pending | has($h)' <<<"$state")" == true ]]; then
+            # Not exactly one window with that identifier: wait, do nothing.
+            [[ "$n" == 1 ]] || continue
+            if [[ "$st" == min ]]; then
+                res=already
+            elif [[ "$key" == true ]]; then
+                echo "  $hat: window not minimized again: it has the keyboard"
+                state=$(jq -c --arg h "$hat" --arg w "$w" \
+                    'del(.pending[$h]) | .hats[$h] = {window: $w, minimized: false}' <<<"$state")
+                continue
+            else
+                # Minimizing a window without the keyboard moves no focus, but
+                # should it, the run puts focus back as it found it.
+                focus_save
+                res=$(mini_js min "$app" "$w") || res=""
+            fi
+            case "$res" in
+                ok|already)
+                    [[ "$res" == already ]] || echo "  $hat: window minimized again, as it was before cmux restarted"
+                    state=$(jq -c --arg h "$hat" --arg w "$w" \
+                        'del(.pending[$h]) | .hats[$h] = {window: $w, minimized: true}' <<<"$state") ;;
+                # Kept owed: the next sync tries again, until it runs out.
+                *) ;;
+            esac
+            continue
+        fi
+        # Unknown (not exactly one such window, or no answer) keeps the record.
+        [[ "$n" == 1 && ( "$st" == min || "$st" == shown ) ]] || continue
+        state=$(jq -c --arg h "$hat" --arg w "$w" --argjson m "$([[ "$st" == min ]] && echo true || echo false)" \
+            '.hats[$h] = {window: $w, minimized: $m}' <<<"$state")
+    done <<<"$pairs"
+    { mkdir -p "${f%/*}" && printf '%s\n' "$state" > "$f.tmp" && mv -f "$f.tmp" "$f"; } 2>/dev/null \
+        || rm -f "$f.tmp" 2>/dev/null || true
+    return 0
+}
+
 cmd_sync() {
     # A dead socket makes every hat look empty; refuse rather than report a
     # no-op as success.
@@ -12839,6 +12992,12 @@ sync_once() {
     done
     rm -rf "$tmp"
     cmux_snapshot_drop
+
+    # Which hat windows are minimized, and minimize again after a cmux
+    # restart those that were (#423), with the windows found above.
+    local mini_pairs=""
+    for ((i = 0; i < n; i++)); do mini_pairs+="${hats[$i]}"$'\t'"${wins[$i]}"$'\n'; done
+    mini_track "$mini_pairs" || true
 
     # Write it, once. A command that already holds the lock (backup, repair)
     # is the only writer, so there is nothing to wait for or compare.
