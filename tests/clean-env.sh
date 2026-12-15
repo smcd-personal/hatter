@@ -10,10 +10,11 @@
 # The watcher's paste guard (#409) reads which app is in front and the real
 # clipboard, which no temp HOME keeps apart. HATTER_FRONT_APP=none stands in
 # for the app in front, so a test's watcher stops at its first check and
-# reads neither.
+# reads neither. HATTER_AX_APP=none does the same for the minimized-window
+# tracking in sync (#423): it never reads the real cmux app's windows.
 # tests/test-isolation.sh fails a test that does not source this.
 # Run on its own (the suite runs every tests/*.sh), it does nothing.
 unset CODEX_HOME CLAUDE_CONFIG_DIR XDG_CONFIG_HOME XDG_STATE_HOME \
       XDG_DATA_HOME XDG_CACHE_HOME HATTER_CF_DIR HATTER_CMUX_SETTINGS \
       ZDOTDIR BASH_ENV ENV TMUX TMUX_PANE
-export HATTER_FRONT_APP=none
+export HATTER_FRONT_APP=none HATTER_AX_APP=none
