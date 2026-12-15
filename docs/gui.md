@@ -25,6 +25,7 @@ node ../tests/creds.test.js           # the Credentials tab
 node ../tests/stub.test.js            # the screenshot stub answers every command
 node ../tests/actions.test.js         # the action dialog
 node ../tests/health.test.js          # the Health tab
+node ../tests/list.test.js            # the list layout
 ```
 
 The app runs the `hatter` on your machine. It looks on `PATH`, then in
@@ -64,6 +65,9 @@ and waiting. With none ticked, every tab shows; with some, only tabs with one
 of those statuses, and workspaces and groups left empty are hidden. Each box
 shows how many tabs it would keep.
 
+**Hat.** The Hat picker beside the filters shows all hats or one, in the
+tree and the list alike. The filter counts follow it.
+
 **Going to a tab.** A running tab's name is a button: it runs
 `hatter ps <hat> --window <id> --go`, which focuses that tab in cmux. Snoozed
 and hibernated tabs, and the saved layout of a hat that did not answer, have no
@@ -77,6 +81,43 @@ toggles it; on a tab, Enter or Space goes there and Left goes to its hat. The
 hat or tab that has focus keeps it when the tree refreshes. Each tab is labelled for screen readers with its name, status,
 workspace and hat. Only messages about going to a tab and errors are
 announced, not each refresh.
+
+### The list
+
+![The list: every tab in columns, sorted by when its cache expires](gui-list.png)
+
+Tree and List, beside the Hat picker, switch the layout. The list shows
+every tab of the hats shown as one row, with the Show only filters applied,
+in columns: status, hat, group, workspace, tab, model, context, last active,
+and Expires.
+
+**Expires** is when the tab's prompt cache goes cold (`last_request` plus
+`ttl` in its [`cache`](state-json.md#cache)): "48m left" while it is warm,
+then "expired 3m ago" once it is not, counting on between refreshes. A
+session Claude Code will compact while idle says when, under it. A session
+compacted with no reply since lost its cache at the compaction, so it counts
+from then. A tab with no cache data shows "–", or "unknown" with the reason
+when you point at it. Sorting by it is one number line through zero: most
+time left first, then the sessions that went cold most recently, then the
+ones cold longest, so the sessions you were just using stay together.
+
+**Sorting.** Each column heading is a button: it sorts by that column, and
+again reverses. Expires, context and last active sort largest first, the
+rest from A or the status that needs you most. A tab with nothing in that
+column goes last either way, and ties go by latest activity. While the
+pointer is over the list, its rows keep their places through a refresh, so a
+row can't move under a double-click.
+
+**Going to a tab from the list.** Double-click a row, or press Enter or
+Space on it, to go to that tab in cmux, as the tree's tab buttons do. A
+click selects a row. Up and Down, Home and End move between rows; the list
+takes one Tab stop.
+
+The layout, the hat picked and the list's sort are kept on this computer
+(the window's own storage, not the settings file) and come back when the
+app starts.
+
+### Refreshing
 
 One run of hatter at a time. The next starts the Refresh every setting (5
 seconds unless you change it) after the last one ended, and later when hatter
@@ -337,7 +378,7 @@ settings and under the filters. Saving from the app writes a good file again.
 `tools/gui-shot --out DIR` draws the page with headless Chrome (or Edge, or
 Chromium; `--browser PATH` picks one) and writes a light and a dark PNG of each
 of these to `DIR`: hats closed, hats open, a filter on, the Credentials tab,
-the Health tab, a workspace's history, an open event's history, an event panel, the settings dialog, the Settings window, a tab's actions and one action's
+the list (and one hat's list, sorted by context), the Health tab, a workspace's history, an open event's history, an event panel, the settings dialog, the Settings window, a tab's actions and one action's
 form. `--only NAME` takes just some,
 `--scheme light` or `dark` just one look. No window opens and focus never
 moves, so it can run while someone works at the machine.
@@ -347,7 +388,7 @@ from the example fixtures in `gui/src-tauri/tests/fixtures`, and the URL picks
 what to show (`?open=all`, `?filters=needs`, `?view=creds`, `?view=health`,
 `?history=dev/webapp-api` for a row's history link,
 `?panel=<id>` for an open event's panel,
-`?dialog=settings`, `?more=auth%20refactor&choose=Snooze…` for the ⋯ of
+`?layout=list`, `?hat=dev`, `?sort=ctx` for the list, `?dialog=settings`, `?more=auth%20refactor&choose=Snooze…` for the ⋯ of
 the thing named and one of its choices, `?mac=1`). An action's command is
 drawn from the Actions table below, as the app would show it. The clock stands at the fixtures' time, the
 toolbar leaves no room for the macOS window buttons unless asked, and a

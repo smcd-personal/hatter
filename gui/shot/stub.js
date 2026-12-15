@@ -16,6 +16,8 @@
 //   ?more=<label>         the actions (⋯) of the thing whose button reads
 //                         "Actions for <label>…", e.g. more=auth refactor
 //   ?choose=<choice>      then that choice in its dialog, e.g. choose=Snooze…
+//   ?layout=list         the list layout (#417); ?hat=<name> picks one hat,
+//                         ?sort=<column> clicks that column's heading
 //   ?mac=1                the toolbar's room for the macOS window buttons;
 //                         without it there is none, even when the browser
 //                         runs on a Mac, so a shot is the same everywhere
@@ -140,6 +142,21 @@
     if (q.get("view") === "creds" || q.get("view") === "health") {
       const tab = document.getElementById("tab-" + q.get("view"));
       if (tab) tab.click();
+    }
+    if (q.get("layout") === "list") {
+      const b = document.getElementById("layout-list");
+      if (b) b.click(); else banner("no list layout");
+    }
+    if (q.get("hat")) {
+      const pick = document.getElementById("hat-pick");
+      pick.value = q.get("hat");
+      if (pick.value !== q.get("hat")) banner("no hat " + q.get("hat"));
+      pick.dispatchEvent(new Event("change"));
+    }
+    if (q.get("sort")) {
+      const b = [...document.getElementById("tree").querySelectorAll("button.sort")]
+        .find(x => x.dataset.sort === q.get("sort"));
+      if (b) b.click(); else banner("no column " + q.get("sort"));
     }
     const hist = q.get("history");
     if (hist) {

@@ -33,6 +33,8 @@ SHOTS = {
     "hats": ("index.html", "", 900, 640),
     "hats-open": ("index.html", "open=all", 900, 640),
     "hats-filter": ("index.html", "open=all&filters=needs", 900, 640),
+    "list": ("index.html", "layout=list", 900, 640),
+    "list-hat": ("index.html", "layout=list&hat=dev&sort=ctx", 900, 640),
     "creds": ("index.html", "view=creds", 900, 640),
     "health": ("index.html", "view=health", 900, 640),
     "health-workspace": ("index.html", "open=all&history=dev/webapp-api", 900, 640),

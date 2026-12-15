@@ -328,8 +328,9 @@ function setFilters(keys) {
   });
 }
 
-function updateCounts(doc) {
-  const tabs = doc.hats.flatMap(allTabs);
+// Counts follow the hat picker: they say what ticking a box would show.
+function updateCounts() {
+  const tabs = doc.hats.filter(h => !onlyHat || h.name === onlyHat).flatMap(allTabs);
   FILTERS.forEach(([key, , ss]) => {
     counts[key].textContent = String(tabs.filter(t => ss.includes(statusOf(t))).length);
   });
@@ -343,19 +344,241 @@ let doc = null;
 
 const navs = () => [...tree.querySelectorAll("button.nav")];
 
+// --- layout: the tree or the list (#417), and one hat or all ---------------------
+// Remembered on this computer across restarts: the layout, the hat picked,
+// and the list's sort. Not settings: they are what the window shows now.
+const store = (() => { try { return window.localStorage || null; } catch (e) { return null; } })();
+function remembered(key, ok, dflt) {
+  try { const v = store && store.getItem("hatter." + key); return v !== null && v !== undefined && ok(v) ? v : dflt; }
+  catch (e) { return dflt; }
+}
+function remember(key, v) { try { if (store) store.setItem("hatter." + key, v); } catch (e) { /* not kept */ } }
+
+const LIST = () => window.HatterList;
+let layout = remembered("layout", v => v === "tree" || v === "list", "tree");
+let onlyHat = remembered("hat", v => typeof v === "string", "");
+let sortKey = remembered("sort", v => !LIST() || LIST().KEYS.includes(v), "expiry");
+let sortDir = remembered("dir", v => v === "asc" || v === "desc", "desc");
+let fetchedAt = Date.now();   // when the document was read, for the countdown
+let ticker = null;
+let listShown = [];           // the row keys in the order last drawn
+
+const hatPick = document.getElementById("hat-pick");
+const layoutButtons = { tree: document.getElementById("layout-tree"), list: document.getElementById("layout-list") };
+
+function setLayout(v) {
+  layout = v;
+  remember("layout", v);
+  for (const k of Object.keys(layoutButtons)) layoutButtons[k].setAttribute("aria-pressed", k === v ? "true" : "false");
+  listShown = [];
+  render();
+}
+for (const k of Object.keys(layoutButtons)) layoutButtons[k].addEventListener("click", () => setLayout(k));
+for (const k of Object.keys(layoutButtons)) layoutButtons[k].setAttribute("aria-pressed", k === layout ? "true" : "false");
+
+// The picker lists every hat in the document, by name. A picked hat that
+// is gone stays picked, and says so, rather than quietly showing all.
+function updateHatPick() {
+  const names = doc.hats.map(h => h.name).sort();
+  if (onlyHat && !names.includes(onlyHat)) names.push(onlyHat);
+  const want = [""].concat(names);
+  const have = [...hatPick.querySelectorAll("option")].map(o => o.value);
+  if (want.join("\n") !== have.join("\n")) {
+    hatPick.replaceChildren(...want.map(n => {
+      const o = el("option", null, n || "All hats");
+      o.value = n;
+      return o;
+    }));
+  }
+  hatPick.value = onlyHat;
+}
+hatPick.addEventListener("change", () => {
+  onlyHat = hatPick.value || "";
+  remember("hat", onlyHat);
+  listShown = [];
+  render();
+});
+
+// The seconds a row's expiry stands at now: the document's figure, less
+// the time since it was read.
+function expiryNow(rel) {
+  return rel - Math.floor((Date.now() - fetchedAt) / 1000);
+}
+
+function expiryCell(r) {
+  const td = el("td", "exp");
+  const words = el("span", "exp-words");
+  if (r.expiry !== null) words.dataset.rel = String(r.expiry);
+  if (r.compacts !== null) words.dataset.compacts = String(r.compacts);
+  fillExpiry(words, r.cache);
+  td.append(words);
+  return td;
+}
+
+function fillExpiry(span, cache) {
+  const L = LIST();
+  const rel = span.dataset.rel === undefined ? null : expiryNow(Number(span.dataset.rel));
+  const [words, cls, why] = L.expiryWords(rel, cache);
+  span.className = "exp-words " + cls;
+  span.textContent = words;
+  if (why) span.title = why;
+  if (span.dataset.compacts !== undefined) {
+    const c = expiryNow(Number(span.dataset.compacts));
+    if (c > 0) span.append(el("span", "exp-note", "compacts in " + L.span(c)));
+  }
+}
+
+// Every few seconds the countdowns move; the rows and focus stay put.
+function tick() {
+  clearTimeout(ticker);
+  ticker = null;
+  if (layout !== "list" || view !== "hats" || document.hidden) return;
+  for (const s of tree.querySelectorAll("span.exp-words")) if (s.dataset.rel !== undefined) fillExpiry(s, null);
+  ticker = setTimeout(tick, 5000);
+}
+
+function sortHeader(key, name) {
+  const th = el("th");
+  th.setAttribute("scope", "col");
+  const b = el("button", "sort", name);
+  b.type = "button";
+  b.dataset.sort = key;
+  if (key === sortKey) {
+    th.setAttribute("aria-sort", sortDir === "asc" ? "ascending" : "descending");
+    const m = el("span", "sort-mark", sortDir === "asc" ? "▲" : "▼");
+    m.setAttribute("aria-hidden", "true");
+    b.append(m);
+  }
+  th.append(b);
+  return th;
+}
+
+function listRow(r, now) {
+  const tr = el("tr", "row");
+  const s = statusOf(r.tab);
+  const st = s ? STATUS[s] : ["·", r.status || "saved", "quiet"];
+  tr.dataset.key = r.key;
+  tr.tabIndex = -1;
+  const go = canGo(r.hat, r.tab);
+  const title = r.tab.title || "untitled tab";
+  tr.dataset.title = title;
+  if (go) {
+    tr.dataset.hat = r.hat.name;
+    tr.dataset.window = r.tab.window_id;
+    tr.classList.add("can-go");
+  }
+  // The cache's words are in their own cell, which the countdown updates;
+  // a label would go stale between refreshes.
+  tr.setAttribute("aria-label", title + ", " + st[1] + ", in " + r.ws.name + " on " + r.hat.name +
+    (go ? "; double-click or Enter to go there" : ""));
+  const pill = el("td");
+  pill.append(statusPill(st[0], st[1], st[2]));
+  const hat = el("td", "hat-cell");
+  const dot = el("span", "dot");
+  if (r.hat.color) dot.style.setProperty("--hat-color", r.hat.color);
+  hat.append(dot, el("span", null, r.hat.name));
+  const tab = el("td", "tab-cell");
+  tab.append(el("span", "title", r.tab.title || "(untitled)"));
+  if (r.tab.pinned) tab.append(el("span", "tag", "pinned"));
+  tr.append(pill, hat, el("td", "muted", r.group), el("td", "mono", r.ws.name), tab,
+    el("td", "muted", r.model), el("td", "num", r.ctxText),
+    el("td", "num", r.active === null ? "" : ago(Math.max(0, now - r.active))), expiryCell(r));
+  return tr;
+}
+
+// While the pointer is over the list its rows keep their places, as the
+// tree's hats do, so a refresh can't move another row under a double-click.
+// A new row goes last. Leaving the list, or a new sort, sorts again.
+function listOrder(rows) {
+  const fresh = LIST().sorted(rows, sortKey, sortDir);
+  if (!pointerIn || !listShown.length) { listShown = fresh.map(r => r.key); return fresh; }
+  const at = k => { const i = listShown.indexOf(k); return i < 0 ? listShown.length : i; };
+  const kept = fresh.map((r, i) => [r, at(r.key), i]).sort((a, b) => a[1] - b[1] || a[2] - b[2]).map(x => x[0]);
+  listShown = kept.map(r => r.key);
+  return kept;
+}
+
+const listRows = () => [...tree.querySelectorAll("tr.row")];
+
+function renderList() {
+  const before = listRows();
+  const active = document.activeElement;
+  const focused = before.includes(active) ? active.dataset.key : undefined;
+  const at = before.indexOf(active);
+  const heading = active && active.tagName === "BUTTON" && active.classList.contains("sort")
+    ? active.dataset.sort : undefined;
+  const all = LIST().rows(doc, t => tabMatches(t, on), onlyHat);
+  const now = doc.generated || Math.floor(Date.now() / 1000);
+  if (!all.length) {
+    tree.replaceChildren(el("p", "note", !doc.hats.length ? "No hats are configured." :
+      on.size ? "No tabs match the filters." : onlyHat ? "No tabs on " + onlyHat + "." : "No tabs."));
+  } else {
+    const table = el("table", "list-table");
+    table.setAttribute("aria-label", "Tabs" + (onlyHat ? " on " + onlyHat : " on every hat"));
+    const head = el("tr");
+    LIST().COLUMNS.forEach(([key, name]) => head.append(sortHeader(key, name)));
+    const thead = el("thead");
+    thead.append(head);
+    const body = el("tbody");
+    listOrder(all).forEach(r => body.append(listRow(r, now)));
+    table.append(thead, body);
+    tree.replaceChildren(table);
+  }
+  // One row takes Tab at a time: the one focused, or the first.
+  const rows = listRows();
+  const next = focused === undefined ? null :
+    rows.find(r => r.dataset.key === focused) || rows[Math.min(at, rows.length - 1)] || null;
+  (next || rows[0] || { }).tabIndex = 0;
+  if (next) next.focus({ preventScroll: true });
+  else if (focused !== undefined) tree.focus({ preventScroll: true });
+  if (heading !== undefined) {
+    const b = [...tree.querySelectorAll("button.sort")].find(x => x.dataset.sort === heading);
+    if (b) b.focus({ preventScroll: true }); else tree.focus({ preventScroll: true });
+  }
+  tick();
+}
+
+function focusRow(row) {
+  for (const r of listRows()) r.tabIndex = r === row ? 0 : -1;
+  row.focus();
+}
+
+function goRow(row) {
+  if (row.dataset.window) goTo(row.dataset.hat, row.dataset.window, row.dataset.title);
+  else statusLine.textContent = "There is no running tab to go to for " + row.dataset.title + ".";
+}
+
+function sortBy(key) {
+  const col = LIST().COLUMNS.find(c => c[0] === key);
+  if (!col) return;
+  if (key === sortKey) sortDir = sortDir === "asc" ? "desc" : "asc";
+  else { sortKey = key; sortDir = col[3]; }
+  remember("sort", sortKey);
+  remember("dir", sortDir);
+  listShown = [];
+  render();
+}
+
 function render() {
   if (!doc) return;
   targets.clear();
+  updateHatPick();
+  updateCounts();
+  if (layout === "list" && window.HatterList) { renderList(); return; }
+  clearTimeout(ticker); ticker = null;
   const before = navs();
   const active = document.activeElement;
   const at = before.indexOf(active);
   const focused = at >= 0 ? active.dataset.key : undefined;
+  const hats = doc.hats.filter(h => !onlyHat || h.name === onlyHat);
   if (!doc.hats.length) {
     tree.replaceChildren(el("p", "note", "No hats are configured."));
+  } else if (!hats.length) {
+    tree.replaceChildren(el("p", "note", "No hat is called " + onlyHat + "."));
   } else {
-    const n = doc.hats.length;
+    const n = hats.length;
     const now = doc.generated || Math.floor(Date.now() / 1000);
-    tree.replaceChildren(...ordered(doc.hats).map(h => hatBlock(h, on, isOpen(h, n), now)));
+    tree.replaceChildren(...ordered(hats).map(h => hatBlock(h, on, isOpen(h, n), now)));
   }
   if (focused === undefined) return;
   // The same control if it is still there; else the one now in its place,
@@ -378,6 +601,7 @@ function toggleHat(name, open) {
 // as in a tree; on a tab, Left goes up to its hat.
 tree.addEventListener("keydown", e => {
   const t = e.target;
+  if (t.classList && t.classList.contains("row")) { listKey(e, t); return; }
   if (!t.classList || !t.classList.contains("nav")) return;
   const all = navs();
   const i = all.indexOf(t);
@@ -401,7 +625,32 @@ tree.addEventListener("keydown", e => {
   all[j].focus();
 });
 
+// The list's rows: Up and Down, Home and End move; Enter or Space goes
+// to the tab, as a double-click does.
+function listKey(e, row) {
+  const all = listRows();
+  const i = all.indexOf(row);
+  let j = null;
+  if (e.key === "ArrowDown") j = Math.min(i + 1, all.length - 1);
+  else if (e.key === "ArrowUp") j = Math.max(i - 1, 0);
+  else if (e.key === "Home") j = 0;
+  else if (e.key === "End") j = all.length - 1;
+  else if (e.key === "Enter" || e.key === " ") { e.preventDefault(); goRow(row); return; }
+  if (j === null) return;
+  e.preventDefault();
+  focusRow(all[j]);
+}
+
+tree.addEventListener("dblclick", e => {
+  const row = e.target.closest && e.target.closest("tr.row");
+  if (row) goRow(row);
+});
+
 tree.addEventListener("click", async e => {
+  const sb = e.target.closest && e.target.closest("button.sort");
+  if (sb) { sortBy(sb.dataset.sort); return; }
+  const row = e.target.closest && e.target.closest("tr.row");
+  if (row) { focusRow(row); return; }
   const hb = e.target.closest && e.target.closest("button.hist");
   if (hb) {
     showView("health", JSON.parse(hb.dataset.scope));
@@ -420,16 +669,20 @@ tree.addEventListener("click", async e => {
   }
   const b = e.target.closest && e.target.closest("button.go");
   if (!b) return;
-  const name = b.dataset.title + " on " + b.dataset.hat;
+  goTo(b.dataset.hat, b.dataset.window, b.dataset.title);
+});
+
+async function goTo(hat, window, title) {
+  const name = title + " on " + hat;
   readFailed = false;
   statusLine.textContent = "Going to " + name + "…";
   try {
-    await invoke("goto", { hat: b.dataset.hat, window: b.dataset.window });
+    await invoke("goto", { hat, window });
     statusLine.textContent = "Went to " + name + ".";
   } catch (err) {
     statusLine.textContent = "Could not go there: " + err;
   }
-});
+}
 
 // --- refresh -------------------------------------------------------------------
 // One run of hatter at a time. A refresh asked for while one is running
@@ -466,7 +719,9 @@ async function refresh() {
     const r = await invoke("state");
     doc = r.doc;
     lastMs = r.ms;
-    updateCounts(doc);
+    // The hats' clocks were read during the run: count from its start, so
+    // a countdown is never longer than the truth.
+    fetchedAt = Date.now() - r.ms;
     render();
     updated.textContent = "Updated " + new Date().toLocaleTimeString() +
       " · hatter took " + (r.ms / 1000).toFixed(1) + "s";
@@ -514,6 +769,7 @@ function showView(v, scope) {
     tabs[k].tabIndex = k === v ? 0 : -1;
     panels[k].hidden = k !== v;
   }
+  clearTimeout(ticker); ticker = null;
   if (v === "creds") {
     clearTimeout(timer); timer = null;
     window.HatterCreds.show();
@@ -521,6 +777,7 @@ function showView(v, scope) {
     clearTimeout(timer); timer = null;
     window.HatterHealth.show(scope);
   } else {
+    tick();
     refresh();
   }
 }
@@ -542,7 +799,8 @@ for (const k of Object.keys(tabs)) {
 
 document.getElementById("refresh").addEventListener("click", refreshView);
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) { clearTimeout(timer); timer = null; } else if (view === "hats") { refresh(); }
+  if (document.hidden) { clearTimeout(timer); timer = null; clearTimeout(ticker); ticker = null; }
+  else if (view === "hats") { tick(); refresh(); }
 });
 
 // The settings dialog in this window; the Settings window has the same form.

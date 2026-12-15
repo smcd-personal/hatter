@@ -10,6 +10,7 @@
   <script src="health.js" defer></script>
   <script src="panels.js" defer></script>
   <script src="actions.js" defer></script>
+  <script src="list.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body>
@@ -37,9 +38,16 @@
       <fieldset id="filters">
         <legend class="visually-hidden">Show only</legend>
       </fieldset>
+      <span class="spacer"></span>
+      <label class="hat-pick"><span class="filter-label">Hat</span>
+        <select id="hat-pick"><option value="">All hats</option></select></label>
+      <div class="segmented layout" role="group" aria-label="Layout">
+        <button id="layout-tree" type="button" aria-pressed="true">Tree</button>
+        <button id="layout-list" type="button" aria-pressed="false">List</button>
+      </div>
     </div>
     <p id="status" class="status" role="status" aria-live="polite"></p>
-    <main id="tree" tabindex="-1" aria-label="Hats, groups, workspaces and tabs">
+    <main id="tree" tabindex="-1" aria-label="Hats, groups, workspaces and tabs, as a tree or a list">
       <p class="note">Loading…</p>
     </main>
   </div>
