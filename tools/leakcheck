@@ -3,15 +3,16 @@
 # leakcheck - stop private details reaching a public repo.
 #
 #   leakcheck --staged          lines added in the index         (pre-commit)
-#   leakcheck --range A..B      diffs, messages and authors      (pre-push)
+#   leakcheck --range A..B      every commit's diff, message,
+#                               authors and file names           (pre-push)
 #   leakcheck --text [FILE|-]   any text: a commit message, an issue body
 #   leakcheck --all             every tracked file               (CI, audits)
 #
 # Two kinds of pattern:
 #
 #   generic  built in: personal email addresses, home directories, IPv4
-#            addresses, tokens and private keys. Safe to publish, so CI runs
-#            these too.
+#            addresses, tokens, private keys, and any hostname that is not
+#            known to be public. Safe to publish, so CI runs these too.
 #   private  your hostnames, usernames, project names. They must never be in
 #            the repo - a list of them would be the leak - so they are read
 #            from outside it:
@@ -24,6 +25,10 @@
 # ~/.config/hatter/leak-accept), one "file<TAB>regex" per line. A hit is ignored
 # only when its file and its text both match, so the same detail anywhere else
 # is still caught. Only the maintainer adds to it.
+#
+# A hostname nobody listed is a hit: a list of private hosts only catches the
+# ones somebody remembered. Public sites the repo links to go in its
+# .leakcheck-allow.
 #
 # Exit 0 when clean, 1 when something matched, 2 on a usage error.
 # --locations-only prints where a match is but not what it is, for logs that
@@ -41,7 +46,12 @@ CONFIG="$CONFIG_DIR/config.json"
 # patterns can never be allowed this way.
 ALLOW_BUILTIN='@([a-z0-9-]+\.)*(example\.(com|org|net)|users\.noreply\.github\.com|anthropic\.com)$
 ^/(Users|home)/(you|runner|user|username)$
-^(127\.0\.0\.1|0\.0\.0\.0)$'
+^(127\.0\.0\.1|0\.0\.0\.0)$
+^([a-z0-9_-]+\.)*(example\.(com|org|net)|github\.com|githubusercontent\.com|anthropic\.com|claude\.(com|ai))$'
+# Endings that make a dotted word a hostname. Endings that are also common file
+# types (sh, py, md) or code words (email, in, at) are left out; a real host
+# there needs a private pattern.
+HOST_TLDS='com|org|net|edu|gov|mil|info|biz|io|dev|app|ai|co|cc|me|tv|cloud|xyz|tech|site|online|network|systems|tools|us|uk|ca|au|nz|eu|de|fr|nl|ch|se|fi|dk|es|ie|jp|lan|local|internal|arpa'
 # Words too common to block when they turn up as a hat name.
 HAT_NAME_OK='^(personal|work|dev|ops|test|main|home)$'
 
@@ -51,7 +61,7 @@ trap 'rm -rf "$TMP"' EXIT
 LOCATIONS_ONLY=0
 FOUND=0
 
-usage() { sed -n '3,25p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '3,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 # ---------------------------------------------------------------- patterns
 
@@ -102,6 +112,31 @@ accepted() {
     return 1
 }
 
+# Numbers of the lines in $TMP/text that name a hostname not allowed above.
+# The text is split into dotted words rather than matched with one regex, so
+# two hosts with a single character between them are both seen.
+host_lines() {
+    awk -v tlds="$HOST_TLDS" '{
+        s = tolower($0); prev = ""
+        while (match(s, /[a-z0-9._-]+/)) {
+            w = substr(s, RSTART, RLENGTH)
+            if (RSTART > 1) prev = substr(s, RSTART - 1, 1)
+            s = substr(s, RSTART + RLENGTH)
+            sub(/^-+/, "", w); sub(/[._-]+$/, "", w)
+            if (w ~ /^\./) {
+                # ".hats.dev" is a jq or JavaScript path, not a host. One after
+                # a "*", or with a subdomain, is a host.
+                sub(/^\.+/, "", w)
+                if (prev != "*" && w !~ /\..*\.(com|org|net|io)$/) continue
+            }
+            if (w ~ ("^([a-z0-9_-]+\\.)+(" tlds ")$")) print NR "\t" w
+        }
+    }' "$TMP/text" > "$TMP/hosts"
+    cut -f2 "$TMP/hosts" | sort -u | { grep -viEf "$TMP/allow" || true; } > "$TMP/badhosts"
+    awk -F'\t' 'NR == FNR { bad[$1]; next } $2 in bad && !seen[$1]++ { print $1 }' \
+        "$TMP/badhosts" "$TMP/hosts"
+}
+
 # Input: "location<TAB>text" lines. Prints each match, sets FOUND.
 # Patterns are matched against the text only, never the location.
 scan() {
@@ -129,6 +164,17 @@ scan() {
             fi
         done
     done < "$TMP/patterns" > "$TMP/found"
+    for n in $(host_lines); do
+        text=$(sed -n "${n}p" "$TMP/text")
+        loc=$(sed -n "${n}p" "$input" | cut -f1)
+        accepted "${loc%%:*}" "$text" && continue
+        FOUND=1
+        if [[ $LOCATIONS_ONLY -eq 1 ]]; then
+            printf '%s: host\n' "$loc"
+        else
+            printf '%s: host: %s\n' "$loc" "$(printf '%s' "$text" | cut -c1-160)"
+        fi
+    done >> "$TMP/found"
     # One report per line, however many patterns it tripped.
     awk -F': ' '!seen[$1]++' "$TMP/found"
 }
@@ -171,14 +217,23 @@ in="$TMP/input"
 
 case "$mode" in
     --staged)
-        git diff --cached -U0 --no-color --no-ext-diff | added_lines > "$in" ;;
+        {
+            git diff --cached -U0 --no-color --no-ext-diff | added_lines
+            git diff --cached --name-only --diff-filter=d | text_lines "file name"
+        } > "$in" ;;
     --range)
         {
-            git diff -U0 --no-color --no-ext-diff "${arg%%..*}" "${arg##*..}" | added_lines
+            # Each commit on its own: one that adds a detail is published even
+            # when a later one takes it out. --root covers a first commit, -m
+            # what a merge changed while resolving conflicts.
             for c in $(git rev-list "$arg"); do
                 h=$(git rev-parse --short "$c")
-                git log -1 --format='%an <%ae>%n%cn <%ce>%n%B' "$c" |
-                    awk -v l="commit $h" '{ print l "\t" $0 }'
+                git diff-tree -p -m --first-parent --root -r -U0 --no-commit-id --no-color --no-ext-diff "$c" |
+                    added_lines | awk -F'\t' -v h="$h" '{ sub(/\t/, " (commit " h ")\t"); print }'
+                git diff-tree -m --first-parent --root -r --no-commit-id --name-only --diff-filter=d "$c" |
+                    text_lines "commit $h file name"
+                git log -1 --format='%an <%ae>%n%cn <%ce>' "$c" | text_lines "commit $h author"
+                git log -1 --format='%B' "$c" | text_lines "commit $h message"
             done
         } > "$in" ;;
     --text)
@@ -188,13 +243,17 @@ case "$mode" in
         git ls-files -z | while IFS= read -r -d '' f; do
             [[ -f "$f" ]] && grep -Iq . "$f" 2>/dev/null || continue
             awk -v f="$f" '{ print f ":" NR "\t" $0 }' "$f"
-        done > "$in" ;;
+        done > "$in"
+        git ls-files | text_lines "file name" >> "$in" ;;
 esac
 
 scan "$in"
 
 if [[ $FOUND -eq 1 ]]; then
     echo "leakcheck: private details found - remove them before this goes public." >&2
+    if grep -q ': host' "$TMP/found"; then
+        echo "leakcheck: host means a hostname not known to be public. Use example.com, or add a public site to .leakcheck-allow." >&2
+    fi
     exit 1
 fi
 exit 0
