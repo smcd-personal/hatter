@@ -10405,8 +10405,10 @@ QUEUE_LOST_KEEP=900
 # shellcheck disable=SC2016
 QUEUE_JQ='
 # The rules, every threshold here and nowhere else.
-def Q_ROOM: 900;      # nearness and passed-over order only while each slack stays over this, or no worse than deadline order
-def Q_HEADSUP: 900;   # steps, from slack
+# The urgent line, in seconds (#419): prefs.next_urgent_minutes, 30 minutes unless set.
+def Q_URGENT: $ARGS.named.urgent // 1800;
+def Q_ROOM: Q_URGENT;      # nearness and passed-over order only while each slack stays over this, or no worse than deadline order
+def Q_HEADSUP: Q_URGENT;   # steps, from slack
 def Q_SOON: 300;
 def Q_NOW: 120;
 def Q_NEEDS: ["approval", "question", "waiting", "idle"];
@@ -10696,11 +10698,11 @@ queue_here() {
 }
 
 # queue_doc <snapshot> <here>: the queue document (docs/next-json.md) at
-# $now, from the caller's $visit, $quiet and $passed.
+# $now, from the caller's $visit, $quiet, $passed and $urgent.
 queue_doc() {
     jq -nc --slurpfile snap "$1" --argjson now "$now" --argjson here "$2" --argjson passed "$passed" \
         --argjson visit "$visit" --argjson quiet "$quiet" --argjson stale "$QUEUE_STALE" \
-        --argjson schema "$QUEUE_SCHEMA" --argjson keep "$QUEUE_LOST_KEEP" \
+        --argjson urgent "$urgent" --argjson schema "$QUEUE_SCHEMA" --argjson keep "$QUEUE_LOST_KEEP" \
         "$PS_JQ_LIB$QUEUE_JQ"'
         ($snap[0] // null) as $s
         | ($s.fetched // null) as $f
@@ -10738,9 +10740,19 @@ def empty_why:
     else "Nothing to attend to: no warm session is waiting on you." end;
 '
 
-# queue_inputs: the caller's $visit, $quiet and $passed, from QUEUE_DIR and
-# the config.
+# queue_urgent: the urgent line in seconds, from prefs.next_urgent_minutes
+# (1 to 720 whole minutes; anything else is the default, 30).
+queue_urgent() {
+    local m
+    m=$(cfg '.prefs.next_urgent_minutes // 30 | tostring' 2>/dev/null) || m=30
+    [[ "$m" =~ ^[0-9]{1,3}$ ]] && m=$((10#$m)) && (( m >= 1 && m <= 720 )) || m=30
+    echo $((m * 60))
+}
+
+# queue_inputs: the caller's $visit, $quiet, $passed and $urgent, from
+# QUEUE_DIR and the config.
 queue_inputs() {
+    urgent=$(queue_urgent)
     visit=$(cat "$QUEUE_DIR/visit-seconds" 2>/dev/null || true)
     [[ "$visit" =~ ^[0-9]{1,6}$ ]] && visit=$((10#$visit)) && (( visit >= 30 )) || visit=180
     quiet=true; [[ "$(cfg '.prefs.short_cache_quiet // "on"' 2>/dev/null)" != off ]] || quiet=false
@@ -10766,7 +10778,7 @@ queue_mark_passed() {
 }
 
 cmd_next() {
-    local mode=go refresh=0 here="" now age visit quiet passed snap doc
+    local mode=go refresh=0 here="" now age visit quiet passed urgent snap doc
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --list) mode=list; shift ;;
@@ -10864,7 +10876,7 @@ next_clean() {
 }
 
 next_go() {
-    local refresh="$1" given="$2" snap="$QUEUE_DIR/snapshot.json" now visit quiet passed
+    local refresh="$1" given="$2" snap="$QUEUE_DIR/snapshot.json" now visit quiet passed urgent
     local tree="" here doc pick origin surface="" tries=0 reads=0 dir keys wi k h w d pids
     local kind hat ws wid where sid
     mkdir -p "$QUEUE_DIR" 2>/dev/null || die "cannot write $QUEUE_DIR"
@@ -20092,7 +20104,7 @@ left, less a visit for each session ahead of it and one for itself, since it
 is only safe once a request is sent. A visit counts 3 minutes until hatter
 has measured yours. Sessions not yet left with Next come first, then
 nearer ones (same workspace, then group, then hat), as long as each session
-keeps over 15 minutes, or no less than in deadline order. The step (calm,
+keeps over 30 minutes, or no less than in deadline order. The step (calm,
 heads-up, soon, now) comes from that slack. When not every deadline can be
 met, it names the sessions to give up so the rest can be reached.
 
@@ -20102,6 +20114,9 @@ starts a read when its copy is getting old. It never waits on a server, so
 it can be a minute behind. A copy older than 3 minutes offers nothing:
 --list says so, and next reads the hats first. So does next when cmux no
 longer shows the tab it picked, and then it picks again.
+
+The urgent line, 30 minutes, is where the steps turn to heads-up and where
+deadline order takes over; "prefs": {"next_urgent_minutes": 45} moves it.
 
 A session on a 5 minute cache is shown with its time left but never queued;
 "prefs": {"short_cache_quiet": "off"} queues it like the rest.
