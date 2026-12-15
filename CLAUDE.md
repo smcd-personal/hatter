@@ -58,13 +58,17 @@ branch names, issues, PRs and comments alike.
 | Stage | Check |
 |---|---|
 | commit | `.githooks/pre-commit` and `commit-msg` |
-| push | `.githooks/pre-push`: diffs, messages, author and committer |
+| push | `.githooks/pre-push`: the branch name, and every commit's diff, file names, message, author and committer |
 | issue, PR, comment | `tools/leakcheck --text <file>` on the body **before** `gh issue create`, `gh pr create`, `gh pr edit` or `gh ... comment`; agents also have a Claude Code hook that blocks the post |
 | CI | the `leakcheck` workflow, generic patterns only |
 
 - The private patterns live in `~/.config/hatter/leak-patterns` and in
   hatter's config, never in the repo. Add a pattern there when a new private
   name appears.
+- Any hostname not known to be public fails as `host`, listed or not, in CI
+  too. Use `example.com`. For a link to a public site that has nothing to do
+  with anyone's own setup, add the site to `.leakcheck-allow` in the same PR.
+- Pictures are not scanned. Look at one before committing it.
 - Details the maintainer has deliberately kept public are listed in a private
   accept-list, `~/.config/hatter/leak-accept`. Only the maintainer adds to it.
 - Never bypass a check (`--no-verify`, editing the patterns or the

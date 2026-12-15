@@ -1,5 +1,5 @@
 # Known-fake examples that tools/leakcheck may ignore. Each line is a regex
-# matched against the flagged text (an email address, a path, an IP).
+# matched against the flagged text (an email address, a path, an IP, a hostname).
 # Only generic matches can be allowed - never private patterns.
 #
 # Prefer example.com for anything new. These are the fakes already in the
@@ -7,3 +7,20 @@
 ^you@
 ^claude-[0-9]+@work\.com$
 ^you\.example@gmail\.com$
+
+# Hostnames. Anything not listed here, and not example.com or GitHub, fails.
+# Add a site only if it is public and has nothing to do with anyone's own setup.
+^(www\.)?(cmux\.com|wezterm\.org|wezfurlong\.org|termux\.dev|f-droid\.org|play\.google\.com)$
+^(www\.contributor-covenant\.org|www\.w3\.org|www\.apple\.com|support\.apple\.com)$
+^(api\.openai\.com|crates\.io|pypi\.org|schema\.tauri\.app|www\.wmux\.app|ssh\.com)$
+# The project's own site, and the names weighed up for it.
+^((dev|ops)\.)?hatface\.dev$
+^(hatter\.(io|dev|tools)|hatrack\.dev|gethatter\.dev)$
+# Placeholder hosts in the older examples.
+^([a-z0-9-]+\.)?(work|personal)\.com$
+^gmail\.com$
+# Not hosts: macOS apps, and the state files tests write for a hat named dev.
+^((com\.)?cmuxterm|cmux|wezterm|terminal|chrome|edge|chromium|hatter)\.app$
+^(server|sessions|seen|told|hats)\.dev$
+# A jq path in bin/hatter.
+^claude\.org$

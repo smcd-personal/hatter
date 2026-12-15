@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Refuse a push whose commits - diffs, messages, author or committer - carry
-# private details. This is the last stop before GitHub.
+# Refuse a push whose branch name or commits - diffs, file names, messages,
+# author or committer - carry private details. This is the last stop before GitHub.
 set -euo pipefail
 check="$(git rev-parse --show-toplevel)/tools/leakcheck"
 zero=0000000000000000000000000000000000000000
 status=0
-while read -r _ local_sha _ _; do
+while read -r _ local_sha remote_ref _; do
     [[ "$local_sha" == "$zero" ]] && continue          # a branch deletion
+    printf '%s\n' "${remote_ref#refs/*/}" | "$check" --text - || status=1
     # Check what the branch adds on top of main. Commits already on main are
     # public whatever happens here, and a merge of main into the branch would
     # otherwise drag them all back in.
