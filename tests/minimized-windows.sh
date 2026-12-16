@@ -10,9 +10,14 @@
 #     owed minimize runs out
 #   - ambiguous does nothing: two accessibility windows with one identifier,
 #     none (another Space), or two hats with one window
-#   - the window with the keyboard is never minimized, and saved as shown
-#   - no permission, no app, or a failed minimize changes nothing
-#   - "prefs": {"keep_minimized": "off"} and HATTER_AX_APP=none turn it off
+#   - the window with the keyboard is never minimized: it stays owed, and a
+#     later look minimizes it once it has lost the keyboard; the flag is read
+#     again just before the minimize
+#   - an owed window already minimized is only recorded
+#   - no permission, no app, no window list, or a failed minimize changes
+#     nothing
+#   - "prefs": {"keep_minimized": ...} false, "off", "false", "0" and
+#     HATTER_AX_APP=none turn it off; true, "on" and unset leave it on
 #   - sync calls it with the windows it found
 #   - on macOS, the osascript layer itself runs, on an app that is not there
 #
@@ -34,11 +39,12 @@ sed '/^# -* main$/,$d' "$root/bin/hatter" > "$lib"
 export HOME="$work/home" XDG_CONFIG_HOME="$work/home/.config"
 mkdir -p "$XDG_CONFIG_HOME/hatter"
 conf="$XDG_CONFIG_HOME/hatter/config.json"
+# config [keep_minimized as JSON]
 config() {
-    jq -n --arg p "${1:-}" '{version: 3,
+    jq -n --argjson p "${1:-null}" '{version: 3,
         hats: {a: {ssh: "u@a.example.com"}, b: {ssh: "u@b.example.com"},
                c: {ssh: "u@c.example.com"}, d: {ssh: "u@d.example.com"}},
-        groups: {}} + (if $p == "" then {} else {prefs: {keep_minimized: $p}} end)' > "$conf"
+        groups: {}} + (if $p == null then {} else {prefs: {keep_minimized: $p}} end)' > "$conf"
 }
 config
 # shellcheck source=/dev/null
@@ -53,16 +59,19 @@ calls="$work/calls"
 # app $S_PID with $S_AX: "<id>:<min|shown>" words, an id twice for two windows
 # with one identifier. $S_AX_ANSWER, when set, is all it says (untrusted, apps 0).
 # A minimize is logged in $calls and makes that window min; $S_MIN_FAILS makes
-# it fail.
-S_WINS=""; S_AX=""; S_PID=100; S_AX_ANSWER=""; S_MIN_FAILS=""
+# it fail. $S_WINS_LATER, when set, is the list from the second list-windows of
+# a look on (a click during it); $S_LW_FAIL makes list-windows fail.
+S_WINS=""; S_AX=""; S_PID=100; S_AX_ANSWER=""; S_MIN_FAILS=""; S_WINS_LATER=""; S_LW_FAIL=""
 cmux() {
     local a=("$@")
     [[ "${a[0]}" != --id-format ]] || a=("${a[@]:2}")
     printf 'cmux %s\n' "${a[*]}" >> "$calls"
     case "${a[0]}" in
         list-windows)
-            local x out="["
-            for x in $S_WINS; do out+="{\"id\":\"${x%%:*}\",\"key\":${x##*:}},"; done
+            [[ -z "$S_LW_FAIL" ]] || return 1
+            local x out="[" list="$S_WINS"
+            [[ -z "$S_WINS_LATER" ]] || [[ $(grep -c '^cmux list-windows' "$calls") -lt 2 ]] || list="$S_WINS_LATER"
+            for x in $list; do out+="{\"id\":\"${x%%:*}\",\"key\":${x##*:}},"; done
             printf '%s]\n' "${out%,}" ;;
         identify) echo '{"focused":{"window_id":"WK"}}' ;;
         *) return 1 ;;
@@ -97,7 +106,7 @@ saved() { jq -r --arg h "$1" 'if .hats[$h] then .hats[$h].minimized | tostring e
 owed() { jq -r --arg h "$1" '.pending | has($h)' "$state" 2>/dev/null || echo "nofile"; }
 pairs=$'a\tW1\nb\tW2\nc\tW3\n'
 reset() {
-    rm -f "$state"; config; S_PID=100; S_AX_ANSWER=""; S_MIN_FAILS=""
+    rm -f "$state"; config; S_PID=100; S_AX_ANSWER=""; S_MIN_FAILS=""; S_WINS_LATER=""; S_LW_FAIL=""
     export HATTER_AX_APP=org.example.cmux
 }
 
@@ -189,8 +198,36 @@ S_WINS="W1:false"; S_AX="W1:min"; track $'a\tW1\n'
 S_PID=200; S_WINS="W1:true"; S_AX="W1:shown"
 track $'a\tW1\n'
 expect "keyboard: not minimized" "$(is "$(minimized_calls)" "")"
-expect "keyboard: saved shown, owed nothing" "$(is "$(saved a) $(owed a)" "false false")"
+expect "keyboard: still owed, record kept" "$(is "$(saved a) $(owed a)" "true true")"
 expect "keyboard: says why" "$(is "$(grep -c 'has the keyboard' <<<"$out")" 1)"
+S_WINS="W1:false W9:true"
+track $'a\tW1\n'
+expect "keyboard: a later look, the keyboard elsewhere, minimizes it" "$(is "$(minimized_calls)" W1)"
+expect "keyboard: then owed nothing" "$(is "$(saved a) $(owed a)" "true false")"
+
+# The user clicks into the window during the look: the read just before the
+# minimize sees it.
+reset
+S_WINS="W1:false"; S_AX="W1:min"; track $'a\tW1\n'
+S_PID=200; S_AX="W1:shown"; S_WINS="W1:false W9:true"; S_WINS_LATER="W1:true W9:false"
+track $'a\tW1\n'
+expect "keyboard taken during the look: not minimized" "$(is "$(minimized_calls)" "")"
+expect "keyboard taken during the look: asked again" "$(is "$(grep -c '^cmux list-windows' "$calls")" 2)"
+expect "keyboard taken during the look: still owed" "$(is "$(owed a)" true)"
+S_WINS_LATER=""
+: > "$calls"
+S_WINS_LATER="W1:false"; S_AX="W1:shown"
+track $'a\tW1\n'
+expect "keyboard: the read before the minimize says no keyboard, so it runs" "$(is "$(minimized_calls)" W1)"
+
+# --- owed, and already minimized -------------------------------------------------------
+reset
+S_WINS="W1:false"; S_AX="W1:min"; track $'a\tW1\n'
+S_PID=200; S_AX="W1:min"
+track $'a\tW1\n'
+expect "already minimized: no minimize call" "$(is "$(grep -c '^ax min' "$calls")" 0)"
+expect "already minimized: says nothing" "$(is "$out" "")"
+expect "already minimized: recorded, owed nothing" "$(is "$(saved a) $(owed a)" "true false")"
 
 # --- failures change nothing ---------------------------------------------------------------
 reset
@@ -209,6 +246,15 @@ expect "minimize fails: still owed, record kept" "$(is "$(owed a) $(saved a)" "t
 S_MIN_FAILS=""
 track $'a\tW1\n'
 expect "minimize fails: the next look tries again" "$(is "$(minimized_calls)" W1)"
+# No window list: nothing read or written.
+cp "$state" "$work/saved"
+S_LW_FAIL=1; track $'a\tW1\n'
+expect "list-windows fails: no accessibility read, no minimize" "$(is "$(grep -c '^ax ' "$calls")" 0)"
+expect "list-windows fails: the state is not touched" "$(cmp -s "$state" "$work/saved" && echo y || echo n)"
+S_LW_FAIL=""; S_WINS=""; track $'a\tW1\n'
+expect "no windows: no accessibility read, no minimize" "$(is "$(grep -c '^ax ' "$calls")" 0)"
+expect "no windows: the state is not touched" "$(cmp -s "$state" "$work/saved" && echo y || echo n)"
+S_WINS="W1:false"
 mini_can() { return 1; }
 rm -f "$state"; track $'a\tW1\n'
 expect "not macOS or no osascript: nothing read, nothing written" \
@@ -219,16 +265,28 @@ mini_can() { return 0; }
 reset
 S_WINS="W1:false"; S_AX="W1:min"; track $'a\tW1\n'
 cp "$state" "$work/saved"
-config off; S_PID=200; S_AX="W1:shown"
-track $'a\tW1\n'
-expect "pref off: nothing read or minimized" "$(is "$(cat "$calls")" "")"
-expect "pref off: the state is not touched" "$(cmp -s "$state" "$work/saved" && echo y || echo n)"
+S_PID=200; S_AX="W1:shown"
+for v in '"off"' false '"false"' '"0"' '"OFF"' 0; do
+    config "$v"
+    track $'a\tW1\n'
+    expect "pref $v: nothing read or minimized" "$(is "$(cat "$calls")" "")"
+    expect "pref $v: the state is not touched" "$(cmp -s "$state" "$work/saved" && echo y || echo n)"
+done
+for v in '"on"' true; do
+    config "$v"
+    expect "pref $v: on" "$(mini_on && echo y || echo n)"
+done
 config; HATTER_AX_APP=none
 track $'a\tW1\n'
 expect "HATTER_AX_APP=none: nothing read or minimized" "$(is "$(cat "$calls")" "")"
 HATTER_AX_APP=org.example.cmux
 track $'a\tW1\n'
 expect "back on: the owed minimize runs" "$(is "$(minimized_calls)" W1)"
+
+# --- the write -----------------------------------------------------------------------------
+expect "write: no temp file left beside the state" "$(is "$(ls -A "${state%/*}" | grep -v '^minimized.json$' || true)" "")"
+grep -q 'mv -f "$f.$$" "$f"' "$root/bin/hatter" && expect "write: a temp name of its own per process" y \
+    || expect "write: a temp name of its own per process" n
 
 # --- sync hands it the windows it found ---------------------------------------------------
 body=$(awk '/^sync_once\(\) \{/ { f = 1 } f { print } f && /^}/ { exit }' "$root/bin/hatter")

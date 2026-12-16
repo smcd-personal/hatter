@@ -12533,12 +12533,15 @@ seen_now() {
 #   than one, or two hats with the same window.
 # - Only a hat saved as minimized is ever minimized, and nothing is ever
 #   unminimized. A window someone unminimized since is saved as shown, so it
-#   stays shown. A hat with no record is left alone. The window that has the
-#   keyboard is not minimized (that would move focus); it is saved as shown.
+#   stays shown. A hat with no record is left alone. A window is never
+#   minimized while it has the keyboard (that would move focus), asked again
+#   just before the minimize; it stays owed, and a later sync minimizes it
+#   once it has lost the keyboard, if that is before the owed time runs out.
 # - It needs accessibility permission for whatever runs hatter. Without it the
 #   script says so without asking (AXIsProcessTrusted, never a prompt), and
 #   nothing happens; so it does on Linux or without osascript. It never fails
-#   a sync. "prefs": {"keep_minimized": "off"} turns it off.
+#   a sync. "prefs": {"keep_minimized": "off"} turns it off, and so do false,
+#   "false" and "0".
 # - HATTER_AX_APP stands in for cmux's bundle id; "none" turns it off. The
 #   tests set it (tests/clean-env.sh), so they never read the real app.
 MINI_CAP=10
@@ -12582,7 +12585,20 @@ function run(argv) {
   return e == 0 ? "ok" : "failed " + e;
 }'
 
-mini_on() { [[ "$(cfg '.prefs.keep_minimized // "on"' 2>/dev/null)" != off ]]; }
+# Off for false, "off", "false" or "0"; on when unset or anything else.
+mini_on() {
+    local v
+    v=$(cfg '.prefs.keep_minimized | if . == null then "on" else tostring | ascii_downcase end' 2>/dev/null) || v=on
+    case "$v" in off|false|0) return 1 ;; esac
+    return 0
+}
+# mini_key <window>: "true" when cmux says that window has the keyboard,
+# "false" when it says not, nothing when it cannot say.
+mini_key() {
+    cmux_json list-windows 2>/dev/null </dev/null \
+        | jq -r --arg w "$1" 'first(.[]? | select((.id // "" | ascii_upcase) == $w) | .key == true | tostring) // empty' \
+            2>/dev/null || true
+}
 mini_can() { [[ "$(uname -s 2>/dev/null)" == Darwin ]] && command -v osascript >/dev/null 2>&1; }
 mini_file() { printf '%s/hatter/minimized.json' "${XDG_STATE_HOME:-$HOME/.local/state}"; }
 mini_js() { wall_cap "$MINI_CAP" osascript -l JavaScript -e "$MINI_JS" "$@" </dev/null 2>/dev/null; }
@@ -12632,12 +12648,15 @@ mini_track() {
             [[ "$n" == 1 ]] || continue
             if [[ "$st" == min ]]; then
                 res=already
-            elif [[ "$key" == true ]]; then
-                echo "  $hat: window not minimized again: it has the keyboard"
-                state=$(jq -c --arg h "$hat" --arg w "$w" \
-                    'del(.pending[$h]) | .hats[$h] = {window: $w, minimized: false}' <<<"$state")
-                continue
             else
+                # Never the window someone is in: asked again right before, as
+                # a click since the list above would not show there. It stays
+                # owed, for a later sync once it has lost the keyboard.
+                [[ "$key" != true ]] && key=$(mini_key "$w")
+                if [[ "$key" != false ]]; then
+                    echo "  $hat: window not minimized again yet: it has the keyboard"
+                    continue
+                fi
                 # Minimizing a window without the keyboard moves no focus, but
                 # should it, the run puts focus back as it found it.
                 focus_save
@@ -12658,8 +12677,11 @@ mini_track() {
         state=$(jq -c --arg h "$hat" --arg w "$w" --argjson m "$([[ "$st" == min ]] && echo true || echo false)" \
             '.hats[$h] = {window: $w, minimized: $m}' <<<"$state")
     done <<<"$pairs"
-    { mkdir -p "${f%/*}" && printf '%s\n' "$state" > "$f.tmp" && mv -f "$f.tmp" "$f"; } 2>/dev/null \
-        || rm -f "$f.tmp" 2>/dev/null || true
+    # Sync runs this before it takes the config lock, so two can overlap:
+    # each writes its own temp file, and the rename is whole.
+    if ! { mkdir -p "${f%/*}" && printf '%s\n' "$state" > "$f.$$" && mv -f "$f.$$" "$f"; } 2>/dev/null; then
+        rm -f "$f.$$" 2>/dev/null || true
+    fi
     return 0
 }
 
@@ -20727,7 +20749,8 @@ again as each hat's window comes back, within 15 minutes. Only a window that
 was minimized is touched, never the one you are typing in, and nothing is
 ever unminimized. It needs Accessibility permission (System Settings, Privacy
 & Security) for whatever runs hatter; without it nothing happens and nothing
-asks. Turn it off with "prefs": {"keep_minimized": "off"} in the config.
+asks. Turn it off with "prefs": {"keep_minimized": "off"} (or false) in the
+config.
 
 Then, at a terminal, it offers to back up: commit and push the config as
 `hatter backup` does, without syncing twice. Enter means yes; n skips it this
