@@ -10409,6 +10409,9 @@ QUEUE_JQ='
 def Q_URGENT: $ARGS.named.urgent // 1800;
 def Q_ROOM: Q_URGENT;      # nearness and passed-over order only while each slack stays over this, or no worse than deadline order
 def Q_HEADSUP: Q_URGENT;   # steps, from slack
+# The hold, in seconds (#426): prefs.next_pass_hold_minutes, 5 minutes unless
+# set. A session left with Next this recently gives up its deadline claim.
+def Q_HOLD: $ARGS.named.hold // 300;
 def Q_SOON: 300;
 def Q_NOW: 120;
 def Q_NEEDS: ["approval", "question", "waiting", "idle"];
@@ -10458,16 +10461,20 @@ def q_reachable($v):
 # slack there)? Each session keeps over Q_ROOM, or no less than deadline order
 # gives it. The test is per session (#415): one short session holds its own
 # place, and round robin and nearness still order the rest.
+# A held session (#426) has no claim: the user just moved on from it, so it
+# waits its turn behind the rest, whatever its slack.
 def q_ok($v; $base):
     . as $l | q_slacks($v) as $s
-    | all(range(length); $s[.] > Q_ROOM or $s[.] >= $base[$l[.].session_id]);
+    | all(range(length); $l[.].held or $s[.] > Q_ROOM or $s[.] >= $base[$l[.].session_id]);
 
 # The order of the sessions that can all be reached: place by place, the most
 # preferred session (never left with Next, else left longest ago, then
 # nearest) whose choice, with the rest in deadline order, passes q_ok. Placing
 # the rest in deadline order always passes, so a place is always filled.
 def q_order($v; $here):
-    sort_by(q_edf) as $edf
+    # Deadline order, held sessions last: they have no claim, so they set no
+    # baseline for the others either (#426).
+    sort_by([(if .held then 1 else 0 end)] + q_edf) as $edf
     | ($edf | q_slacks($v)) as $bs
     | ([range($edf | length) as $i | {key: $edf[$i].session_id, value: $bs[$i]}] | from_entries) as $base
     | {placed: [], rest: $edf}
@@ -10481,7 +10488,8 @@ def q_order($v; $here):
         # Time short only where it took the earliest deadline over a
         # preferred one; otherwise it was placed for its own preference.
         | .placed += [$c | .why = (
-            if $c.session_id == $st.rest[0].session_id and $c.session_id != $prefs[0].session_id then
+            if $c.held then "passed over just now: held back \(Q_HOLD | dur) after Next"
+            elif $c.session_id == $st.rest[0].session_id and $c.session_id != $prefs[0].session_id then
                 (if $c.passed then "passed over, back in front: its time is short"
                  else "earliest deadline: a preferred one would leave too little slack" end)
             elif $c.passed then "passed over: its turn, left longest ago"
@@ -10509,7 +10517,8 @@ def queue_plan($here; $passed; $v; $quiet):
     | map(select($me == null or .session_id != $me) | select(q_candidate)
           | .session_id as $s
           | .left_at = ([$passed[] | select(.session_id == $s) | .at] | max)
-          | .passed = (.left_at != null))
+          | .passed = (.left_at != null)
+          | .held = (.passed and $ARGS.named.now != null and $ARGS.named.now - .left_at < Q_HOLD))
     | map(select(($quiet and .ttl == 300) | not)) as $long
     | map(select($quiet and .ttl == 300 and .left > 0) | .step = q_step(.left; .left)
           | .why = "5 minute cache: too short to queue") as $short
@@ -10702,7 +10711,7 @@ queue_here() {
 queue_doc() {
     jq -nc --slurpfile snap "$1" --argjson now "$now" --argjson here "$2" --argjson passed "$passed" \
         --argjson visit "$visit" --argjson quiet "$quiet" --argjson stale "$QUEUE_STALE" \
-        --argjson urgent "$urgent" --argjson schema "$QUEUE_SCHEMA" --argjson keep "$QUEUE_LOST_KEEP" \
+        --argjson urgent "$urgent" --argjson hold "$hold" --argjson schema "$QUEUE_SCHEMA" --argjson keep "$QUEUE_LOST_KEEP" \
         "$PS_JQ_LIB$QUEUE_JQ"'
         ($snap[0] // null) as $s
         | ($s.fetched // null) as $f
@@ -10716,7 +10725,7 @@ queue_doc() {
            end) as $h
         | ($es | queue_plan($h; $passed; $visit; $quiet)) as $p
         | def pick: {session_id, hat, group, workspace, tab, window_id, status, left, slack, step,
-                     loss, ctx, recache_tokens, ttl, passed: (.passed // false), why};
+                     loss, ctx, recache_tokens, ttl, passed: (.passed // false), held: (.held // false), why};
           {schema: $schema, now: $now, fetched: $f, age: (if $f == null then null else $now - $f end),
            stale: $old, visit: $visit, here: $h,
            current: (if $p.current == null then null else $p.current | pick end),
@@ -10749,10 +10758,20 @@ queue_urgent() {
     echo $((m * 60))
 }
 
-# queue_inputs: the caller's $visit, $quiet, $passed and $urgent, from
+# queue_hold: the hold after Next in seconds, from prefs.next_pass_hold_minutes
+# (1 to 720 whole minutes; anything else is the default, 5) (#426).
+queue_hold() {
+    local m
+    m=$(cfg '.prefs.next_pass_hold_minutes // 5 | tostring' 2>/dev/null) || m=5
+    [[ "$m" =~ ^[0-9]{1,3}$ ]] && m=$((10#$m)) && (( m >= 1 && m <= 720 )) || m=5
+    echo $((m * 60))
+}
+
+# queue_inputs: the caller's $visit, $quiet, $passed, $urgent and $hold, from
 # QUEUE_DIR and the config.
 queue_inputs() {
     urgent=$(queue_urgent)
+    hold=$(queue_hold)
     visit=$(cat "$QUEUE_DIR/visit-seconds" 2>/dev/null || true)
     [[ "$visit" =~ ^[0-9]{1,6}$ ]] && visit=$((10#$visit)) && (( visit >= 30 )) || visit=180
     quiet=true; [[ "$(cfg '.prefs.short_cache_quiet // "on"' 2>/dev/null)" != off ]] || quiet=false
@@ -10778,7 +10797,7 @@ queue_mark_passed() {
 }
 
 cmd_next() {
-    local mode=go refresh=0 here="" now age visit quiet passed urgent snap doc
+    local mode=go refresh=0 here="" now age visit quiet passed urgent hold snap doc
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --list) mode=list; shift ;;
@@ -10876,7 +10895,7 @@ next_clean() {
 }
 
 next_go() {
-    local refresh="$1" given="$2" snap="$QUEUE_DIR/snapshot.json" now visit quiet passed urgent
+    local refresh="$1" given="$2" snap="$QUEUE_DIR/snapshot.json" now visit quiet passed urgent hold
     local tree="" here doc pick origin surface="" tries=0 reads=0 dir keys wi k h w d pids
     local kind hat ws wid where sid
     mkdir -p "$QUEUE_DIR" 2>/dev/null || die "cannot write $QUEUE_DIR"
@@ -20266,7 +20285,10 @@ hatter back
 hatter next puts the session at the head of the queue in front: its window,
 workspace and tab in cmux. It marks the session you left as passed over, so
 the queue puts it behind every session not visited since, even once you have
-answered it (round robin), while there is time. hatter back returns
+answered it (round robin), while there is time. For 5 minutes after you
+leave it, it waits behind the rest even when its time is short, so next
+shows you the others before coming back to it; "prefs":
+{"next_pass_hold_minutes": 10} changes the hold. hatter back returns
 to where you were before the last next, once; back and moving by hand mark
 nothing. With nothing in the queue, next says so and stays put. hatter never
 moves you on its own: only these commands do. Without cmux, next prints
