@@ -6,7 +6,9 @@
 #     urgent line (15 minutes in these tests), and its ranks (workspace, group, hat, compared within
 #     one hat); a passed-over session at the back, back in front when its
 #     slack runs short, and still behind after a request (round robin); one
-#     short session holding only its own place, not the whole queue; overload,
+#     short session holding only its own place, not the whole queue; the hold
+#     after Next (a short session just left waits its turn, sets no baseline,
+#     and the pref); overload,
 #     where dropping the cheapest session overall would not make the rest
 #     reachable, and where more than one must go; the exact boundary of each
 #     step; a 5 minute cache session kept out, and queued with quiet off;
@@ -50,7 +52,7 @@ E='def E($s; $l): {session_id: $s, hat: "h1", group: "g1", workspace: "w-\($s)",
 # plan <entries> [here] [passed] [visit] [quiet]: the plan, compact.
 # The tests below name 15 minutes, set with URGENT=900; the default is 30 (#419).
 plan() {
-    jq -nc --argjson urgent "${URGENT:-900}" "$PS_JQ_LIB$QUEUE_JQ$E"'('"$1"') | queue_plan('"${2:-null}"'; '"${3:-[]}"'; '"${4:-180}"'; '"${5:-true}"')'
+    jq -nc --argjson urgent "${URGENT:-900}" --argjson now "${NOW:-null}" --argjson hold "${HOLD:-300}" "$PS_JQ_LIB$QUEUE_JQ$E"'('"$1"') | queue_plan('"${2:-null}"'; '"${3:-[]}"'; '"${4:-180}"'; '"${5:-true}"')'
 }
 order() { jq -r '[.queue[].session_id] | join(" ")' <<<"$1"; }
 why() { jq -r --arg s "$2" '.queue[] | select(.session_id == $s) | .why' <<<"$1"; }
@@ -75,6 +77,14 @@ for v in '' 'null' '{}' '"x"' 0 721 -5 2.5 '"45"' 45; do
 done
 printf '{"version":3,"hats":{},"groups":{}}\n' > "$XDG_CONFIG_HOME/hatter/config.json"
 expect "no pref: 30 minutes" "$(is "$(queue_urgent)" 1800)"
+# The hold after Next is a setting too (#426).
+for v in 'null' '{}' '"x"' 0 721 -5 2.5 '"10"' 10; do
+    printf '{"version":3,"hats":{},"groups":{},"prefs":{"next_pass_hold_minutes":%s}}\n' "$v" > "$XDG_CONFIG_HOME/hatter/config.json"
+    case "$v" in 10|'"10"') want=600 ;; *) want=300 ;; esac
+    expect "pref next_pass_hold_minutes=$v gives $want seconds" "$(is "$(queue_hold)" "$want")"
+done
+printf '{"version":3,"hats":{},"groups":{}}\n' > "$XDG_CONFIG_HOME/hatter/config.json"
+expect "no hold pref: 5 minutes" "$(is "$(queue_hold)" 300)"
 
 # --- order -----------------------------------------------------------------
 out=$(plan '[E("a"; 3000), E("b"; 1000), E("c"; 2000)]')
@@ -149,6 +159,40 @@ expect "the one left is short itself: it comes back first" "$(is "$(order "$out"
 out=$(plan '[E("x"; 2200), E("p"; 2500), E("u"; 3100)]' null '[{session_id: "p", at: 10}, {session_id: "x", at: 30}]' 600)
 expect "why: turn and time told apart" "$(is "$(order "$out") / $(why "$out" p) / $(why "$out" x)" \
     "p x u / passed over: its turn, left longest ago / passed over, back in front: its time is short")"
+
+# The hold after Next (#426). a and b are both short (under 15 minutes of
+# slack in any order); r has room. Without the hold, a left with Next takes
+# the front back on its time, and Next from b goes straight back to a.
+short2='[E("a"; 1000), E("b"; 1100), E("r"; 5000)]'
+out=$(NOW=1030 plan "$short2" '{session_id: "b", hat: "h2"}' '[{session_id: "a", at: 1000}]')
+expect "hold: a short session just left waits behind one with room" "$(is "$(order "$out")" "r a")"
+expect "hold: it says so, and is marked held" \
+    "$(is "$(why "$out" a) / $(jq -r '.queue[1].held' <<<"$out")" "passed over just now: held back 5m after Next / true")"
+out=$(NOW=1300 plan "$short2" '{session_id: "b", hat: "h2"}' '[{session_id: "a", at: 1000}]')
+expect "hold over at exactly 5 minutes: back in front on its time" \
+    "$(is "$(order "$out") / $(why "$out" a) / $(jq -r '.queue[0].held' <<<"$out")" "a r / passed over, back in front: its time is short / false")"
+out=$(NOW=1299 plan "$short2" '{session_id: "b", hat: "h2"}' '[{session_id: "a", at: 1000}]')
+expect "hold: one second before it ends, still held" "$(is "$(order "$out")" "r a")"
+out=$(NOW=1030 plan "$short2" '{session_id: "b", hat: "h2"}' '[]')
+expect "hold: nothing left with Next, deadline order" "$(is "$(order "$out")" "a r")"
+out=$(NOW=1030 HOLD=60 plan "$short2" '{session_id: "b", hat: "h2"}' '[{session_id: "a", at: 1000}]')
+expect "hold: a shorter hold, still running at 30 seconds" "$(is "$(order "$out") / $(why "$out" a)" "r a / passed over just now: held back 1m after Next")"
+out=$(NOW=1070 HOLD=60 plan "$short2" '{session_id: "b", hat: "h2"}' '[{session_id: "a", at: 1000}]')
+expect "hold: a shorter hold, over at 70 seconds" "$(is "$(order "$out")" "a r")"
+# Both short ones left in turn: the one with room comes next, then the one
+# left longest ago, never a switch between the two.
+out=$(NOW=1030 plan "$short2" null '[{session_id: "a", at: 1000}, {session_id: "b", at: 1020}]')
+expect "hold: two short sessions left in turn do not take the front" "$(is "$(order "$out")" "r a b")"
+# A short session not left keeps its claim: r is nearer, but b behind it
+# would have 740 of slack, under the line and less than its 920 first.
+here3='{hat: "h1", group: "g1", workspace: "w-r"}'
+out=$(NOW=1030 plan "$short2" "$here3" '[{session_id: "a", at: 1000}]')
+expect "hold: an unheld short session still takes its deadline place" "$(is "$(order "$out")" "b r a")"
+# The held one is not in the way when the room test is worked out: with a
+# at the back, b behind r keeps 1400 - 360 = 1040, over the line, so r goes
+# first. Counting a ahead of b would leave it 860 and refuse r.
+out=$(NOW=1030 plan '[E("a"; 1000), E("b"; 1400), E("r"; 5000)]' "$here3" '[{session_id: "a", at: 1000}]')
+expect "hold: a held session sets no baseline for the others" "$(is "$(order "$out")" "r b a")"
 
 # Overload. a and b cannot both be reached; c, the cheapest overall, can.
 out=$(plan '[E("a"; 240), E("b"; 240) + {ctx: 200000, recache_tokens: 200000}, E("c"; 3600) + {ctx: 1000, recache_tokens: 1000}]')
@@ -274,6 +318,10 @@ expect "next --json: entries carry where they are" \
 printf '%s %s\n' s1 "$now" > "$q/passed"
 out=$(cmd_next --json --here s2)
 expect "next: the passed file puts a session at the back" "$(is "$(order "$out")" "s3 s1")"
+expect "next --json: a session just left is held" "$(is "$(jq -r '[.queue[] | "\(.session_id)=\(.held)"] | join(" ")' <<<"$out")" "s3=false s1=true")"
+printf '%s %s\n' s1 "$((now - 600))" > "$q/passed"
+out=$(cmd_next --json --here s2)
+expect "next --json: one left 10 minutes ago is no longer held" "$(is "$(jq -r '.queue[] | select(.session_id == "s1") | .held' <<<"$out")" "false")"
 rm -f "$q/passed"
 
 echo 0600 > "$q/visit-seconds"

@@ -51,6 +51,7 @@ or when a value changes meaning. Adding a field does not change it.
 | `loss` | What the deadline takes: `context` (compacted) or `money` (the next prompt writes `recache_tokens` again) |
 | `ctx`, `recache_tokens`, `ttl` | Context in use, tokens re-cached if cold, and the cache lifetime (3600 or 300) |
 | `passed` | Left with Next in the last two days, answered since or not: it waits behind the sessions not visited since (round robin) |
+| `held` | Left with Next within the hold (5 minutes, `prefs.next_pass_hold_minutes`): it has given up its deadline claim (#426) |
 | `why` | A few words on why it is where it is |
 
 ## Rules
@@ -75,6 +76,15 @@ session short on time keeps its place in deadline order, and round robin
 still orders the others around it (#415). Otherwise the earliest deadline is
 placed, and a passed-over session moves back to the front; its `why` says
 so.
+
+**The hold after Next.** For 5 minutes after the user leaves a session with
+Next, it is held: it gives up its deadline claim and the room test skips it,
+so it waits its turn behind every session not left since, however short its
+time (#426). Without this, two short sessions left with Next would take the
+front in turn and Next would switch between them. Once the hold ends, a short
+session may move back to the front again, at most once per hold.
+`"prefs": {"next_pass_hold_minutes": 10}` sets it (whole minutes, 1 to 720;
+anything else is 5).
 
 **Overload.** Walking in deadline order, when a session cannot be reached
 (its slack would go below 0), the least valuable session so far is given up.
