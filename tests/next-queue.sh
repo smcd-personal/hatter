@@ -183,6 +183,10 @@ expect "hold: a shorter hold, over at 70 seconds" "$(is "$(order "$out")" "a r")
 # left longest ago, never a switch between the two.
 out=$(NOW=1030 plan "$short2" null '[{session_id: "a", at: 1000}, {session_id: "b", at: 1020}]')
 expect "hold: two short sessions left in turn do not take the front" "$(is "$(order "$out")" "r a b")"
+# Held ones among themselves go by their turn, not their deadlines: b was
+# left first, so it comes before a although a is due sooner.
+out=$(NOW=1030 plan "$short2" null '[{session_id: "b", at: 1000}, {session_id: "a", at: 1020}]')
+expect "hold: held sessions go in turn, whatever their deadlines" "$(is "$(order "$out")" "r b a")"
 # A short session not left keeps its claim: r is nearer, but b behind it
 # would have 740 of slack, under the line and less than its 920 first.
 here3='{hat: "h1", group: "g1", workspace: "w-r"}'

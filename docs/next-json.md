@@ -82,7 +82,9 @@ Next, it is held: it gives up its deadline claim and the room test skips it,
 so it waits its turn behind every session not left since, however short its
 time (#426). Without this, two short sessions left with Next would take the
 front in turn and Next would switch between them. Once the hold ends, a short
-session may move back to the front again, at most once per hold.
+session may move back to the front again, at most once per hold. A held
+session can run out of time while it waits: leaving it with Next is taken as
+the user's choice, and the hold is kept short for that reason.
 `"prefs": {"next_pass_hold_minutes": 10}` sets it (whole minutes, 1 to 720;
 anything else is 5).
 
