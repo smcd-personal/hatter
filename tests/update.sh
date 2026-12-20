@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# hatter update (#425): pull main into a source checkout and install its
+# bin/hatter over the running copy, by replacing the file. Covers the first-run
+# clone, a fast-forward, already current, --check (with and without an
+# update), and the refusals: local changes, off main, and a checkout that
+# cannot fast-forward. Each refusal leaves the installed copy untouched.
+set -euo pipefail
+. "$(dirname "$0")/clean-env.sh"
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+work=$(mktemp -d "${TMPDIR:-/tmp}/hatter-test.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com
+export GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
+mkdir -p "$work/home" "$work/inst/bin" "$work/inst/share/man/man1"
+
+# An upstream repo whose main carries this checkout's hatter. A later commit
+# appends a comment, which is what "a newer hatter" looks like here.
+up="$work/upstream"
+git init -q -b main "$up"
+mkdir -p "$up/bin" "$up/tools"
+cp "$root/bin/hatter" "$up/bin/hatter"
+cp "$root/tools/manpage.py" "$up/tools/manpage.py"
+cp "$root/README.md" "$up/README.md"
+git -C "$up" add -A && git -C "$up" commit -qm one
+bump() {
+    echo "# $1" >> "$up/bin/hatter"
+    git -C "$up" commit -qam "$1"
+}
+
+inst="$work/inst/bin/hatter"
+cp "$root/bin/hatter" "$inst"
+chmod 755 "$inst"
+src="$work/home/.local/share/hatter/src"
+
+# Runs the installed copy, as a person would, with the test's HOME.
+hatter() {
+    HOME="$work/home" HATTER_REPO_URL="$up" PATH="$work/inst/bin:$PATH" \
+        bash "$inst" "$@" </dev/null 2>&1
+}
+
+# --- --check with no checkout: says it would clone, clones nothing ----------
+out=$(hatter update --check) || fail "check, no checkout: exited non-zero:
+$out"
+grep -q "will clone" <<<"$out" || fail "check, no checkout: $out"
+[[ ! -e "$src" ]] || fail "check, no checkout: made $src"
+
+# --- first run: clones, and the copies already match ------------------------
+out=$(hatter update) || fail "first run: exited non-zero:
+$out"
+grep -q "Cloning" <<<"$out" || fail "first run did not clone: $out"
+grep -q "already current" <<<"$out" || fail "first run not current: $out"
+[[ -d "$src/.git" ]] || fail "first run: no checkout at $src"
+
+# --- --check with an update waiting: says so, changes nothing ---------------
+bump two
+before=$(git -C "$src" rev-parse HEAD)
+cp "$inst" "$work/inst.before"
+out=$(hatter update --check) || fail "check: exited non-zero:
+$out"
+grep -q "Update available" <<<"$out" || fail "check: no update reported: $out"
+grep -q "1 commit" <<<"$out" || fail "check: count missing: $out"
+[[ "$(git -C "$src" rev-parse HEAD)" == "$before" ]] || fail "check moved the checkout"
+cmp -s "$inst" "$work/inst.before" || fail "check changed the installed copy"
+
+# --- fast-forward: installs by replacing the file, says old and new ---------
+# A man page next to the install is rewritten too.
+echo stale > "$work/inst/share/man/man1/hatter.1"
+ino_before=$(ls -i "$inst" | awk '{print $1}')
+out=$(hatter update) || fail "update: exited non-zero:
+$out"
+grep -q "Updated hatter: .* -> .* (1 commit(s))" <<<"$out" || fail "update: $out"
+cmp -s "$inst" "$up/bin/hatter" || fail "update: installed copy is not main's"
+[[ -x "$inst" ]] || fail "update: installed copy is not executable"
+ino_after=$(ls -i "$inst" | awk '{print $1}')
+[[ "$ino_before" != "$ino_after" ]] || fail "update rewrote the file in place (same inode)"
+grep -q '^\.TH' "$work/inst/share/man/man1/hatter.1" || fail "update: man page not rewritten"
+
+# --- already current: changes nothing ---------------------------------------
+cp "$inst" "$work/inst.before"
+out=$(hatter update) || fail "current: exited non-zero:
+$out"
+grep -q "already current" <<<"$out" || fail "current: $out"
+out=$(hatter update --check) || fail "check current: exited non-zero"
+grep -q "hatter is current" <<<"$out" || fail "check current: $out"
+
+# --- refusals: each exits non-zero and leaves the install alone -------------
+refuse() {  # <label> <expected text>
+    bump "$1"
+    cp "$inst" "$work/inst.before"
+    local out
+    if out=$(hatter update); then fail "$1: exited 0:
+$out"; fi
+    grep -q "$2" <<<"$out" || fail "$1: wrong reason: $out"
+    cmp -s "$inst" "$work/inst.before" || fail "$1: changed the installed copy"
+}
+
+echo local >> "$src/README.md"
+refuse dirty "local changes"
+git -C "$src" checkout -q -- README.md
+
+git -C "$src" switch -q -c side
+refuse off-main "not main"
+git -C "$src" switch -q main
+
+echo mine > "$src/mine.txt"
+git -C "$src" add mine.txt && git -C "$src" commit -qm mine
+refuse diverged "cannot fast-forward"
+git -C "$src" reset -q --hard origin/main
+
+# --- HATTER_SRC that is not a checkout is refused, not cloned into ----------
+out=$(HATTER_SRC="$work/nowhere" hatter update) && fail "bad HATTER_SRC: exited 0"
+grep -q "not a git checkout" <<<"$out" || fail "bad HATTER_SRC: $out"
+[[ ! -e "$work/nowhere" ]] || fail "bad HATTER_SRC: made the directory"
+
+# --- the help is there and the command list names it ------------------------
+hatter help update | grep -q "hatter update \[--check\]" || fail "no help for update"
+hatter update --help | grep -q "\-\-check" || fail "update --help"
+hatter --help | grep -q "^  update" || fail "command list does not name update"
+
+echo "ok: update"

@@ -128,6 +128,8 @@ hatter provision dev
 hatter atlas --group "Atlas"
 ```
 
+`hatter update` keeps it current later: it pulls main and reinstalls.
+
 Restoring on a new machine is a clone and one command:
 
 ```sh
