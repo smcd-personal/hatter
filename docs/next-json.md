@@ -28,7 +28,7 @@ or when a value changes meaning. Adding a field does not change it.
 | `fetched` | When the hats were last read, or null before the first read |
 | `age` | `now` less `fetched`: how far behind the queue may be |
 | `stale` | True when that read is over 3 minutes old, or there is none. A stale queue offers nothing: `queue`, `give_up`, `lost` and `short` are empty |
-| `visit` | Seconds one visit counts: 180 until a measured length is recorded |
+| `visit` | Seconds one visit counts: 180 until 10 visits are measured, then their median (at least 30) |
 | `here` | Where the user is: `{session_id, hat, group, workspace}`, any of them null, or null when it is not known. The tab cmux has focused names the session by its tab name, else by its tmux window: cmux usually shows the title the agent set, not the window name |
 | `current` | The session the user is in, as an [entry](#entry), or null. It is never in `queue`. Its `step` comes from its time left, not slack, and is null unless its cache is warm |
 | `queue` | The sessions to attend to, in order. Each is an entry with `position`, from 1 |
@@ -93,6 +93,8 @@ anything else is 5).
 
 **Overload.** Walking in deadline order, when a session cannot be reached
 (its slack would go below 0), the least valuable session so far is given up.
+Reach is judged with the longer of `visit` and the upper quartile of
+measured visits, so a run of long visits flags overload before it happens.
 Value is `ctx` for context loss, weighed three times, and `recache_tokens`
 for money. A session with less than one visit left can never be reached and
 is always given up.
@@ -118,7 +120,12 @@ Under `~/.local/state/hatter/queue/` (`$XDG_STATE_HOME` when set):
 | `snapshot.json` | the autosave timer, every minute; the watcher, 5 and 20 seconds after you leave a tab, workspace or window, or cmux, however you leave (#410); and `next` when its copy is over 50 seconds old (in the background) | the last read of the hats |
 | `passed` | `hatter next` | `<session id> <epoch>` lines, one per session, the session it left and when; a line outlasts the session's requests, and lines over two days old are dropped |
 | `back` | `hatter next` | where it left from, `<window>\|<workspace>\|<pane>\|<surface>` as cmux ids; `hatter back` goes there and removes it |
-| `visit-seconds` | the visit measurement | one whole number of seconds, at least 30 |
+| `visit-seconds` | `hatter next` and `hatter back`, as a visit ends | one whole number of seconds, at least 30: the median of the last 50 visits, once there are 10 |
+| `visit-open` | `hatter next` | `<session id> <epoch>`: the visit Next just started. The next Next from that session, or Back, ends it |
+| `stats/visits` | the same | `<arrived> <left> <session id> <sent>` lines: one visit each, ended by the next Next from that session, or by Back. `sent` is 1 when the session made a request since it arrived, `?` until a later read says. Under 3 seconds, over 30 minutes, over 10 minutes when Back ends it, or left from another tab is not a visit |
+| `stats/visit-hi` | the same | the upper quartile of those visits, in seconds |
+| `stats/deadlines` | each read of the hats | `<epoch> <session id> <outcome> <tokens>` lines: `met` (a request before the deadline; tokens: the context kept), `recached` (cache gone cold; tokens written again), `compacted` (tokens: the context it had), `let-go` (lost after being let go) |
+| `stats/skips` | each read of the hats | `<epoch> <session id> <status> <snoozed> <running> <tokens>`: an idle compaction that was due, with no compaction and no request seen, and what was known of the session then |
 | `let-go` | `hatter next --let-go` | `<session id> <epoch>` lines: when each session was let go; lines over a week old are dropped |
 | `keep-warm-pending` | `hatter next --keep-warm` without a terminal | `<session id> <epoch>`: the first step, which `--yes` within 2 minutes confirms |
 | `keep-warm.log` | `hatter next --keep-warm` | `<epoch> <session id> <outcome>` lines, the last 500: `sent`, `kept` (its request was seen), `unseen` (none within 90 seconds) or `failed` (not sent) |
@@ -126,3 +133,7 @@ Under `~/.local/state/hatter/queue/` (`$XDG_STATE_HOME` when set):
 **The urgent line** is 30 minutes. `"prefs": {"next_urgent_minutes": 45}` sets it, in whole minutes from 1 to 720; anything else is 30. It is where `heads-up` starts and where deadline order takes over from round robin and nearness.
 
 The timer's and the watcher's reads are turned off with `"prefs": {"next_queue": "off"}`.
+
+The files under `stats/` are each cut to their newest 2000 lines. They stay
+on this machine and are never sent anywhere; `hatter next --stats` reads
+them.
