@@ -131,6 +131,24 @@ Closing the window hides it. The tray or menu bar icon shows it again, and its
 menu has Settings and Quit. With Keep hatter in the menu bar (or tray) turned
 off, closing the window quits instead.
 
+### The menu bar icon after a wake
+
+On macOS the menu bar icon shows the watcher bringing everything back after
+the Mac wakes. It reads the watcher's `wake` and `wake.done` run records (see
+`hatter history --kind wake`), so it needs the watcher running with
+`wake_notify` on.
+
+| The icon | When |
+|---|---|
+| Yellow, with a spinner in the corner | from the wake until the watcher's `wake.done` |
+| A few green flashes, then green | everything is back (`ready`) |
+| A few red flashes, then red | not everything came back (`signin`, `incomplete`, `failed`) |
+| The plain mark | a minute after `wake.done`, and the rest of the time |
+
+The tooltip says the same in words: the `wake.done` record's sentence once
+it is over. A wake with no `wake.done` (the watcher stopped while watching)
+stops spinning after 10 minutes.
+
 ## Credentials
 
 ![The Credentials tab](gui-creds.png)
