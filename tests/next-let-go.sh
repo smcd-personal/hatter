@@ -66,7 +66,7 @@ snap() {
         {fetched: $n, lost: [],
          entries: [{session_id: "s1-abcdef", hat: "h1", group: null, workspace: "w1", tab: "t1",
                     window_id: "@1", status: $st, state: $c, ttl: 3600, loss: "money",
-                    ctx: 250000, recache_tokens: 250000, band: $b,
+                    ctx: 250000, recache_tokens: 250000, band: (if $b == "-" then null else $b end),
                     deadline: ($n + 1800), last_request: $lr, compacted: null}]}' \
         > "$QUEUE_DIR/snapshot.json"
 }
@@ -82,6 +82,7 @@ queue_refresh() {
     fi
     return 0
 }
+eval "real_$(declare -f keepwarm_send)"
 SEND_RC=0
 keepwarm_send() { echo "$1 $2 $3" >> "$work/sent"; return "$SEND_RC"; }
 QUEUE_KEEPWARM_WAIT=2 QUEUE_KEEPWARM_POLL=1
@@ -122,6 +123,44 @@ for c in "approval warm heavy:answering it is the only way" \
     expect "keep warm refused: $st $cs $band" "$(has "$out" "${c#*:}")"
     expect "  nothing sent" "$(is "$([[ -e "$work/sent" ]] && echo sent || echo none)" none)"
 done
+
+# The size band unknown (a hat not provisioned again): refused, not garbled.
+reset; snap waiting warm - 100
+out=$(run --keep-warm s1-abcdef --yes)
+expect "keep warm refused: band unknown" "$(has "$out" "its size against its limit is not known")"
+expect "  nothing sent" "$(is "$([[ -e "$work/sent" ]] && echo sent || echo none)" none)"
+
+# A read that fails leaves the old snapshot: its status is not now's.
+reset; snap waiting warm heavy 100
+jq -c '.fetched -= 60' "$QUEUE_DIR/snapshot.json" > "$work/s" && mv "$work/s" "$QUEUE_DIR/snapshot.json"
+eval "good_$(declare -f queue_refresh)"
+queue_refresh() { return 0; }
+out=$(run --keep-warm s1-abcdef)
+expect "keep warm refused when this run's read failed" "$(has "$out" "could not read the hats just now")"
+eval "$(declare -f good_queue_refresh | sed 's/^good_//')"
+
+# --- let go refused where it would mean nothing; targets ---------------------------
+reset; snap working warm heavy 100
+out=$(run --let-go s1-abcdef)
+expect "let go of a working session is refused" "$(has "$out" "is working")"
+reset; snap waiting cold heavy 100
+out=$(run --let-go s1-abcdef)
+expect "let go of a cold session is refused" "$(has "$out" "is not warm")"
+reset; snap waiting warm heavy 100
+jq -c '.entries += [.entries[0] + {session_id: "s1-azz", workspace: "w2"}]' "$QUEUE_DIR/snapshot.json" > "$work/s" \
+    && mv "$work/s" "$QUEUE_DIR/snapshot.json"
+out=$(run --let-go s1-a)
+expect "a prefix two sessions share is ambiguous" "$(has "$out" "matches more than one session")"
+out=$(run --let-go t1)
+expect "a tab name two sessions share is ambiguous" "$(has "$out" "matches more than one session")"
+out=$(run --let-go s1)
+expect "a prefix under 4 characters matches nothing" "$(has "$out" "no Claude session")"
+out=$(run --let-go --here s1-azz)
+expect "--here names the session" "$(has "$out" "Let go: h1 / w2 / t1")"
+out=$(run --list --here s1-azz)
+expect "--list: the current session let go says so" "$(has "$out" "This session: let go")"
+out=$(run --list --let-go s1-azz)
+expect "two modes are refused" "$(has "$out" "does not go with")"
 
 # --- keep warm: two steps ----------------------------------------------------------
 reset
@@ -174,6 +213,55 @@ printf '%s\n' "$cfgp" > "$XDG_CONFIG_HOME/hatter/config.json"
 reset; snap waiting warm heavy 100
 run --keep-warm s1-abcdef >/dev/null; touch "$work/answer"; run --keep-warm s1-abcdef --yes >/dev/null
 expect "prefs.next_keep_warm_prompt sets the text" "$(is "$(cut -d' ' -f3- "$work/sent")" "ping")"
+printf '%s\n' "${cfgp/ping/ping;}" > "$XDG_CONFIG_HOME/hatter/config.json"
+reset; snap waiting warm heavy 100
+run --keep-warm s1-abcdef >/dev/null; touch "$work/answer"; run --keep-warm s1-abcdef --yes >/dev/null
+expect "a prompt ending in ; (tmux's separator) falls back to the default" \
+    "$(is "$(cut -d' ' -f3- "$work/sent")" "$KEEPWARM_PROMPT_DEFAULT")"
+
+# --- the remote send, through a fake ssh and tmux ------------------------------------
+# ssh runs the command it is given here; tmux answers from TM_* and logs keys.
+mkdir -p "$work/fake"
+cat > "$work/fake/ssh" <<'SH'
+#!/bin/sh
+for a; do last=$a; done
+exec sh -c "$last"
+SH
+cat > "$work/fake/tmux" <<'SH'
+#!/bin/sh
+[ "$1" = -u ] && shift
+case "$1" in
+    display) case "$*" in
+                 *pane_current_command*) [ -n "$TM_CMD" ] || exit 1; echo "$TM_CMD" ;;
+                 *window_panes*) echo "${TM_PANES:-1}" ;;
+                 *pane_in_mode*) echo "${TM_MODE:-0}" ;;
+             esac ;;
+    capture-pane) cat "$TM_CAPTURE" ;;
+    send-keys) shift; printf '%s|' "$@" >> "$TM_LOG"; echo >> "$TM_LOG"
+               case "$*" in *Enter*) [ -z "$TM_ENTER_FAIL" ] || exit 1 ;; esac ;;
+esac
+SH
+chmod +x "$work/fake/ssh" "$work/fake/tmux"
+printf 'reply\n%s\n❯\xc2\xa0\n%s\n' "──────────────────" "──────────────────" > "$work/cap.empty"
+printf '%s\n❯ draft\n%s\n' "──────────────────" "──────────────────" > "$work/cap.draft"
+printf '✻ Thinking… (esc to interrupt)\n%s\n❯\xc2\xa0\n%s\n' "──────────────────" "──────────────────" > "$work/cap.busy"
+send() {  # <capture> [env...]: the exit code of the real send
+    rm -f "$work/keys"
+    ( export PATH="$work/fake:$PATH" TM_LOG="$work/keys" TM_CAPTURE="$work/cap.$1" TM_CMD=claude; shift
+      for v; do export "${v?}"; done
+      real_keepwarm_send u@h1.example.com @1 "it's fine; \$HOME \"q\"" ); echo $?
+}
+expect "send: an empty box is typed into, then Enter" "$(is "$(send empty)" 0)"
+expect "  the text arrives as given, literally" "$(is "$(head -n 1 "$work/keys")" "-t|@1|-l|--|it's fine; \$HOME \"q\"|")"
+expect "  then Enter" "$(is "$(sed -n 2p "$work/keys")" "-t|@1|Enter|")"
+expect "send: a draft in the box: 2, nothing typed" "$(is "$(send draft)$([[ -e "$work/keys" ]] && echo typed)" 2)"
+expect "send: a turn running: 2, nothing typed" "$(is "$(send busy)$([[ -e "$work/keys" ]] && echo typed)" 2)"
+expect "send: a shell in the pane: 3" "$(is "$(send empty TM_CMD=bash)" 3)"
+expect "send: a versioned Claude binary is an agent" "$(is "$(send empty TM_CMD=2.1.336)" 0)"
+expect "send: no such window: 4" "$(is "$(send empty TM_CMD=)" 4)"
+expect "send: copy mode: 5" "$(is "$(send empty TM_MODE=1)" 5)"
+expect "send: Enter fails: 6" "$(is "$(send empty TM_ENTER_FAIL=1)" 6)"
+expect "send: two panes: 7, nothing typed" "$(is "$(send empty TM_PANES=2)$([[ -e "$work/keys" ]] && echo typed)" 7)"
 
 # --- the input box check -----------------------------------------------------------------
 box() { LC_ALL=C awk "$KEEPWARM_BOX_AWK" && echo empty || echo no; }
@@ -184,6 +272,7 @@ expect "box: typed text" "$(is "$(printf '%s\n❯ half a thought\n%s\n' "$rule" 
 expect "box: a multi-line draft" "$(is "$(printf '%s\n❯%s\n  second line\n%s\n' "$rule" "$nb" "$rule" | box)" no)"
 expect "box: none on screen" "$(is "$(printf 'just output\n> not a box\n' | box)" no)"
 expect "box: rules with no prompt between" "$(is "$(printf '%s\nsome dialog\n%s\n' "$rule" "$rule" | box)" no)"
+expect "box: empty, but a turn is running" "$(is "$(printf 'esc to interrupt\n%s\n❯%s\n%s\n' "$rule" "$nb" "$rule" | box)" no)"
 
 echo
 if (( fails )); then echo "$fails failed"; exit 1; fi
