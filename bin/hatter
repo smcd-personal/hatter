@@ -10442,6 +10442,12 @@ def q_near($here):
 def q_pref($here): [(.left_at // 0), q_near($here)] + q_edf;
 def q_near_why($n): ["same workspace", "same group", "same hat"][$n];
 
+# Let go (#389): $ARGS.named.letgo is [{session_id, at}], marks set with
+# hatter next --let-go at local time at. A mark holds until the session makes
+# a request after it: then it is back like any other.
+def q_let_go: .session_id as $s | (.last_request // 0) as $r
+    | any(($ARGS.named.letgo // [])[]; .session_id == $s and .at >= $r);
+
 # Is a session a candidate: warm, needing the user, with a deadline.
 def q_candidate: .state == "warm" and .left != null and (.status as $s | any(Q_NEEDS[]; . == $s));
 
@@ -10514,7 +10520,9 @@ def q_lost_why:
 def queue_plan($here; $passed; $v; $quiet):
     ($here.session_id // null) as $me
     | (if $me == null then null else first(.[] | select(.session_id == $me)) // null end) as $cur
-    | map(select($me == null or .session_id != $me) | select(q_candidate)
+    | [.[] | select($me == null or .session_id != $me) | select(q_candidate and q_let_go)
+       | .why = "let go: back with its next request"] as $letgo
+    | map(select($me == null or .session_id != $me) | select(q_candidate and (q_let_go | not))
           | .session_id as $s
           | .left_at = ([$passed[] | select(.session_id == $s) | .at] | max)
           | .passed = (.left_at != null)
@@ -10533,10 +10541,12 @@ def queue_plan($here; $passed; $v; $quiet):
        overload: ($r.drop | length > 0),
        lost: $lost,
        short: $short,
+       let_go: $letgo,
        current: (if $cur == null then null
                  elif $cur.state == "warm" and $cur.left != null then
                      $cur + {step: q_step($cur.left; $cur.left), slack: null}
-                 else $cur + {step: null, slack: null} end)};
+                 else $cur + {step: null, slack: null} end
+                 | if . == null then . else .let_go = q_let_go end)};
 
 # queue_entries($fetched): a state document (input) as entries, times moved
 # to the local clock: the server reported its own, so the deadline goes with
@@ -10550,7 +10560,7 @@ def queue_entries($fetched):
      | ($fetched - ($c.now // $fetched)) as $skew
      | {session_id: $a.session_id, hat: $h, group: $g, workspace: $ws, tab: $tab, window_id: $wid,
         status: $a.status, state: $c.state, ttl: $c.ttl, loss: $c.loss, ctx: $c.ctx,
-        recache_tokens: $c.recache_tokens,
+        recache_tokens: $c.recache_tokens, band: ($c.band // null),
         deadline: (if $c.deadline_in == null then null else $fetched + $c.deadline_in end),
         last_request: (if $c.last_request == null then null else $c.last_request + $skew end),
         compacted: (if $c.compacted.at == null then null else $c.compacted.at + $skew end)}
@@ -10712,6 +10722,7 @@ queue_doc() {
     jq -nc --slurpfile snap "$1" --argjson now "$now" --argjson here "$2" --argjson passed "$passed" \
         --argjson visit "$visit" --argjson quiet "$quiet" --argjson stale "$QUEUE_STALE" \
         --argjson urgent "$urgent" --argjson hold "$hold" --argjson schema "$QUEUE_SCHEMA" --argjson keep "$QUEUE_LOST_KEEP" \
+        --argjson letgo "$letgo" \
         "$PS_JQ_LIB$QUEUE_JQ"'
         ($snap[0] // null) as $s
         | ($s.fetched // null) as $f
@@ -10725,16 +10736,20 @@ queue_doc() {
            end) as $h
         | ($es | queue_plan($h; $passed; $visit; $quiet)) as $p
         | def pick: {session_id, hat, group, workspace, tab, window_id, status, left, slack, step,
-                     loss, ctx, recache_tokens, ttl, passed: (.passed // false), held: (.held // false), why};
+                     loss, ctx, recache_tokens, ttl, band, passed: (.passed // false), held: (.held // false),
+                     let_go: (.let_go // false), why};
           {schema: $schema, now: $now, fetched: $f, age: (if $f == null then null else $now - $f end),
            stale: $old, visit: $visit, here: $h,
            current: (if $p.current == null then null else $p.current | pick end),
+           let_go: [$p.let_go[] | pick + {let_go: true}],
            queue: [$p.queue[] | pick + {position}],
            overload: $p.overload,
            give_up: [$p.give_up[] | pick],
            # Only losses a refresh confirmed: a session past its deadline in
            # this copy may have had a request since it was read.
+           # A session let go raises nothing at its deadline (#389).
            lost: [($s.lost // [])[] | select($old | not) | select(.lost_at > $now - $keep)
+                  | select(q_let_go | not)
                   | pick + {left: null, slack: null, step: "lost"}],
            short: [$p.short[] | pick]}'
 }
@@ -10778,6 +10793,9 @@ queue_inputs() {
     passed=$(awk 'NF == 2 && $2 ~ /^[0-9]+$/ { printf "%s{\"session_id\":\"%s\",\"at\":%s}", (n++ ? "," : ""), $1, $2 }
                   BEGIN { printf "[" } END { print "]" }' "$QUEUE_DIR/passed" 2>/dev/null) || passed='[]'
     jq -e 'type == "array"' <<<"$passed" >/dev/null 2>&1 || passed='[]'
+    letgo=$(awk 'NF == 2 && $2 ~ /^[0-9]+$/ { printf "%s{\"session_id\":\"%s\",\"at\":%s}", (n++ ? "," : ""), $1, $2 }
+                 BEGIN { printf "[" } END { print "]" }' "$QUEUE_DIR/let-go" 2>/dev/null) || letgo='[]'
+    jq -e 'type == "array"' <<<"$letgo" >/dev/null 2>&1 || letgo='[]'
 }
 
 # queue_mark_passed <session id>: Next left this session for another. Its
@@ -10796,23 +10814,267 @@ queue_mark_passed() {
     mv -f "$tmp" "$QUEUE_DIR/passed"
 }
 
+# ------------------------------------------------- let go, keep warm (#389)
+# hatter next --let-go [<session>]: leave a session out of the queue on
+# purpose. Its line in QUEUE_DIR/let-go holds until the session makes a
+# request after it (q_let_go), so answering it, or keeping it warm, brings it
+# back. While it holds the session is not queued, not given up and not lost:
+# it raises nothing.
+#
+# hatter next --keep-warm [<session>]: send one small prompt to a session that
+# has nothing to answer, so its cache clock restarts. Never automatic. It
+# shows the cost and needs a second yes: at a terminal a y/N, otherwise a
+# second run with --yes within QUEUE_KEEPWARM_CONFIRM seconds of the first,
+# whose line in QUEUE_DIR/keep-warm-pending is that first step. The clock
+# counts as restarted only once a request from the session is seen; each
+# outcome is a line in QUEUE_DIR/keep-warm.log.
+QUEUE_LETGO_KEEP=604800
+QUEUE_KEEPWARM_CONFIRM=120
+QUEUE_KEEPWARM_WAIT=${HATTER_KEEPWARM_WAIT:-90}
+QUEUE_KEEPWARM_POLL=${HATTER_KEEPWARM_POLL:-5}
+QUEUE_KEEPWARM_LOG_MAX=500
+KEEPWARM_PROMPT_DEFAULT='hatter keep-warm: nothing to do, reply with just OK.'
+
+# tok_of <tokens>, dur_of <seconds>: the jq library's words for them.
+tok_of() { jq -rn --argjson v "${1:-0}" "$PS_JQ_LIB"'$v | tok' 2>/dev/null || echo "$1"; }
+dur_of() { jq -rn --argjson v "${1:-0}" "$PS_JQ_LIB"'$v | dur' 2>/dev/null || echo "${1}s"; }
+
+# queue_marks_put <file> <session id> [drop]: rewrite a "<session id>
+# <epoch>" file without that session's line and without lines older than a
+# week, then, unless drop, add the session's line for now.
+queue_marks_put() {
+    local f="$1" sid="$2" at tmp
+    [[ "$sid" =~ ^[A-Za-z0-9._-]+$ ]] || return 1
+    at=$(date +%s)
+    tmp="$f.$$"
+    awk -v s="$sid" -v old="$((at - QUEUE_LETGO_KEEP))" \
+        'NF == 2 && $1 != s && $2 ~ /^[0-9]+$/ && $2 + 0 > old' "$f" > "$tmp" 2>/dev/null || true
+    [[ "${3:-}" == drop ]] || printf '%s %s\n' "$sid" "$at" >> "$tmp"
+    mv -f "$tmp" "$f"
+}
+
+# next_entry <snapshot> <target>: the snapshot entry a target names, as JSON:
+# a session id or a unique start of one (4 characters or more), a tab name,
+# or "<workspace>/<tab>". With no target, the session in front in cmux.
+next_entry() {
+    local snap="$1" t="$2" here n
+    if [[ -z "$t" ]]; then
+        here=$(queue_here "$snap")
+        t=$(jq -r '.session_id // empty' <<<"$here" 2>/dev/null) || t=""
+        [[ -n "$t" ]] || die "which session? Name it: a session id, a tab name, or <workspace>/<tab> (see hatter next --list)"
+    fi
+    n=$(jq -c --arg t "$t" '
+        [(.entries // [])[]
+         | select(.session_id == $t
+                  or (($t | length) >= 4 and (.session_id | startswith($t)))
+                  or .tab == $t or "\(.workspace)/\(.tab)" == $t)] as $m
+        | ([$m[] | select(.session_id == $t)] | if length == 1 then . else $m end)' "$snap" 2>/dev/null) || n='[]'
+    case "$(jq 'length' <<<"$n")" in
+        1) jq -c '.[0]' <<<"$n" ;;
+        0) die "no Claude session in the queue's last read matches '$t'" ;;
+        *) die "'$t' matches more than one session: $(jq -r 'map("\(.workspace)/\(.tab) (\(.session_id[0:8]))") | join(", ")' <<<"$n")" ;;
+    esac
+}
+
+next_let_go() {
+    local snap="$QUEUE_DIR/snapshot.json" e sid where
+    [[ -s "$snap" ]] && jq -e . "$snap" >/dev/null 2>&1 || die "no queue yet: try again in a minute"
+    e=$(next_entry "$snap" "$1") || exit 1
+    sid=$(jq -r '.session_id' <<<"$e")
+    where=$(jq -r "$PS_JQ_LIB$QUEUE_SHOW_JQ"'where' <<<"$e")
+    case "$(jq -r '"\(.state) \(.status)"' <<<"$e")" in
+        "warm approval"|"warm question"|"warm waiting"|"warm idle") ;;
+        "warm working") die "$where is working: its next request would clear the mark at once, so there is nothing to let go" ;;
+        *) die "$where is not warm: it is not in the queue, so there is nothing to let go" ;;
+    esac
+    queue_marks_put "$QUEUE_DIR/let-go" "$sid" || die "cannot record that"
+    echo "Let go: $where. It leaves the queue and raises nothing until its next request."
+}
+
+# keepwarm_box_awk: exits 0 when a capture of a Claude Code pane (stdin) shows
+# its input box, and the box is empty. The box is the lines between the last
+# two rules (a run of ─), its first line starting ❯. Anything typed and not
+# sent would go with the prompt, so any text there, or no box, is a no. So
+# is a turn still running ("esc to interrupt" on screen): the prompt would
+# wait in the box behind it.
+# Run it with LC_ALL=C: every awk then counts and matches bytes alike (the
+# non-breaking space after ❯ is matched as its two bytes).
+# shellcheck disable=SC2016
+KEEPWARM_BOX_AWK='
+{ sub(/[ \t]+$/, ""); line[NR] = $0 }
+index($0, "esc to interrupt") { busy = 1 }
+index($0, "──────────") == 1 { r2 = r1; r1 = NR }
+END {
+    if (busy || r2 == 0 || r1 - r2 < 2) exit 1
+    first = line[r2 + 1]
+    if (index(first, "❯") != 1) exit 1
+    for (i = r2 + 1; i < r1; i++) {
+        t = line[i]
+        if (i == r2 + 1) t = substr(t, length("❯") + 1)
+        gsub("\302\240", "", t); gsub(/[ \t]/, "", t)
+        if (t != "") exit 1
+    }
+    exit 0
+}'
+
+# keepwarm_send <ssh dest> <tmux window> <prompt>: type the prompt into the
+# window's pane and press Enter, after checking, on the server, that a Claude
+# agent runs there, the pane is not in copy mode, and its input box is empty.
+# The window must have one pane, so the pane is the session's. Exit 0 sent,
+# 2 the box has text, cannot be seen, or a turn is running, 3 no agent runs
+# in the pane, 4 no such window, 5 copy mode, 6 typed but Enter failed, 7
+# more than one pane, other: ssh failed. The pause before
+# Enter keeps Claude Code from reading the text and the Enter as one paste.
+keepwarm_send() {
+    local w; w=$(sq "$2")
+    remote_sh "$1" "c=\$(tmux display -p -t $w '#{pane_current_command}' 2>/dev/null) || exit 4
+        case \"\$c\" in claude|node|[0-9]*.[0-9]*.[0-9]*) ;; *) exit 3 ;; esac
+        [ \"\$(tmux display -p -t $w '#{window_panes}')\" = 1 ] || exit 7
+        [ \"\$(tmux display -p -t $w '#{pane_in_mode}')\" = 0 ] || exit 5
+        tmux capture-pane -p -t $w | LC_ALL=C awk $(sq "$KEEPWARM_BOX_AWK") || exit 2
+        tmux send-keys -t $w -l -- $(sq "$3") || exit 1
+        sleep 1
+        tmux send-keys -t $w Enter || exit 6" </dev/null >/dev/null 2>&1
+}
+
+# keepwarm_log <session id> <outcome>: one line, the log kept bounded.
+keepwarm_log() {
+    local f="$QUEUE_DIR/keep-warm.log"
+    printf '%s %s %s\n' "$(date +%s)" "$1" "$2" >> "$f" 2>/dev/null || return 0
+    if (( $(wc -l < "$f") > QUEUE_KEEPWARM_LOG_MAX )); then
+        tail -n "$QUEUE_KEEPWARM_LOG_MAX" "$f" > "$f.$$" && mv -f "$f.$$" "$f"
+    fi
+    return 0
+}
+
+next_keep_warm() {
+    local target="$1" yes="$2" snap="$QUEUE_DIR/snapshot.json" e now fields
+    local sid hat ws tab wid status state band ctx recache left where dest prompt pend sent rc lr
+    mkdir -p "$QUEUE_DIR" 2>/dev/null || die "cannot write $QUEUE_DIR"
+    # Its status must be what it is now: a read made by this run, not the
+    # last one the timer made.
+    now=$(date +%s)
+    queue_refresh block
+    jq -e --argjson n "$now" '.fetched != null and .fetched >= $n' "$snap" >/dev/null 2>&1 \
+        || die "could not read the hats just now, so its status is not known: nothing sent"
+    e=$(next_entry "$snap" "$target") || exit 1
+    fields=$(jq -r --argjson n "$now" "$PS_JQ_LIB$QUEUE_SHOW_JQ"'
+        [.session_id, .hat, .workspace, .tab, .window_id, .status, .state, (.band // ""),
+         (.ctx // 0), (.recache_tokens // .ctx // 0),
+         (if .deadline == null then "" else .deadline - $n end), where]
+        | map(. // "" | tostring | gsub("[\u001f\n]"; " ")) | join("\u001f")' <<<"$e")
+    # \037, not a tab: a tab is IFS white space, and two in a row (an empty
+    # field) would read as one, shifting every field after it.
+    IFS=$'\037' read -r sid hat ws tab wid status state band ctx recache left where <<<"$fields"
+
+    case "$state" in
+        cold) die "$where is already cold: a prompt now writes $(tok_of "$recache") to the cache whatever it says. Go to it when it is worth that." ;;
+        warm) ;;
+        *) die "$where: its cache state is not known, so keeping it warm cannot be shown to work" ;;
+    esac
+    case "$status" in
+        approval|question) die "$where is asking you something: answering it is the only way to restart its clock" ;;
+        working) die "$where is working: it keeps itself warm" ;;
+        waiting|idle) ;;
+        *) die "$where is $status: nothing to keep warm" ;;
+    esac
+    if [[ -z "$band" ]]; then
+        die "$where: its size against its limit is not known (provision $hat again: hatter provision $hat), so keeping it warm may protect nothing"
+    fi
+    if [[ "$band" == limit ]]; then
+        die "$where is at its size limit: its next turn compacts it anyway, so keeping it warm protects nothing. Finish the thought, or compact now."
+    fi
+
+    echo "Keep warm: $where, $(dur_of "${left:-0}") left."
+    echo "  Cost: one warm read of $(tok_of "$ctx") (cached input), and a short reply."
+    echo "  Not doing it: when it goes cold, its next prompt writes $(tok_of "$recache") to the cache again."
+    pend="$QUEUE_DIR/keep-warm-pending"
+    if [[ "$yes" == 1 ]]; then
+        awk -v s="$sid" -v since="$((now - QUEUE_KEEPWARM_CONFIRM))" \
+            '$1 == s && $2 + 0 >= since { f = 1 } END { exit !f }' "$pend" 2>/dev/null \
+            || die "not confirmed: run it once without --yes, then again with --yes within $((QUEUE_KEEPWARM_CONFIRM / 60)) minutes"
+    elif [[ -t 0 && -t 1 ]]; then
+        local a=""
+        read -r -p "Send it? [y/N] " a || a=""
+        case "$a" in y|Y|yes|YES) ;; *) echo "Not sent."; return 0 ;; esac
+        # Thinking about it took time: read its status again.
+        now=$(date +%s)
+        queue_refresh block
+        jq -e --argjson n "$now" --arg s "$sid" '.fetched >= $n
+                and any(.entries[]?; .session_id == $s and .state == "warm"
+                        and (.status == "waiting" or .status == "idle"))' "$snap" >/dev/null 2>&1 \
+            || die "not sent: $where is no longer warm and waiting, or the hats could not be read again"
+    else
+        queue_marks_put "$pend" "$sid" || die "cannot record that"
+        echo "To send it, run again within $((QUEUE_KEEPWARM_CONFIRM / 60)) minutes: hatter next --keep-warm $sid --yes"
+        return 0
+    fi
+    queue_marks_put "$pend" "$sid" drop || true
+
+    dest=$(hat_ssh "$hat") && [[ -n "$dest" ]] || die "hat '$hat' has no ssh destination"
+    prompt=$(cfg '.prefs.next_keep_warm_prompt // empty' 2>/dev/null) || prompt=""
+    # One line, and not ending in ";", which tmux reads as a command separator.
+    [[ -n "$prompt" && "$prompt" != *$'\n'* && "$prompt" != *";" ]] || prompt="$KEEPWARM_PROMPT_DEFAULT"
+    sent=$(date +%s)
+    rc=0; keepwarm_send "$dest" "$wid" "$prompt" || rc=$?
+    if (( rc != 0 )); then
+        keepwarm_log "$sid" failed
+        case "$rc" in
+            2) die "not sent: $where has text in its input box, or its box cannot be seen. The countdown carries on." ;;
+            3) die "not sent: no Claude agent runs in $where's pane. The countdown carries on." ;;
+            4) die "not sent: $where's tmux window ($wid) is gone. The countdown carries on." ;;
+            5) die "not sent: $where's pane is scrolled back (copy mode). The countdown carries on." ;;
+            6) die "the prompt was typed into $where but Enter failed: it may be left in its input box. The countdown carries on." ;;
+            7) die "not sent: $where's tmux window has more than one pane, so which one is the session is not certain. The countdown carries on." ;;
+            *) die "not sent: could not reach $hat. The countdown carries on." ;;
+        esac
+    fi
+    keepwarm_log "$sid" sent
+    echo "Sent. Waiting for its request to be seen..."
+    while (( $(date +%s) < sent + QUEUE_KEEPWARM_WAIT )); do
+        sleep "$QUEUE_KEEPWARM_POLL"
+        queue_refresh block
+        lr=$(jq -r --arg s "$sid" 'first(.entries[]? | select(.session_id == $s) | .last_request) // empty' "$snap" 2>/dev/null) || lr=""
+        lr=${lr%.*}
+        # The hat's clock moved to this one by the snapshot: allow a little.
+        if [[ "$lr" =~ ^[0-9]+$ ]] && (( lr >= sent - 5 )); then
+            keepwarm_log "$sid" kept
+            queue_marks_put "$QUEUE_DIR/let-go" "$sid" drop || true
+            echo "Kept warm: $where made a request, so its clock has restarted."
+            return 0
+        fi
+    done
+    keepwarm_log "$sid" unseen
+    die "no request from $where was seen within $((QUEUE_KEEPWARM_WAIT))s: it may not have gone through. The countdown carries on."
+}
+
 cmd_next() {
-    local mode=go refresh=0 here="" now age visit quiet passed urgent hold snap doc
+    local mode=go refresh=0 here="" now age visit quiet passed urgent hold letgo snap doc target="" yes=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --list) mode=list; shift ;;
-            --json) mode=json; shift ;;
+            --list|--json)
+                    [[ "$mode" == go || "$mode" == "${1#--}" ]] || die "$1 does not go with --${mode}"
+                    mode=${1#--}; shift ;;
             --refresh) refresh=1; shift ;;
             --here) [[ -n "${2:-}" ]] || die "--here needs a session id"
                     here=$(jq -nc --arg s "$2" '{session_id: $s}'); shift 2 ;;
+            --let-go|--keep-warm)
+                    [[ "$mode" == go ]] || die "$1 does not go with --${mode}"
+                    mode=${1#--}; shift
+                    if [[ $# -gt 0 && "$1" != -* ]]; then target="$1"; shift; fi ;;
+            --yes)  yes=1; shift ;;
             -h|--help) usage_cmd next; return 0 ;;
             *) die "unknown argument: $1  (try: hatter help next)" ;;
         esac
     done
-    if [[ "$mode" == go ]]; then
-        next_go "$refresh" "$here"
-        return
-    fi
+    [[ "$yes" == 0 || "$mode" == keep-warm ]] || die "--yes goes with --keep-warm"
+    # The box and the app name the session they are about with --here.
+    if [[ -z "$target" && -n "$here" ]]; then target=$(jq -r '.session_id' <<<"$here"); fi
+    case "$mode" in
+        go) next_go "$refresh" "$here"; return ;;
+        let-go) next_let_go "$target"; return ;;
+        keep-warm) next_keep_warm "$target" "$yes"; return ;;
+    esac
 
     snap="$QUEUE_DIR/snapshot.json"
     if [[ "$refresh" == 1 ]]; then
@@ -10845,7 +11107,9 @@ cmd_next() {
         (if .overload then "Not every deadline can be met. Give up:", (.give_up[] | "  \(where)  \(left) left  (\(.why))") else empty end),
         (if (.lost | length) > 0 then "Lost:", (.lost[] | "  \(where): \(.why)") else empty end),
         (if (.short | length) > 0 then "On a 5 minute cache, not queued:", (.short[] | "  \(where)  \(left) left") else empty end),
-        (if .current != null and .current.step != null then "This session: \(.current.step), \(.current | left) left" else empty end)' <<<"$doc"
+        (if (.let_go // [] | length) > 0 then "Let go, until their next request:", (.let_go[] | "  \(where)  \(left) left") else empty end),
+        (if .current != null and .current.let_go then "This session: let go, until its next request"
+         elif .current != null and .current.step != null then "This session: \(.current.step), \(.current | left) left" else empty end)' <<<"$doc"
 }
 
 # ---------------------------------------------------------------- next, back
@@ -10895,7 +11159,7 @@ next_clean() {
 }
 
 next_go() {
-    local refresh="$1" given="$2" snap="$QUEUE_DIR/snapshot.json" now visit quiet passed urgent hold
+    local refresh="$1" given="$2" snap="$QUEUE_DIR/snapshot.json" now visit quiet passed urgent hold letgo
     local tree="" here doc pick origin surface="" tries=0 reads=0 dir keys wi k h w d pids
     local kind hat ws wid where sid
     mkdir -p "$QUEUE_DIR" 2>/dev/null || die "cannot write $QUEUE_DIR"
@@ -20401,6 +20665,8 @@ USAGE
     next) cat <<'USAGE'
 hatter next [--refresh] [--here <session id>]
 hatter next --list | --json [--refresh] [--here <session id>]
+hatter next --let-go [<session>]
+hatter next --keep-warm [<session>] [--yes]
 hatter back
 
 hatter next puts the session at the head of the queue in front: its window,
@@ -20451,6 +20717,26 @@ A session on a 5 minute cache is shown with its time left but never queued;
   --refresh      read the hats first and wait for it
   --here <id>    count this Claude session as the one you are in, rather
                  than the tab cmux has focused
+  --let-go [<session>]
+                 leave a session out of the queue on purpose: it is not
+                 queued, given up or reported lost, until its next request
+                 brings it back
+  --keep-warm [<session>] [--yes]
+                 send one short prompt to a session whose turn has ended, so
+                 its cache clock restarts. It shows the cost first and asks
+                 again: y/N at a terminal, otherwise run it a second time with
+                 --yes within 2 minutes. Refused while the session asks you
+                 something (answer it instead), while it works, when it is
+                 cold, at its size limit (finish the thought, or compact now),
+                 and when its input box has text you have not sent. The
+                 clock counts as restarted only once a request is seen; if
+                 none is seen within 90 seconds it says so and the countdown
+                 carries on. Never automatic. "prefs":
+                 {"next_keep_warm_prompt": "..."} sets the prompt's text.
+
+<session> is a session id or its first 4 characters or more, a tab name, or
+<workspace>/<tab>; with none, the session in the tab cmux has focused (or the
+one --here names).
 
 The JSON is described in docs/next-json.md:
 https://github.com/smcd-personal/hatter/blob/main/docs/next-json.md
