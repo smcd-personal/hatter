@@ -11092,6 +11092,126 @@ cmd_shortcuts() {
     return 0
 }
 
+# --------------------------------------------------------------------- update
+# hatter update [--check]: pull main into a source checkout and install its
+# bin/hatter over the running copy (#425). The install must replace the file,
+# never rewrite it: bash reads a script as it runs it, so a hatter already
+# running would resume at its old byte offset in rewritten bytes and die on a
+# bogus syntax error. `install` writes a new file and renames it into place,
+# so running copies keep reading the old one.
+HATTER_REPO_URL_DEFAULT=https://github.com/smcd-personal/hatter
+
+update_src_dir() {
+    if [[ -n "${HATTER_SRC:-}" ]]; then echo "$HATTER_SRC"
+    else echo "${XDG_DATA_HOME:-$HOME/.local/share}/hatter/src"; fi
+}
+
+# update_self: the absolute path of the running script, the file to replace.
+update_self() {
+    local p="${BASH_SOURCE[0]:-$0}"
+    # `bash hatter` runs ./hatter before any on PATH, so look there first.
+    if [[ "$p" != */* ]]; then
+        if [[ -f "./$p" ]]; then p="./$p"; else p=$(command -v "$p") || return 1; fi
+    fi
+    echo "$(cd "$(dirname "$p")" && pwd)/$(basename "$p")"
+}
+
+cmd_update() {
+    local check=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --check) check=1; shift ;;
+            *) die "unknown argument: $1  (try: hatter help update)" ;;
+        esac
+    done
+    need git
+
+    local src self url
+    src=$(update_src_dir)
+    url="${HATTER_REPO_URL:-$HATTER_REPO_URL_DEFAULT}"
+    self=$(update_self) || die "cannot tell where this hatter is installed"
+    [[ -f "$self" ]] || die "cannot find the running hatter at $self"
+    if [[ -L "$self" ]]; then
+        die "$self is a link to $(readlink "$self"); update the checkout it points into instead"
+    fi
+
+    # A copy git tracks is someone's checkout: main installed over it would
+    # look like local changes there, and a pull would rewrite it in place.
+    if git -C "$(dirname "$self")" ls-files --error-unmatch "$self" >/dev/null 2>&1; then
+        die "$self is a file in a git checkout; update that checkout instead (git pull)"
+    fi
+
+    if ! git -C "$src" rev-parse --git-dir >/dev/null 2>&1; then
+        [[ -z "${HATTER_SRC:-}" ]] || die "HATTER_SRC is $src, which is not a git checkout"
+        if (( check )); then
+            info "No source checkout yet at $src; hatter update will clone $url there"
+            return 0
+        fi
+        info "Cloning $url into $src"
+        mkdir -p "$(dirname "$src")"
+        git clone -q --branch main "$url" "$src" || die "could not clone $url"
+    fi
+
+    local branch
+    branch=$(git -C "$src" symbolic-ref -q --short HEAD 2>/dev/null) || branch=""
+    [[ "$branch" == main ]] \
+        || die "$src is on ${branch:-a detached HEAD}, not main; switch it to main first"
+    [[ -z "$(git -C "$src" status --porcelain 2>/dev/null)" ]] \
+        || die "$src has local changes; commit or remove them first (git -C $src status)"
+
+    local err
+    err=$(git -C "$src" fetch -q origin main 2>&1) \
+        || die "could not fetch main from $src's origin: $(printf '%s' "$err" | head -n 1)"
+    local old new
+    old=$(git -C "$src" rev-parse HEAD)
+    new=$(git -C "$src" rev-parse FETCH_HEAD)
+    if [[ "$old" != "$new" ]] && ! git -C "$src" merge-base --is-ancestor "$old" "$new"; then
+        die "$src has commits that are not on origin's main, so it cannot fast-forward"
+    fi
+
+    # Current means the installed file is byte for byte main's bin/hatter.
+    local behind=0 differs=0
+    [[ "$old" == "$new" ]] || behind=$(git -C "$src" rev-list --count "$old..$new")
+    git -C "$src" show "$new:bin/hatter" 2>/dev/null | cmp -s - "$self" || differs=1
+
+    local short_old short_new
+    short_old=$(git -C "$src" rev-parse --short "$old")
+    short_new=$(git -C "$src" rev-parse --short "$new")
+    if (( check )); then
+        if (( behind == 0 && differs == 0 )); then
+            info "hatter is current: $short_new"
+        elif (( differs == 0 )); then
+            info "hatter is current: $self matches $short_new ($src is $behind commit(s) behind it)"
+        else
+            info "Update available: $short_new on main$( (( behind )) && echo ", $behind commit(s) past $short_old")"
+        fi
+        return 0
+    fi
+
+    if (( behind )); then
+        git -C "$src" merge -q --ff-only "$new" || die "could not fast-forward $src"
+    fi
+    if (( differs == 0 )); then
+        info "hatter is already current: $short_new"
+        return 0
+    fi
+    install -m 755 "$src/bin/hatter" "$self" || die "could not install over $self"
+
+    # The man page, if one was installed next to this hatter.
+    local man
+    man="$(dirname "$self")/../share/man/man1/hatter.1"
+    if [[ -f "$man" ]] && command -v python3 >/dev/null 2>&1; then
+        "$src/tools/manpage.py" -o "$man" >/dev/null 2>&1 || warn "could not rewrite the man page at $man"
+    fi
+
+    if [[ "$old" == "$new" ]]; then
+        info "Installed $short_new over $self (it differed from main)"
+    else
+        info "Updated hatter: $short_old -> $short_new ($behind commit(s))"
+    fi
+    return 0
+}
+
 # --------------------------------------------------------------------- login
 # hatter login [--status] [<hat>]: log in to Cloudflare Access for each server
 # a hat reaches through `cloudflared access` (see access_gate), once per
@@ -19508,6 +19628,7 @@ Commands:
   provision <hat>        Set up tmux persistence and boot recovery on a server
   backup [message]       sync, then commit and push the config to git
   shortcuts              Write Termux home-screen widget shortcuts (Android)
+  update [--check]       Pull main and install it over this hatter
 
 Run `hatter` with no arguments to open the rack, or without cmux, to attach.
 Run `hatter <command>` or `hatter help <command>` for a command's options.
@@ -20441,6 +20562,29 @@ On Windows without bash, the WezTerm plugin (plugin/init.lua) does the same
 - see docs/install-wezterm.md.
 USAGE
     ;;
+    update) cat <<'USAGE'
+hatter update [--check]
+
+Bring this hatter up to date with main. It pulls main into a source checkout,
+then installs the checkout's bin/hatter over the hatter you ran, and says the
+old and new commit, or that it is already current.
+
+The checkout is $HATTER_SRC if set, otherwise
+~/.local/share/hatter/src (under $XDG_DATA_HOME), cloned from the public repo
+the first time ($HATTER_REPO_URL overrides where from).
+
+It refuses, and changes nothing, unless the checkout is on main, has no local
+changes, and can fast-forward to origin's main.
+
+The new copy is installed with `install -m 755`, which writes a new file
+rather than rewriting the old one, so hatters already running keep working.
+A man page installed next to it (../share/man/man1/hatter.1) is rewritten.
+
+  --check     Say whether an update is available, and change nothing
+
+Needs git. No cmux, and it does not touch the config.
+USAGE
+    ;;
     shortcuts) cat <<'USAGE'
 hatter shortcuts [--dir <path>]
 
@@ -21062,6 +21206,13 @@ shift || true
 # A ProxyCommand: ssh's own connection is on stdin and stdout, so it runs before
 # anything that might read config, take the lock or print (#196).
 if [[ "$cmd" == access-proxy ]]; then cmd_access_proxy "$@"; exit $?; fi
+
+# Needs no config, no lock and no cmux, and must work even when the config
+# would not load: it is how a broken hatter gets fixed (#425).
+if [[ "$cmd" == update ]]; then
+    for a in "$@"; do case "$a" in -h|--help) usage_cmd update; exit 0 ;; esac; done
+    cmd_update "$@"; exit $?
+fi
 
 need jq
 seed_config

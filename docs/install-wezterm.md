@@ -371,6 +371,8 @@ export PATH="$HOME/.local/bin:$PATH"      # add to ~/.bashrc or ~/.zshrc
 hatter --help
 ```
 
+To update later: `hatter update` (see `hatter help update`).
+
 ### B4. Your config
 
 You already have one:

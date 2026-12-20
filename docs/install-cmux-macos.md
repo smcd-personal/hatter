@@ -74,6 +74,9 @@ exec zsh
 hatter --help
 ```
 
+To update later, run `hatter update` (`hatter update --check` only looks).
+`hatter help update` says what it checks and where its checkout lives.
+
 ## 5a. First run: no config yet
 
 Add a hat. A hat is one login: `user@host`, one ssh connection, one tmux
