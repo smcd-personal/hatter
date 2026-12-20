@@ -11109,7 +11109,10 @@ update_src_dir() {
 # update_self: the absolute path of the running script, the file to replace.
 update_self() {
     local p="${BASH_SOURCE[0]:-$0}"
-    [[ "$p" == */* ]] || p=$(command -v "$p") || return 1
+    # `bash hatter` runs ./hatter before any on PATH, so look there first.
+    if [[ "$p" != */* ]]; then
+        if [[ -f "./$p" ]]; then p="./$p"; else p=$(command -v "$p") || return 1; fi
+    fi
     echo "$(cd "$(dirname "$p")" && pwd)/$(basename "$p")"
 }
 
@@ -11132,7 +11135,13 @@ cmd_update() {
         die "$self is a link to $(readlink "$self"); update the checkout it points into instead"
     fi
 
-    if [[ ! -d "$src/.git" ]]; then
+    # A copy git tracks is someone's checkout: main installed over it would
+    # look like local changes there, and a pull would rewrite it in place.
+    if git -C "$(dirname "$self")" ls-files --error-unmatch "$self" >/dev/null 2>&1; then
+        die "$self is a file in a git checkout; update that checkout instead (git pull)"
+    fi
+
+    if ! git -C "$src" rev-parse --git-dir >/dev/null 2>&1; then
         [[ -z "${HATTER_SRC:-}" ]] || die "HATTER_SRC is $src, which is not a git checkout"
         if (( check )); then
             info "No source checkout yet at $src; hatter update will clone $url there"
@@ -11150,7 +11159,9 @@ cmd_update() {
     [[ -z "$(git -C "$src" status --porcelain 2>/dev/null)" ]] \
         || die "$src has local changes; commit or remove them first (git -C $src status)"
 
-    git -C "$src" fetch -q origin main 2>/dev/null || die "could not fetch main from $src's origin"
+    local err
+    err=$(git -C "$src" fetch -q origin main 2>&1) \
+        || die "could not fetch main from $src's origin: $(printf '%s' "$err" | head -n 1)"
     local old new
     old=$(git -C "$src" rev-parse HEAD)
     new=$(git -C "$src" rev-parse FETCH_HEAD)
@@ -11184,7 +11195,6 @@ cmd_update() {
         info "hatter is already current: $short_new"
         return 0
     fi
-    [[ "$src/bin/hatter" -ef "$self" ]] && die "$self is the checkout's own copy; nothing to install"
     install -m 755 "$src/bin/hatter" "$self" || die "could not install over $self"
 
     # The man page, if one was installed next to this hatter.

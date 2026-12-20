@@ -69,14 +69,17 @@ cmp -s "$inst" "$work/inst.before" || fail "check changed the installed copy"
 # --- fast-forward: installs by replacing the file, says old and new ---------
 # A man page next to the install is rewritten too.
 echo stale > "$work/inst/share/man/man1/hatter.1"
-ino_before=$(ls -i "$inst" | awk '{print $1}')
+# The old file is held open, as a running hatter holds it: replacing the file
+# leaves these bytes as they were, rewriting it in place would not.
+cp "$inst" "$work/inst.before"
+exec 9<"$inst"
 out=$(hatter update) || fail "update: exited non-zero:
 $out"
 grep -q "Updated hatter: .* -> .* (1 commit(s))" <<<"$out" || fail "update: $out"
 cmp -s "$inst" "$up/bin/hatter" || fail "update: installed copy is not main's"
 [[ -x "$inst" ]] || fail "update: installed copy is not executable"
-ino_after=$(ls -i "$inst" | awk '{print $1}')
-[[ "$ino_before" != "$ino_after" ]] || fail "update rewrote the file in place (same inode)"
+cmp -s <(cat <&9) "$work/inst.before" || fail "update rewrote the file in place: a running copy would break"
+exec 9<&-
 grep -q '^\.TH' "$work/inst/share/man/man1/hatter.1" || fail "update: man page not rewritten"
 
 # --- already current: changes nothing ---------------------------------------
@@ -105,11 +108,65 @@ git -C "$src" checkout -q -- README.md
 git -C "$src" switch -q -c side
 refuse off-main "not main"
 git -C "$src" switch -q main
+git -C "$src" checkout -q --detach
+refuse detached "detached HEAD"
+git -C "$src" switch -q main
 
 echo mine > "$src/mine.txt"
 git -C "$src" add mine.txt && git -C "$src" commit -qm mine
 refuse diverged "cannot fast-forward"
 git -C "$src" reset -q --hard origin/main
+
+# --- the installed copy already matches main, the checkout is behind --------
+# Fast-forwards the checkout; nothing to install.
+git -C "$src" reset -q --hard HEAD~1
+cp "$up/bin/hatter" "$inst"
+out=$(hatter update) || fail "behind, copy current: exited non-zero:
+$out"
+grep -q "already current" <<<"$out" || fail "behind, copy current: $out"
+[[ "$(git -C "$src" rev-parse HEAD)" == "$(git -C "$up" rev-parse HEAD)" ]] \
+    || fail "behind, copy current: checkout not fast-forwarded"
+
+# --- checkout current, installed copy differs: installs it ------------------
+echo "# local edit" >> "$inst"
+out=$(hatter update --check) || fail "check, copy differs: exited non-zero"
+grep -q "Update available" <<<"$out" || fail "check, copy differs: $out"
+out=$(hatter update) || fail "copy differs: exited non-zero:
+$out"
+grep -q "it differed from main" <<<"$out" || fail "copy differs: $out"
+cmp -s "$inst" "$up/bin/hatter" || fail "copy differs: not installed"
+
+# --- an installed link, or a copy git tracks, is refused untouched ----------
+mkdir -p "$work/linked"
+ln -s "$inst" "$work/linked/hatter"
+out=$(HOME="$work/home" HATTER_REPO_URL="$up" bash "$work/linked/hatter" update 2>&1) \
+    && fail "symlink: exited 0"
+grep -q "is a link to" <<<"$out" || fail "symlink: $out"
+[[ -L "$work/linked/hatter" ]] || fail "symlink: replaced the link"
+cp "$src/bin/hatter" "$work/src.before"
+out=$(HOME="$work/home" HATTER_REPO_URL="$up" bash "$src/bin/hatter" update 2>&1) \
+    && fail "tracked copy: exited 0"
+grep -q "file in a git checkout" <<<"$out" || fail "tracked copy: $out"
+cmp -s "$src/bin/hatter" "$work/src.before" || fail "tracked copy: changed it"
+
+# --- `bash hatter` in the install directory updates that file, not PATH's ---
+mkdir -p "$work/other"
+cp "$inst" "$work/other/hatter"
+echo "# older" >> "$work/other/hatter"
+cp "$inst" "$work/inst.before"
+out=$(cd "$work/other" && HOME="$work/home" HATTER_REPO_URL="$up" PATH="$work/inst/bin:$PATH" \
+      bash hatter update 2>&1) || fail "bash hatter: exited non-zero:
+$out"
+cmp -s "$work/other/hatter" "$up/bin/hatter" || fail "bash hatter: did not update ./hatter"
+cmp -s "$inst" "$work/inst.before" || fail "bash hatter: updated the copy on PATH instead"
+
+# --- a worktree as HATTER_SRC is a checkout ---------------------------------
+# main moves to the worktree, so the clone itself parks on another branch.
+git -C "$src" switch -q -c parked
+git -C "$src" worktree add -q "$work/wt" main
+out=$(HATTER_SRC="$work/wt" hatter update --check) || fail "worktree: exited non-zero:
+$out"
+grep -q "hatter is current" <<<"$out" || fail "worktree: $out"
 
 # --- HATTER_SRC that is not a checkout is refused, not cloned into ----------
 out=$(HATTER_SRC="$work/nowhere" hatter update) && fail "bad HATTER_SRC: exited 0"
