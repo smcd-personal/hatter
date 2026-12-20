@@ -122,7 +122,7 @@ Under `~/.local/state/hatter/queue/` (`$XDG_STATE_HOME` when set):
 | `back` | `hatter next` | where it left from, `<window>\|<workspace>\|<pane>\|<surface>` as cmux ids; `hatter back` goes there and removes it |
 | `visit-seconds` | `hatter next` and `hatter back`, as a visit ends | one whole number of seconds, at least 30: the median of the last 50 visits, once there are 10 |
 | `visit-open` | `hatter next` | `<session id> <epoch>`: the visit Next just started. The next Next from that session, or Back, ends it |
-| `stats/visits` | the same | `<arrived> <left> <session id> <sent>` lines: one visit each, `sent` 1 when the session made a request during it. Under 3 seconds or over 30 minutes is not a visit |
+| `stats/visits` | the same | `<arrived> <left> <session id> <sent>` lines: one visit each, ended by the next Next from that session, or by Back. `sent` is 1 when the session made a request since it arrived, `?` until a later read says. Under 3 seconds, over 30 minutes, over 10 minutes when Back ends it, or left from another tab is not a visit |
 | `stats/visit-hi` | the same | the upper quartile of those visits, in seconds |
 | `stats/deadlines` | each read of the hats | `<epoch> <session id> <outcome> <tokens>` lines: `met` (a request before the deadline; tokens: the context kept), `recached` (cache gone cold; tokens written again), `compacted` (tokens: the context it had), `let-go` (lost after being let go) |
 | `stats/skips` | each read of the hats | `<epoch> <session id> <status> <snoozed> <running> <tokens>`: an idle compaction that was due, with no compaction and no request seen, and what was known of the session then |

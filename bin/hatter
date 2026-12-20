@@ -10603,6 +10603,12 @@ def queue_lost($old; $now; $quiet):
 #   skip       idle compaction was due, the deadline passed, and neither a
 #              compaction nor a request came
 # $lost is this read'"'"'s new lost lines; $o the last snapshot.
+# Times are moved to this clock by how long each read took, so the same
+# request can read a second or two apart from one read to the next: Q_JITTER
+# is how far apart two times must be to differ. A skip is judged Q_SKIP_GRACE
+# after the deadline, since idle compaction comes a little late at times.
+def Q_JITTER: 10;
+def Q_SKIP_GRACE: 120;
 def queue_events($o; $new; $lost; $fetched):
     ($o.fetched // null) as $of
     | if $of == null then [] else
@@ -10611,18 +10617,19 @@ def queue_events($o; $new; $lost; $fetched):
          | . as $e
          | (first($new[] | select(.session_id == $e.session_id)) // null) as $n
          | select($n != null and $n.last_request != null and $e.last_request != null
-                  and $n.last_request > $e.last_request and $n.last_request <= $e.deadline)
+                  and $n.last_request > $e.last_request + Q_JITTER and $n.last_request <= $e.deadline + Q_JITTER)
          | {outcome: "met", session_id, tokens: (.ctx // 0)}]
       + [$lost[] | select(.session_id as $s | $was | index($s) | not)
          | {outcome: (if q_let_go then "let-go" elif .loss == "context" then "compacted" else "recached" end),
             session_id, tokens: (if .loss == "context" then (.ctx // 0) else (.recache_tokens // .ctx // 0) end)}]
       + [($o.entries // [])[] | select(.loss == "context" and .deadline != null
-                                       and .deadline > $of and .deadline <= $fetched)
+                                       and .deadline + Q_SKIP_GRACE > $of and .deadline + Q_SKIP_GRACE <= $fetched)
          | . as $e
          | select(any($lost[]; .session_id == $e.session_id) | not)
          | (first($new[] | select(.session_id == $e.session_id)) // null) as $n
-         | select($n != null and $n.last_request == $e.last_request
-                  and ($n.compacted == null or ($e.last_request != null and $n.compacted <= $e.last_request)))
+         | select($n != null and $n.last_request != null and $e.last_request != null
+                  and ($n.last_request - $e.last_request | fabs) <= Q_JITTER
+                  and ($n.compacted == null or $n.compacted <= $e.last_request + Q_JITTER))
          | {outcome: "skip", session_id, tokens: (.ctx // 0), status: $n.status, state: $n.state,
             snoozed: ($n.status == "snoozed"), running: (($n.status == "asleep" or $n.status == "shell") | not)}]
       end;
@@ -11106,8 +11113,8 @@ next_keep_warm() {
 #   skips      "<epoch> <session id> <status> <snoozed> <running> <tokens>":
 #              an idle compaction that was due and did not come
 #   visits     "<arrived> <left> <session id> <sent>": a visit Next made,
-#              ended by the next Next or Back; sent is 1 when the session
-#              made a request during it
+#              ended by the next Next from it, or Back; sent is 1 when the
+#              session made a request since it arrived, ? until a read says
 #   visit-hi   the upper quartile of recent visits, in seconds
 # and, open while a visit lasts, QUEUE_DIR/visit-open "<session id> <epoch>".
 # From QUEUE_STATS_MIN visits on, QUEUE_DIR/visit-seconds is the median of the
@@ -11120,6 +11127,7 @@ QUEUE_STATS_WINDOW=50
 # Shorter is a key pressed twice; longer, the user went elsewhere by hand.
 QUEUE_VISIT_MIN=3
 QUEUE_VISIT_MAX=1800
+QUEUE_VISIT_BACK_MAX=600
 
 # stats_append <file name> <line>: one line, the file kept bounded.
 stats_append() {
@@ -11132,9 +11140,19 @@ stats_append() {
     return 0
 }
 
-# stats_events <snapshot>: the refresh's events, into their files.
+# stats_events <snapshot>: the refresh's events, into their files, and the
+# sent mark of visits that ended at least QUEUE_VISIT_SETTLE seconds before
+# this read: a request sent at the end of a visit shows only in a later read.
+QUEUE_VISIT_SETTLE=10
 stats_events() {
-    local line kind rest
+    local line kind rest f="$QUEUE_STATS_DIR/visits"
+    if [[ -f "$f" ]] && grep -q ' ?$' "$f" 2>/dev/null; then
+        jq -r '.fetched as $t | "t \($t)", (.entries[]? | "s \(.session_id) \(.last_request // 0 | floor)")' "$1" 2>/dev/null \
+            | awk -v settle="$QUEUE_VISIT_SETTLE" '
+                FNR == NR { if ($1 == "t") t = $2; else lr[$2] = $3; next }
+                $4 == "?" && t != "" && t >= $2 + settle { $4 = ($3 in lr && lr[$3] > $1) ? 1 : 0 }
+                { print }' - "$f" > "$f.$$" && mv -f "$f.$$" "$f"
+    fi
     while IFS= read -r line; do
         kind=${line%% *}; rest=${line#* }
         case "$kind" in
@@ -11159,19 +11177,24 @@ stats_visit_open() {
 # session, or by Back (no session: whichever is open). A visit the user had
 # already left by hand, for another session, is not one: it is dropped.
 stats_visit_close() {
-    local f="$QUEUE_DIR/visit-open" sid at now lr sent=0
+    local f="$QUEUE_DIR/visit-open" sid at now max="$QUEUE_VISIT_MAX"
     [[ -f "$f" ]] || return 0
     read -r sid at < "$f" || true
     rm -f "$f"
     [[ "$sid" =~ ^[A-Za-z0-9._-]+$ && "$at" =~ ^[0-9]+$ ]] || return 0
-    [[ -z "${1:-}" || "$1" == "$sid" ]] || return 0
+    # Next from the session it brought you to. Leaving from somewhere else,
+    # or from a tab that names no session, the user had moved by hand: when
+    # is not known, so it is no visit. Back says nothing about where the user
+    # is now, so only a short one counts.
+    case "${1:-}" in
+        --back) max=$QUEUE_VISIT_BACK_MAX ;;
+        "$sid") ;;
+        *) return 0 ;;
+    esac
     now=$(date +%s)
-    (( now - at >= QUEUE_VISIT_MIN && now - at <= QUEUE_VISIT_MAX )) || return 0
-    lr=$(jq -r --arg s "$sid" 'first(.entries[]? | select(.session_id == $s) | .last_request) // empty' \
-            "$QUEUE_DIR/snapshot.json" 2>/dev/null) || lr=""
-    lr=${lr%.*}
-    [[ "$lr" =~ ^[0-9]+$ ]] && (( lr > at )) && sent=1
-    stats_append visits "$at $now $sid $sent"
+    (( now - at >= QUEUE_VISIT_MIN && now - at <= max )) || return 0
+    # Whether a request was sent is settled by a later read (stats_events).
+    stats_append visits "$at $now $sid ?"
     stats_visit_update
 }
 
@@ -11179,15 +11202,17 @@ stats_visit_close() {
 stats_visit_update() {
     local m
     m=$(tail -n "$QUEUE_STATS_WINDOW" "$QUEUE_STATS_DIR/visits" 2>/dev/null \
-        | awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ { print $2 - $1 }' | sort -n \
+        | awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $2 + 0 >= $1 + 0 { print $2 - $1 }' | sort -n \
         | awk -v min="$QUEUE_STATS_MIN" '{ v[NR] = $1 }
-              END { if (NR < min) exit; print v[int((NR + 1) / 2)], v[int((3 * NR + 3) / 4)] }') || m=""
+              END { if (NR < min) exit
+                    med = (NR % 2) ? v[(NR + 1) / 2] : int((v[NR / 2] + v[NR / 2 + 1]) / 2)
+                    print med, v[int((3 * NR + 3) / 4)] }') || m=""
     [[ -n "$m" ]] || return 0
     local med=${m% *} hi=${m#* }
     (( med >= 30 )) || med=30
     (( hi >= med )) || hi=$med
     printf '%s\n' "$med" > "$QUEUE_DIR/visit-seconds.$$" && mv -f "$QUEUE_DIR/visit-seconds.$$" "$QUEUE_DIR/visit-seconds"
-    printf '%s\n' "$hi" > "$QUEUE_STATS_DIR/visit-hi"
+    printf '%s\n' "$hi" > "$QUEUE_STATS_DIR/visit-hi.$$" && mv -f "$QUEUE_STATS_DIR/visit-hi.$$" "$QUEUE_STATS_DIR/visit-hi"
     return 0
 }
 
@@ -11202,12 +11227,12 @@ next_stats() {
         awk -v s="$since" '$2 + 0 >= s { print "v", $2 - $1, $4 }' "$QUEUE_STATS_DIR/visits" 2>/dev/null || true
         awk -v s="$since" '$1 + 0 >= s { print "k", $3 }' "$QUEUE_DIR/keep-warm.log" 2>/dev/null || true
     } | awk -v days="$days" -v visit="$(cat "$QUEUE_DIR/visit-seconds" 2>/dev/null || echo 180)" \
-            -v min="$QUEUE_STATS_MIN" -v nvis="$(wc -l < "$QUEUE_STATS_DIR/visits" 2>/dev/null || echo 0)" '
+            -v min="$QUEUE_STATS_MIN" -v nvis="$( { wc -l < "$QUEUE_STATS_DIR/visits"; } 2>/dev/null || echo 0)" '
         function tok(n) { return n >= 1000000 ? sprintf("%.1fM", n / 1000000) : n >= 1000 ? sprintf("%dk", n / 1000) : n }
         function dur(n) { return n >= 60 ? sprintf("%dm%02ds", n / 60, n % 60) : n "s" }
         $1 == "d" { d[$2]++; if ($2 == "recached") rt += $3 }
         $1 == "s" { sk++ }
-        $1 == "v" { nv++; if ($3 == 1) ns++ }
+        $1 == "v" { nv++; if ($3 == 1) ns++; if ($3 == "?") np++ }
         $1 == "k" { k[$2]++ }
         END {
             lost = d["recached"] + d["compacted"]
@@ -11216,7 +11241,9 @@ next_stats() {
             if (lost) printf " (%d gone cold, %s re-cached; %d compacted)", d["recached"], tok(rt), d["compacted"]
             printf ", %d let go.\n", d["let-go"]
             printf "Keep warm: %d sent, %d kept, %d not seen, %d not sent.\n", k["sent"], k["kept"], k["unseen"], k["failed"]
-            printf "Visits: %d, %d with a request sent. A visit counts %s", nv, ns, dur(visit)
+            printf "Visits: %d, %d with a request sent", nv, ns
+            if (np) printf " (%d not read yet)", np
+            printf ". A visit counts %s", dur(visit)
             if (nvis + 0 < min) printf " (the default until %d visits are measured)", min
             else printf " (the median of the last ones)"
             print "."
@@ -11247,6 +11274,7 @@ cmd_next() {
         esac
     done
     [[ "$yes" == 0 || "$mode" == keep-warm ]] || die "--yes goes with --keep-warm"
+    [[ "$days" == 7 || "$mode" == stats ]] || die "--days goes with --stats"
     # The box and the app name the session they are about with --here.
     if [[ -z "$target" && -n "$here" ]]; then target=$(jq -r '.session_id' <<<"$here"); fi
     case "$mode" in
@@ -11341,7 +11369,7 @@ next_clean() {
 next_go() {
     local refresh="$1" given="$2" snap="$QUEUE_DIR/snapshot.json" now visit visit_hi quiet passed urgent hold letgo
     local tree="" here doc pick origin surface="" tries=0 reads=0 dir keys wi k h w d pids
-    local kind hat ws wid where sid
+    local kind hat ws wid to where sid
     mkdir -p "$QUEUE_DIR" 2>/dev/null || die "cannot write $QUEUE_DIR"
     queue_inputs
     dir="$QUEUE_DIR/.go.$$"
@@ -11425,6 +11453,7 @@ next_go() {
         fi
         if [[ -z "$tree" ]]; then
             next_clean "$dir"
+            rm -f "$QUEUE_DIR/visit-open"
             echo "Next: $where"
             echo "This client cannot put a tab in front: go there by hand."
             return 0
@@ -11435,6 +11464,7 @@ next_go() {
         # afresh, once.
         if (( tries++ >= 1 )); then
             next_clean "$dir"
+            rm -f "$QUEUE_DIR/visit-open"
             echo "Next: $where"
             echo "cmux does not show that tab. Open its workspace with: hatter new $ws --focus"
             return 0
@@ -11486,7 +11516,7 @@ cmd_back() {
         die "cmux would not go back: the window it was in has closed"
     fi
     rm -f "$f"
-    stats_visit_close
+    stats_visit_close --back
     echo "Back where you were."
 }
 # The Termux widget lists the scripts under ~/.shortcuts as home-screen buttons.

@@ -54,6 +54,8 @@ out=$(ev '[E("a"; 2000; 500; "money")]' '[E("a"; 4000; 1050; "money")]' '[]')
 expect "a request before the deadline: met" "$(is "$out" "met:a:300000")"
 out=$(ev '[E("a"; 2000; 500; "money")]' '[E("a"; 2000; 500; "money")]' '[]')
 expect "no request: nothing yet" "$(is "$out" "")"
+out=$(ev '[E("a"; 2000; 500; "money")]' '[E("a"; 2003; 503; "money")]' '[]')
+expect "the same request read 3 seconds later (clock shift): not met" "$(is "$out" "")"
 out=$(ev '[E("a"; 1050; 500; "money")]' '[E("a"; null; 500; "money") | .state = "cold"]' '[E("a"; 1050; 500; "money")]')
 expect "lost to a cold cache: recached, with the tokens written again" "$(is "$out" "recached:a:250000")"
 out=$(ev '[E("a"; 1050; 500; "context")]' '[E("a"; null; 500; "context")]' '[E("a"; 1050; 500; "context")]')
@@ -63,12 +65,17 @@ expect "a lost line already counted is not counted again" "$(is "$out" "")"
 out=$(ev '[E("a"; 1050; 500; "money")]' '[]' '[E("a"; 1050; 500; "money")]' '[]' '[{"session_id":"a","at":600}]')
 expect "lost after being let go: let-go" "$(is "$out" "let-go:a:250000")"
 out=$(ev '[E("a"; 1050; 500; "context")]' '[E("a"; 3800; 500; "money")]' '[]')
-expect "idle compaction due, none came, no request: a skip" "$(is "$out" "skip:a:300000")"
+expect "idle compaction due 50 seconds ago: too soon to call a skip" "$(is "$out" "")"
+out=$(ev '[E("a"; 950; 500; "context")]' '[E("a"; 3800; 502; "money")]' '[]')
+expect "idle compaction due 2.5 minutes ago, none came, no request: a skip" "$(is "$out" "skip:a:300000")"
+out=$(ev '[E("a"; 950; 500; "context")]' '[E("a"; 3800; 502; "money")]' '[]' '[]' '[]' 1300)
+expect "  judged once: the next read does not count it again" "$(jq -nr --argjson letgo '[]' "$PS_JQ_LIB$QUEUE_JQ$E"'
+        queue_events({fetched: 1100, entries: [E("a"; 950; 500; "context")]}; [E("a"; 3800; 502; "money")]; []; 1300) | length' | grep -qx 0 && echo y || echo n)"
 out=$(jq -nr --argjson letgo '[]' "$PS_JQ_LIB$QUEUE_JQ$E"'
-        queue_events({fetched: 1000, entries: [E("a"; 1050; 500; "context")]}; [E("a"; 3800; 500; "money") | .status = "snoozed"]; []; 1100)[0]
+        queue_events({fetched: 1000, entries: [E("a"; 950; 500; "context")]}; [E("a"; 3800; 500; "money") | .status = "snoozed"]; []; 1100)[0]
         | "\(.status) \(.snoozed) \(.running)"')
 expect "  a skip says what was known: status, snoozed, running" "$(is "$out" "snoozed true true")"
-out=$(ev '[E("a"; 1050; 500; "context")]' '[E("a"; null; 500; "context") | .compacted = 1049]' '[]')
+out=$(ev '[E("a"; 950; 500; "context")]' '[E("a"; null; 500; "context") | .compacted = 1049]' '[]')
 expect "idle compaction that came: not a skip" "$(is "$out" "")"
 out=$(jq -nc --argjson letgo '[]' "$PS_JQ_LIB$QUEUE_JQ$E"'queue_events({}; [E("a"; 2000; 500; "money")]; []; 1100) | length')
 expect "first read: no events" "$(is "$out" 0)"
@@ -93,17 +100,29 @@ snapwith() {  # <last request>: the snapshot's s1 made its last request then
     jq -c --argjson lr "$1" '.entries[0].last_request = $lr' "$q/snapshot.json" > "$work/s" && mv "$work/s" "$q/snapshot.json"
 }
 rm -f "$st/visits"
-printf 's1 %s\n' "$((now - 100))" > "$q/visit-open"; snapwith "$((now - 50))"
+printf 's1 %s\n' "$((now - 100))" > "$q/visit-open"
 stats_visit_close s1
-expect "a visit closed by Next from it, with a request: recorded, sent" \
-    "$(is "$(awk '{print $2 - $1, $3, $4}' "$st/visits")" "100 s1 1")"
+expect "a visit closed by Next from it: recorded, sent not known yet" \
+    "$(is "$(awk '{print $2 - $1, $3, $4}' "$st/visits")" "100 s1 ?")"
 expect "  and closed" "$(is "$([[ -e "$q/visit-open" ]] && echo open || echo closed)" closed)"
-printf 's1 %s\n' "$((now - 100))" > "$q/visit-open"; snapwith "$((now - 500))"
-stats_visit_close
-expect "a visit closed by Back, no request: recorded, not sent" "$(is "$(tail -n 1 "$st/visits" | awk '{print $4}')" 0)"
+# A later read settles it: a request since it arrived, or not.
+settle() {  # <last request>: a read, QUEUE_VISIT_SETTLE after the visit ended
+    jq -c --argjson lr "$1" --argjson t "$((now + 20))" '.fetched = $t | .entries[0].last_request = $lr' \
+        "$q/snapshot.json" > "$work/s" && mv "$work/s" "$q/snapshot.json"
+    stats_events "$q/snapshot.json"
+}
+settle "$((now - 50))"
+expect "  a later read with a request since it arrived: sent" "$(is "$(awk '{print $4}' "$st/visits")" 1)"
+printf 's1 %s\n' "$((now - 100))" > "$q/visit-open"; stats_visit_close --back
+settle "$((now - 500))"
+expect "a short visit closed by Back, no request: recorded, not sent" "$(is "$(tail -n 1 "$st/visits" | awk '{print $4}')" 0)"
 n=$(wc -l < "$st/visits")
+printf 's1 %s\n' "$((now - 900))" > "$q/visit-open"; stats_visit_close --back
+expect "a long one closed by Back (the user may have moved by hand): dropped" "$(is "$(wc -l < "$st/visits")" "$n")"
 printf 's1 %s\n' "$((now - 100))" > "$q/visit-open"; stats_visit_close s9
 expect "left by hand for another session: dropped" "$(is "$(wc -l < "$st/visits")" "$n")"
+printf 's1 %s\n' "$((now - 100))" > "$q/visit-open"; stats_visit_close ""
+expect "left from a tab that names no session: dropped" "$(is "$(wc -l < "$st/visits")" "$n")"
 printf 's1 %s\n' "$now" > "$q/visit-open"; stats_visit_close s1
 expect "too short: dropped" "$(is "$(wc -l < "$st/visits")" "$n")"
 printf 's1 %s\n' "$((now - 4000))" > "$q/visit-open"; stats_visit_close s1
@@ -121,7 +140,7 @@ stats_visit_update
 expect "under 10 visits: no measured length" "$(is "$([[ -e "$q/visit-seconds" ]] && echo set || echo unset)" unset)"
 stats_append visits "$((now - 1000)) $((now - 1000 + 600)) s10 1"
 stats_visit_update
-expect "10 visits (60..600 s): the median" "$(is "$(cat "$q/visit-seconds")" 300)"
+expect "10 visits (60..600 s): the median, between the middle two" "$(is "$(cat "$q/visit-seconds")" 330)"
 expect "  the upper quartile" "$(is "$(cat "$st/visit-hi")" 480)"
 : > "$st/visits"
 for i in 1 2 3 4 5 6 7 8 9 10; do stats_append visits "$((now - 100)) $((now - 90)) s$i 0"; done
@@ -163,6 +182,11 @@ expect "--stats: deadlines" "$(has "$out" "Last 7 days: 2 deadlines met, 2 lost 
 expect "--stats: keep warm" "$(has "$out" "Keep warm: 1 sent, 1 kept, 0 not seen, 1 not sent.")"
 expect "--stats: visits, the default length" "$(has "$out" "Visits: 1, 1 with a request sent. A visit counts 3m00s (the default until 10 visits are measured).")"
 expect "--stats: skips" "$(has "$out" "Idle compactions due that did not come: 1")"
+rm -f "$st/visits"
+out=$( (cmd_next --stats) 2>&1)
+expect "--stats with no visits yet: no error" "$(is "$(grep -c 'No such file' <<<"$out")" 0)"
+out=$( (cmd_next --days 3) 2>&1)
+expect "--days without --stats is refused" "$(has "$out" "--days goes with --stats")"
 out=$( (cmd_next --stats --days 30) 2>&1)
 expect "--stats --days 30 takes in older lines" "$(has "$out" "3 lost (2 gone cold")"
 out=$( (cmd_next --stats --days x) 2>&1)
