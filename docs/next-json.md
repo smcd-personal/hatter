@@ -36,6 +36,7 @@ or when a value changes meaning. Adding a field does not change it.
 | `give_up` | When overloaded: every session to give up so the rest can be reached |
 | `lost` | Sessions whose deadline passed while they were waiting: one line each, kept 15 minutes |
 | `short` | Sessions on a 5 minute cache, shown with their time left but not queued (quiet mode, the default; `"prefs": {"short_cache_quiet": "off"}` queues them) |
+| `let_go` | Candidates let go with `hatter next --let-go`: not queued, not given up, never lost, until their next request (#389) |
 
 ## Entry
 
@@ -51,6 +52,8 @@ or when a value changes meaning. Adding a field does not change it.
 | `loss` | What the deadline takes: `context` (compacted) or `money` (the next prompt writes `recache_tokens` again) |
 | `ctx`, `recache_tokens`, `ttl` | Context in use, tokens re-cached if cold, and the cache lifetime (3600 or 300) |
 | `passed` | Left with Next in the last two days, answered since or not: it waits behind the sessions not visited since (round robin) |
+| `band` | The size band from [`state --json`](state-json.md#cache): `light`, `heavy`, `idle` or `limit`, or null |
+| `let_go` | Let go and not back yet. In `let_go` always true; on `current`, whether the session you are in is let go |
 | `held` | Left with Next within the hold (5 minutes, `prefs.next_pass_hold_minutes`): it has given up its deadline claim (#426) |
 | `why` | A few words on why it is where it is |
 
@@ -94,6 +97,11 @@ Value is `ctx` for context loss, weighed three times, and `recache_tokens`
 for money. A session with less than one visit left can never be reached and
 is always given up.
 
+**Let go.** `hatter next --let-go` marks a session as not worth keeping. The
+mark holds until the session makes a request after it was set, so answering
+it or keeping it warm brings it back. Until then it is in `let_go`, and no
+step, give-up or lost line is raised for it.
+
 **Lost.** A session in the queue whose deadline passes is lost: compacted
 after its last request, or with no request before its deadline. A request
 before the deadline saved it. A compaction after its last request is a loss
@@ -111,6 +119,9 @@ Under `~/.local/state/hatter/queue/` (`$XDG_STATE_HOME` when set):
 | `passed` | `hatter next` | `<session id> <epoch>` lines, one per session, the session it left and when; a line outlasts the session's requests, and lines over two days old are dropped |
 | `back` | `hatter next` | where it left from, `<window>\|<workspace>\|<pane>\|<surface>` as cmux ids; `hatter back` goes there and removes it |
 | `visit-seconds` | the visit measurement | one whole number of seconds, at least 30 |
+| `let-go` | `hatter next --let-go` | `<session id> <epoch>` lines: when each session was let go; lines over a week old are dropped |
+| `keep-warm-pending` | `hatter next --keep-warm` without a terminal | `<session id> <epoch>`: the first step, which `--yes` within 2 minutes confirms |
+| `keep-warm.log` | `hatter next --keep-warm` | `<epoch> <session id> <outcome>` lines, the last 500: `sent`, `kept` (its request was seen), `unseen` (none within 90 seconds) or `failed` (not sent) |
 
 **The urgent line** is 30 minutes. `"prefs": {"next_urgent_minutes": 45}` sets it, in whole minutes from 1 to 720; anything else is 30. It is where `heads-up` starts and where deadline order takes over from round robin and nearness.
 
