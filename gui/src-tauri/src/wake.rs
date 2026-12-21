@@ -25,6 +25,9 @@ use serde_json::Value;
 pub const DONE_FOR: i64 = 60;
 /// A `wake` this old with no `wake.done` is over, whatever happened to it.
 pub const STALE: i64 = 600;
+/// A record further ahead of the clock than this is from before the clock
+/// went back, and over.
+pub const AHEAD: i64 = 120;
 /// How long the done flashes last, and each half of one.
 pub const FLASH_FOR: Duration = Duration::from_millis(1500);
 pub const FLASH_HALF: Duration = Duration::from_millis(250);
@@ -124,11 +127,17 @@ pub fn read_tail(path: &Path) -> Option<String> {
 
 /// The last wake in the autosave directory's history. When the file has
 /// just moved to history.1.jsonl and the new one holds no wake yet, the old
-/// one is read.
+/// one is read; not when the new one is only longer than what is read, as
+/// the old one's last wake is older still.
 pub fn latest(autosave: &Path) -> Option<Wake> {
-    read_tail(&autosave.join("history.jsonl"))
-        .and_then(|t| last_wake(&t))
-        .or_else(|| read_tail(&autosave.join("history.1.jsonl")).and_then(|t| last_wake(&t)))
+    let now = autosave.join("history.jsonl");
+    if let Some(w) = read_tail(&now).and_then(|t| last_wake(&t)) {
+        return Some(w);
+    }
+    if std::fs::metadata(&now).is_ok_and(|m| m.len() > TAIL) {
+        return None;
+    }
+    read_tail(&autosave.join("history.1.jsonl")).and_then(|t| last_wake(&t))
 }
 
 /// What says the history changed: its size and modification time.
@@ -137,10 +146,14 @@ pub fn history_mark(autosave: &Path) -> Option<(u64, SystemTime)> {
     Some((m.len(), m.modified().ok()?))
 }
 
-/// What a wake looks like at `now`. A record from the future (the clock
-/// moved back) counts as just now.
+/// What a wake looks like at `now`. A record a little in the future counts
+/// as just now; one more than [`AHEAD`] ahead is over, so a clock that went
+/// back cannot keep the icon busy for longer than [`STALE`].
 pub fn look(w: Option<&Wake>, now: i64) -> Look {
     let Some(w) = w else { return Look::Plain };
+    if w.at - now > AHEAD {
+        return Look::Plain;
+    }
     let age = (now - w.at).max(0);
     match &w.outcome {
         None if age < STALE => Look::Recovering,
@@ -308,7 +321,9 @@ mod tests {
         let w = Wake { at: 1000, id: "a".into(), outcome: None, reason: String::new() };
         assert_eq!(look(None, 1000), Look::Plain);
         assert_eq!(look(Some(&w), 1000), Look::Recovering);
-        assert_eq!(look(Some(&w), 990), Look::Recovering, "a record from the future is now");
+        assert_eq!(look(Some(&w), 990), Look::Recovering, "a record a little ahead is now");
+        assert_eq!(look(Some(&w), 1000 - AHEAD), Look::Recovering);
+        assert_eq!(look(Some(&w), 1000 - AHEAD - 1), Look::Plain, "the clock went back");
         assert_eq!(look(Some(&w), 1000 + STALE - 1), Look::Recovering);
         assert_eq!(look(Some(&w), 1000 + STALE), Look::Plain);
     }
@@ -381,16 +396,21 @@ mod tests {
         assert_eq!(latest(&dir), None);
         assert_eq!(history_mark(&dir), None);
         std::fs::write(dir.join("history.1.jsonl"), rec("2026-12-20T22:00:00Z", "wake", "started") + "\n").unwrap();
-        // A long history: the wake is past the first TAIL bytes.
+        // Just moved: a short new file with no wake yet.
         let pad = rec("2026-12-20T22:00:01Z", "snapshot", "ok") + "\n";
-        let mut now = pad.repeat((TAIL as usize / pad.len()) + 10);
-        std::fs::write(dir.join("history.jsonl"), &now).unwrap();
+        std::fs::write(dir.join("history.jsonl"), pad.repeat(3)).unwrap();
         assert_eq!(latest(&dir).unwrap().outcome, None, "from history.1.jsonl");
+        // A long history: the done is near the end, past the first TAIL bytes.
+        let mut now = pad.repeat((TAIL as usize / pad.len()) + 10);
         now.push_str(&(rec("2026-12-20T22:01:00Z", "wake.done", "ready") + "\n"));
         now.push_str(&pad.repeat(3));
         std::fs::write(dir.join("history.jsonl"), &now).unwrap();
         assert_eq!(latest(&dir).unwrap().outcome.as_deref(), Some("ready"));
         assert_eq!(history_mark(&dir).unwrap().0, now.len() as u64);
+        // A long new file with no wake in what is read: the moved file's
+        // wake is older still, so none.
+        std::fs::write(dir.join("history.jsonl"), pad.repeat((TAIL as usize / pad.len()) + 10)).unwrap();
+        assert_eq!(latest(&dir), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
