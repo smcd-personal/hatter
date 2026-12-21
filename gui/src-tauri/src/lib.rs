@@ -22,6 +22,7 @@ pub mod actions;
 pub mod panels;
 pub mod settings;
 pub mod shot;
+pub mod wake;
 use settings::Settings;
 
 /// The `state --json` schema this app understands (docs/state-json.md).
@@ -335,6 +336,92 @@ fn watch_panels(app: AppHandle) {
             }
         }
         std::thread::sleep(panels::TICK);
+    }
+}
+
+/// The picture the menu bar icon shows (#432).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pic {
+    Plain,
+    Spin(usize),
+    Done { ok: bool, bright: bool },
+}
+
+/// Keep the menu bar icon in step with the watcher's wake records: yellow
+/// and spinning while it brings everything back, green (or red) for a
+/// minute after, plain otherwise. See wake.rs.
+fn watch_wake(app: AppHandle) {
+    let Ok(base) = Image::from_bytes(include_bytes!("../icons/tray.png")) else { return };
+    let (w, h) = (base.width(), base.height());
+    let frames = wake::Frames::new(base.rgba(), w, h);
+    // Where the history is: the panels directory's parent, the autosave
+    // directory. Asked again until hatter answers.
+    let autosave = loop {
+        let dir = locate().and_then(|(bin, path)| run_panels(&bin, &path, LOCAL_TIMEOUT)).ok().and_then(|doc| {
+            doc["dir"].as_str().and_then(|d| Path::new(d).parent().map(Path::to_path_buf))
+        });
+        if let Some(d) = dir {
+            break d;
+        }
+        std::thread::sleep(Duration::from_secs(30));
+    };
+    let mut mark = None;
+    let mut last: Option<wake::Wake> = None;
+    let mut shown = Pic::Plain;
+    let mut tip = String::from("hatter");
+    let mut flash: Option<(String, Instant)> = None;
+    let mut step = 0usize;
+    loop {
+        let m = wake::history_mark(&autosave);
+        if m != mark {
+            mark = m;
+            last = wake::latest(&autosave);
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let look = wake::look(last.as_ref(), now);
+        let (pic, pause) = match look {
+            wake::Look::Plain => (Pic::Plain, Duration::from_secs(1)),
+            wake::Look::Recovering => {
+                step = (step + 1) % wake::SPIN_STEPS;
+                (Pic::Spin(step), wake::SPIN_TICK)
+            }
+            wake::Look::Done { ok } => {
+                let id = last.as_ref().map_or("", |l| l.id.as_str());
+                if flash.as_ref().is_none_or(|(f, _)| f != id) {
+                    flash = Some((id.to_string(), Instant::now()));
+                }
+                let since = flash.as_ref().map_or(wake::FLASH_FOR, |(_, at)| at.elapsed());
+                let pause = if since < wake::FLASH_FOR { Duration::from_millis(50) } else { Duration::from_secs(1) };
+                (Pic::Done { ok, bright: wake::flash_bright(since) }, pause)
+            }
+        };
+        if let Some(tray) = app.tray_by_id("main") {
+            if pic != shown {
+                let rgba = match pic {
+                    Pic::Plain => None,
+                    Pic::Spin(i) => Some(&frames.spin[i]),
+                    Pic::Done { ok: true, bright: true } => Some(&frames.ok),
+                    Pic::Done { ok: true, bright: false } => Some(&frames.ok_dim),
+                    Pic::Done { ok: false, bright: true } => Some(&frames.bad),
+                    Pic::Done { ok: false, bright: false } => Some(&frames.bad_dim),
+                };
+                let r = match rgba {
+                    None => tray.set_icon_templated(Some(base.clone())),
+                    Some(px) => tray.set_icon(Some(Image::new_owned(px.clone(), w, h))),
+                };
+                if r.is_ok() {
+                    shown = pic;
+                }
+            }
+            let t = wake::tooltip(&look, last.as_ref());
+            if t != tip {
+                let _ = tray.set_tooltip(Some(&t));
+                tip = t;
+            }
+        }
+        std::thread::sleep(pause);
     }
 }
 
@@ -921,6 +1008,12 @@ pub fn run() {
                 tray = tray.icon(icon.clone());
             }
             tray.build(app)?;
+            // Only macOS draws the plain mark as a template, which the
+            // coloured ones stand in for.
+            if cfg!(target_os = "macos") {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || watch_wake(handle));
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
