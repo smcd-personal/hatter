@@ -274,6 +274,9 @@ armed() { # armed <what to send>: one real armed run
         perl -e 'alarm 20; exec @ARGV' /bin/bash "$root/bin/hatter" next --armed 2>&1
 }
 said() { cut -d' ' -f1,2 "$calls" 2>/dev/null | sort | uniq -c | awk '{print $2, $3, $1}' | tr '\n' ';'; }
+moves_plain() { sed -n 's/^plain focus-panel --panel //p' "$calls" | tr -d ' '; }
+# The stub says someone is there, whatever the machine the test runs on says.
+printf '#!/bin/sh\necho "  \\"HIDIdleTime\\" = 1000000000"\n' > "$stub/ioreg"; chmod +x "$stub/ioreg"
 mkdir -p "$work/tmp"
 
 fresh warm; reset
@@ -300,7 +303,7 @@ mv "$work/tree.keep" "$work/tree.rpc"
 fresh warm; reset; : > "$work/gone"
 out=$(armed 'go\n'); rm -f "$work/gone"
 expect "armed, cmux restarted since: plain calls make the move" \
-    "$(is "$(grep -c '^armed' "$calls")|$(sed -n 's/^plain focus-panel --panel //p' "$calls" | tr -d ' ')" "0|SF-ONE")"
+    "$(is "$(grep -c '^armed' "$calls")|$(moves_plain)" "0|SF-ONE")"
 
 # A stale snapshot: the read in between must not keep the calls waiting.
 fresh warm; reset
@@ -314,6 +317,21 @@ fresh warm; reset
 armed '' >/dev/null; armed 'stop\n' >/dev/null
 expect "armed, never told to go: asks cmux nothing" "$(is "$(cat "$calls")" "")"
 expect "armed, never told to go: records nothing" "$(is "$([[ -e "$q/back" || -e "$q/passed" ]] && echo written || echo none)" "none")"
+
+# cmux hangs up on a call left waiting: they are renewed, and the move made
+# after that still uses calls made ahead.
+fresh warm; reset
+out=$( { sleep 5; printf 'go\n'; } | STUB_DIR="$work" PATH="$stub:$PATH" TMPDIR="$work/tmp" HATTER_ARMED_RENEW=3 \
+    perl -e 'alarm 20; exec @ARGV' /bin/bash "$root/bin/hatter" next --armed 2>&1)
+expect "armed for longer than a renewal: still goes, by calls made ahead" \
+    "$(is "$(said)" "armed remote.tmux.pane_surfaces 1;armed surface.focus 1;armed system.tree 1;")"
+
+# Nobody at the machine: no calls are kept, and a move uses plain ones.
+printf '#!/bin/sh\necho "  \\"HIDIdleTime\\" = 900000000000"\n' > "$stub/ioreg"; chmod +x "$stub/ioreg"
+fresh warm; reset
+armed 'go\n' >/dev/null
+expect "armed with nobody there: plain calls make the move" "$(is "$(grep -c '^armed' "$calls")|$(moves_plain)" "0|SF-ONE")"
+printf '#!/bin/sh\necho "  \\"HIDIdleTime\\" = 1000000000"\n' > "$stub/ioreg"
 
 # While it waits it holds no lock: another hatter can write the config.
 mkfifo "$work/hold"

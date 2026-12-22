@@ -1741,7 +1741,8 @@ cmux_pane_map() {
 # Armed cmux calls (#396). A cmux CLI call takes about 140 ms, nearly all of
 # it spent connecting and authenticating; the answer itself takes a few. Given
 # "-" for its params, `cmux rpc` connects first and then waits for them on
-# stdin. So hatter next --armed starts the calls a move needs ahead of time,
+# stdin, for up to 30 seconds: then cmux hangs up. So hatter next --armed
+# starts the calls a move needs ahead of time, renews them (ARMED_RENEW),
 # and each then answers in a few ms. The CLI does its own authentication:
 # hatter never sees the socket password.
 #
@@ -1749,6 +1750,17 @@ cmux_pane_map() {
 # it: tree 4, map1 5, map2 6, focus 9. (3, 7 and 8 are used elsewhere.)
 ARMED_DIR=""      # its directory while armed, else empty: every call is a plain one
 ARMED_PIDS=()
+ARMED_RENEW=${HATTER_ARMED_RENEW:-20}   # seconds; at least 3, and under cmux's 30
+ARMED_AWAY=120                          # nobody at the machine for this long: none are kept
+
+# Seconds since the last key or mouse; 0 where the system does not say.
+user_idle() {
+    local n=""
+    if command -v ioreg >/dev/null 2>&1; then
+        n=$(ioreg -rd1 -c IOHIDSystem 2>/dev/null | awk '/"HIDIdleTime"/ { print int($NF / 1000000000); exit }')
+    fi
+    [[ "$n" =~ ^[0-9]+$ ]] && echo "$n" || echo 0
+}
 
 # armed_start: start the four. Fails, with nothing left running, without cmux.
 armed_start() {
@@ -11720,13 +11732,25 @@ next_go() {
 # hatter next --armed (#396): next, ready before it is asked for. It starts
 # the cmux calls the move needs, then waits for the word "go" on a line of
 # stdin and makes the move. Everything about the queue is read after the word.
-# Stdin ending, or any other word, ends it with nothing done. For a program
+# Stdin ending, or any other word, ends it with nothing done. The calls are
+# renewed before cmux hangs up on them; a word that comes meanwhile waits in
+# the pipe. While nobody is at the machine none are kept, and a move just after
+# is made with plain calls. For a program
 # that holds a key, such as the desktop app; one run makes one move.
 next_armed() {
-    local word=""
+    local word t
     trap 'exit 143' TERM INT HUP
-    armed_start || true
-    IFS= read -r word || true
+    while :; do
+        (( $(user_idle) >= ARMED_AWAY )) || armed_start || true
+        t=$SECONDS word=""
+        IFS= read -r -t "$ARMED_RENEW" word && break
+        word=""
+        # bash 3.2's read says the same for time running out and for the end
+        # of stdin; the clock tells them apart. An end taken for the first
+        # shows at once on the next round.
+        (( SECONDS - t >= ARMED_RENEW - 1 )) || break
+        armed_stop
+    done
     # In this shell, not a subshell: see armed_call. A run that dies in here
     # ends its calls from the EXIT trap.
     [[ "$word" != go ]] || next_go 0 ""

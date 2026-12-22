@@ -382,7 +382,8 @@ stay in force.
 
 Next is started before it is asked for: while a key is set for it, the app
 keeps one `hatter next --armed` waiting, which has already connected to cmux,
-and a press only tells it to go. The app starts another after each press,
+and a press only tells it to go. cmux hangs up after 30 seconds, so it
+connects afresh every 20 while someone is at the machine. The app starts another after each press,
 every 10 minutes, and when `hatter` is replaced; when none is waiting, a press
 runs a plain `hatter next`. The cmux CLI does its own authentication, so
 neither the app nor hatter ever holds cmux's socket password.
