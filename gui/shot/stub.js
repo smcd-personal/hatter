@@ -101,10 +101,15 @@
       d.queue = []; d.short = [];
     } else if (step === "stale") {
       Object.assign(d, { stale: true, queue: [], short: [], counts: null, age: 400 });
+    } else if (step === "last-visit") {
+      d.give_up = [Object.assign({}, d.queue[0], { left: 130, slack: -50, step: "now", under_visit: true,
+        why: "less than a visit left: only going now can save it" })];
+      d.queue = [d.queue[1]]; d.overload = true;
+      d.current = Object.assign({}, d.queue[0], { session_id: "00000000-0000-0000-0000-000000000009", tab: "changelog", left: 290, slack: null, step: "soon" });
     } else if (step === "overload") {
-      const e = Object.assign({}, d.queue[1], { left: 140, slack: -40, step: "now",
+      const e = Object.assign({}, d.queue[1], { left: 390, slack: 210, step: "soon", under_visit: false,
         why: "cannot be reached with the others in time; least to lose" });
-      Object.assign(d, { overload: true, give_up: [e], queue: [d.queue[0]],
+      Object.assign(d, { overload: true, give_up: [e], queue: [Object.assign({}, d.queue[0], { left: 400, slack: 220, step: "soon" })],
         lost: [Object.assign({}, d.short[0], { left: null, slack: null, step: "lost",
           why: "cache gone cold: the next prompt writes 142k again" })], short: [] });
     } else {

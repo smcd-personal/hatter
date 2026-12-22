@@ -428,6 +428,7 @@ pre.panel-out { flex-basis: 100%; margin: 0; padding: 8px 10px; border-radius: v
 .queue-head { border-bottom: 1px solid var(--line); }
 .queue-foot { border-top: 1px solid var(--line); }
 .queue-foot .button { flex: 1; }
+.queue-window .button[aria-disabled="true"] { opacity: 0.55; cursor: default; }
 .queue-head h1 { font-size: var(--fs-lg); }
 .queue-window main { flex: 1; overflow-y: auto; padding: var(--sp-2) var(--sp-3); }
 .queue-window main:focus { outline: none; }
@@ -444,9 +445,9 @@ pre.panel-out { flex-basis: 100%; margin: 0; padding: 8px 10px; border-radius: v
 .step-heads-up .q-step { color: var(--warn); background: var(--warn-bg); }
 .step-soon .q-step { color: #1c1300; background: var(--solid-amber); }
 .step-now .q-step { color: #fff; background: var(--solid-red); outline: 1px solid var(--solid-red); outline-offset: 1px; }
-.step-now .q-step { animation: q-pulse 1s steps(2, jump-none) 3; }
+.q-step.pulse { animation: q-pulse 1s steps(2, jump-none) 3; }
 @keyframes q-pulse { from { opacity: 1; } to { opacity: 0.35; } }
-@media (prefers-reduced-motion: reduce) { .step-now .q-step { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .q-step.pulse { animation: none; } }
 .button.small { height: 24px; padding: 0 9px; }
 .button.q-name { flex: 1; min-width: 0; padding: 0; border: 0; background: none; text-align: left; font-size: var(--fs-md); font-weight: 600;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

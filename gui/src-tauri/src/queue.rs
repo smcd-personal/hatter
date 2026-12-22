@@ -6,9 +6,9 @@
 //! hatter never stops the clock. A read costs one or two cmux calls, and
 //! `next --json` starts a read of the hats over ssh when its own copy is old.
 //! So the app reads when one of the queue's files changes (one `stat` each a
-//! second), otherwise every [`EVERY`] seconds, and never once that copy is
-//! old enough for a read to reach a server: keeping it fresh is the autosave
-//! timer's job, and `prefs.next_queue` may have turned that off.
+//! second), otherwise every [`EVERY`] seconds, always with `--no-refresh`:
+//! keeping the copy fresh is the autosave timer's job, and
+//! `prefs.next_queue` may have turned that off.
 //!
 //! The menu bar item is shared with the wake icon (wake.rs): that owns the
 //! picture and the tooltip, this owns the title and its spoken label.
@@ -22,7 +22,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, Rect, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, Position, Rect, WebviewUrl, WebviewWindowBuilder};
+
+#[cfg(target_os = "macos")]
+use tauri::LogicalPosition;
 
 use crate::traybar;
 
@@ -31,9 +34,8 @@ pub const SCHEMA: u64 = 1;
 /// Seconds between reads when nothing changed: where the user is moves with
 /// no file changing.
 pub const EVERY: i64 = 30;
-/// Past this age of hatter's copy a read would start another over ssh
-/// (QUEUE_REFRESH_AFTER is 50 in bin/hatter; this leaves room for the run).
-pub const COPY_OLD: i64 = 45;
+/// Seconds between looks at a locked screen: each one runs a program.
+pub const LOCKED_EVERY: i64 = 10;
 /// A read this old makes no claim, as docs/next-json.md has it.
 pub const STALE: i64 = 180;
 /// Slack in seconds at or under which a session is at "now" and at "soon"
@@ -188,38 +190,47 @@ fn loss(e: &Value) -> (String, String) {
     }
 }
 
+/// Whether hatter gave `e` up only because less than one visit is left: it
+/// is no longer queued, but going there now may still save it.
+fn last_visit(e: &Value) -> bool {
+    e["under_visit"] == true || e["slack"].as_i64().is_some_and(|s| s < 0)
+}
+
+/// The session to go to: one on its last visit, else the head of the queue.
+/// So a session at "GO" stays there until its deadline, though hatter moves
+/// it from `queue` to `give_up` on the way. One just left with Next (`held`)
+/// waits behind the queue, as it did while queued.
+pub fn head(doc: &Value) -> Option<&Value> {
+    if doc["stale"] != false {
+        return None;
+    }
+    let last = |held: bool| {
+        let all = doc["give_up"].as_array().into_iter().flatten();
+        all.filter(|e| last_visit(e) && (e["held"] == true) == held).min_by_key(|e| e["left"].as_i64())
+    };
+    last(false).or(doc["queue"].get(0)).or_else(|| last(true)).or(doc["give_up"].get(0))
+}
+
 /// The menu bar for a document already brought to now ([`at`]).
 pub fn bar(doc: &Value) -> Bar {
     let hidden = |label: &str| Bar { look: Look::Plain, text: String::new(), label: label.into() };
     if doc["stale"] != false {
         return hidden("hatter");
     }
-    if let Some(e) = doc["queue"].get(0) {
+    if let Some(e) = head(doc) {
         let (n, left) = (name(e), e["left"].as_i64().unwrap_or(0));
         let (short, words) = loss(e);
-        let (look, text) = match e["step"].as_str() {
-            Some("now") => (Look::RedBlock, format!("GO  {n}  {} · {short}", clock(left))),
+        // Each step differs in its words too, never only in its colour.
+        let (look, text, lead) = match e["step"].as_str() {
+            Some("now") => (Look::RedBlock, format!("GO  {n}  {} · {short}", clock(left)), "go now to"),
             Some("soon") => {
                 let mark = if e["loss"] == "context" { "▲ " } else { "" };
-                (Look::AmberBlock, format!("{n}  {} · {mark}{}", clock(left), tokens(e["ctx"].as_i64().unwrap_or(0))))
+                (Look::AmberBlock, format!("soon  {n}  {} · {mark}{}", clock(left), tokens(e["ctx"].as_i64().unwrap_or(0))), "soon:")
             }
-            Some("heads-up") => (Look::Amber, format!("{n} {}", clock(left))),
-            _ => (Look::Plain, format!("{n} {}", clock(left))),
-        };
-        let lead = match look {
-            Look::RedBlock => "go now to",
-            Look::AmberBlock => "soon:",
-            _ => "next:",
+            Some("heads-up") => (Look::Amber, format!("heads-up  {n} {}", clock(left)), "heads-up:"),
+            _ => (Look::Plain, format!("{n} {}", clock(left)), "next:"),
         };
         return Bar { look, text, label: format!("hatter, {lead} {n}, {} left, then {words}", spoken(left)) };
-    }
-    if let Some(e) = doc["give_up"].get(0) {
-        let (n, left) = (name(e), e["left"].as_i64().unwrap_or(0));
-        return Bar {
-            look: Look::Amber,
-            text: format!("too late? {n} {}", clock(left)),
-            label: format!("hatter, {n} has {} left, less than a visit takes", spoken(left)),
-        };
     }
     let count = |k: &str| doc["counts"][k].as_i64().unwrap_or(0);
     let (warm, working) = (count("warm"), count("working"));
@@ -256,9 +267,10 @@ impl Said {
         if doc["stale"] != false {
             return None;
         }
-        let list = doc["queue"].as_array()?;
+        let mut list = ["queue", "give_up"].iter().flat_map(|k| doc[*k].as_array().into_iter().flatten()).collect::<Vec<_>>();
+        list.retain(|e| e["session_id"].is_string());
         self.0.retain(|sid, _| list.iter().any(|e| e["session_id"] == sid.as_str() && rank(e["step"].as_str().unwrap_or("")) > 0));
-        let head = list.first()?;
+        let head = head(doc)?;
         let (sid, step) = (head["session_id"].as_str()?, head["step"].as_str()?);
         let r = rank(step);
         if r <= self.0.get(sid).copied().unwrap_or(0) {
@@ -275,16 +287,39 @@ pub fn pulse_dim(since: Duration) -> bool {
 }
 
 /// When each of the queue's files last changed.
-pub type Marks = [Option<SystemTime>; 3];
+pub type Marks = [Option<SystemTime>; 4];
 
-/// Whether to read now: hatter's copy is there and young enough that a read
-/// reaches no server, and a file changed or [`EVERY`] has gone by.
-pub fn due(marks: &Marks, last: Option<&(Marks, i64)>, now: i64) -> bool {
-    let Some(copy) = marks[0].and_then(epoch) else { return false };
-    if now - copy > COPY_OLD {
-        return false;
+/// When to read.
+#[derive(Default)]
+pub struct Pace {
+    last: Option<(Marks, i64)>,
+    /// When the screen was last found locked.
+    locked: Option<i64>,
+}
+
+impl Pace {
+    /// Whether to read now: a file changed or [`EVERY`] has gone by, hatter
+    /// has a copy not yet stale, and the screen is not locked. `locked` is
+    /// asked only when a read is otherwise due, and once found locked not
+    /// again for [`LOCKED_EVERY`].
+    pub fn due(&mut self, marks: &Marks, now: i64, locked: impl FnOnce() -> bool) -> bool {
+        let Some(copy) = marks[0].and_then(epoch) else { return false };
+        let new = self.last.as_ref().is_none_or(|(m, _)| m != marks);
+        let time = self.last.as_ref().is_none_or(|(_, t)| now - t >= EVERY || now < *t);
+        if !new && (!time || now - copy > STALE) {
+            return false;
+        }
+        if self.locked.is_some_and(|t| (0..LOCKED_EVERY).contains(&(now - t))) {
+            return false;
+        }
+        if locked() {
+            self.locked = Some(now);
+            return false;
+        }
+        self.locked = None;
+        self.last = Some((*marks, now));
+        true
     }
-    last.is_none_or(|(m, t)| m != marks || now - t >= EVERY || now < *t)
 }
 
 fn epoch(t: SystemTime) -> Option<i64> {
@@ -306,7 +341,7 @@ fn dir() -> Option<PathBuf> {
 }
 
 fn marks(dir: &Path) -> Marks {
-    ["snapshot.json", "passed", "let-go"].map(|f| std::fs::metadata(dir.join(f)).and_then(|m| m.modified()).ok())
+    ["snapshot.json", "passed", "let-go", "back"].map(|f| std::fs::metadata(dir.join(f)).and_then(|m| m.modified()).ok())
 }
 
 /// The last document read, and how many there have been.
@@ -333,8 +368,15 @@ pub fn queue(q: tauri::State<'_, Queue>) -> Value {
 /// Close the popover.
 #[tauri::command]
 pub fn queue_close(app: AppHandle) {
+    hide(&app);
+}
+
+/// Hide the popover, and tell its page: a question it had open must not be
+/// there, half answered, the next time.
+fn hide(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("queue") {
         let _ = w.hide();
+        let _ = app.emit_to("queue", "queue_hidden", ());
     }
 }
 
@@ -355,11 +397,10 @@ pub fn watch(app: &AppHandle) {
 
 fn read_loop(app: AppHandle) {
     let Some(dir) = dir() else { return };
-    let mut last: Option<(Marks, i64)> = None;
+    let mut pace = Pace::default();
     loop {
-        let (m, now) = (marks(&dir), clock_now());
-        if due(&m, last.as_ref(), now) && !crate::panels::screen_locked() {
-            let r = crate::locate().and_then(|(bin, path)| crate::run_doc(&bin, &path, &["next", "--json"], SCHEMA, TIMEOUT));
+        if pace.due(&marks(&dir), clock_now(), crate::panels::screen_locked) {
+            let r = crate::locate().and_then(|(bin, path)| crate::run_doc(&bin, &path, &["next", "--json", "--no-refresh"], SCHEMA, TIMEOUT));
             let q = app.state::<Queue>();
             match r {
                 Ok(doc) => {
@@ -369,7 +410,6 @@ fn read_loop(app: AppHandle) {
                 // The last document counts on, and goes stale by itself.
                 Err(e) => eprintln!("hatter queue: {e}"),
             }
-            last = Some((m, now));
         }
         std::thread::sleep(Duration::from_secs(1));
     }
@@ -429,12 +469,13 @@ fn steps(doc: &Value) -> String {
 }
 
 /// Say a step once, in one window: the popover when it is open, else the
-/// main window. With neither, the menu bar item's label carries it.
+/// main window. With neither, the menu bar item's label carries it. The
+/// event names its window: a page hears events meant for another one too.
 fn announce(app: &AppHandle, text: &str) {
     for label in ["queue", "main"] {
         if let Some(w) = app.get_webview_window(label) {
             if w.is_visible().unwrap_or(false) {
-                let _ = app.emit_to(label, "queue_step", text);
+                let _ = app.emit_to(label, "queue_step", json!({"to": label, "text": text}));
                 return;
             }
         }
@@ -444,17 +485,66 @@ fn announce(app: &AppHandle, text: &str) {
 const WIDTH: f64 = 400.0;
 const HEIGHT: f64 = 460.0;
 
-/// Where the popover goes, in physical pixels: centred under the icon, kept
-/// on the screen (`left` and `right` are its edges).
-pub fn place(icon_x: f64, icon_w: f64, width: f64, left: f64, right: f64, margin: f64) -> f64 {
-    let x = icon_x + icon_w / 2.0 - width / 2.0;
-    x.min(right - width - margin).max(left + margin)
+/// A rectangle from its top left corner.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Area {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+impl Area {
+    fn has(&self, x: f64, y: f64) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+}
+
+/// The icon and the screen to open on, all in points: the screen the mouse
+/// is on, since the click was there. macOS shows the icon on every screen's
+/// bar but has one place for it; on another screen the mouse stands for it.
+pub fn icon_on(icon: Option<Area>, mouse: (f64, f64), screens: &[Area]) -> Option<(Area, Area)> {
+    let on = |x: f64, y: f64| screens.iter().find(|s| s.has(x, y)).copied();
+    let of_icon = icon.and_then(|i| on(i.x + i.w / 2.0, i.y + i.h / 2.0));
+    let screen = on(mouse.0, mouse.1).or(of_icon).or(screens.first().copied())?;
+    let icon = match icon {
+        Some(i) if of_icon == Some(screen) => i,
+        _ => Area { x: mouse.0, y: screen.y, w: 0.0, h: icon.map_or(24.0, |i| i.h) },
+    };
+    Some((icon, screen))
+}
+
+/// The popover's top left corner: centred on the icon and kept on its
+/// screen, under a menu bar at the top or above a taskbar at the bottom.
+/// `unit` is how many of the areas' units make a point.
+pub fn place(icon: Area, screen: Area, unit: f64) -> (f64, f64) {
+    let (w, h, margin, gap) = (WIDTH * unit, HEIGHT * unit, 8.0 * unit, 4.0 * unit);
+    let x = (icon.x + icon.w / 2.0 - w / 2.0).min(screen.x + screen.w - w - margin).max(screen.x + margin);
+    let y = if icon.y < screen.y + screen.h / 2.0 { icon.y + icon.h + gap } else { icon.y - h - gap };
+    (x, y)
+}
+
+/// Where a click on the icon opens the popover. Main thread only.
+#[cfg(target_os = "macos")]
+fn spot(app: &AppHandle, _: Rect) -> Option<Position> {
+    let (x, y) = traybar::anchor(app).map(|(icon, screen)| place(icon, screen, 1.0))?;
+    Some(LogicalPosition::new(x, y).into())
+}
+
+/// Elsewhere every number is in pixels already.
+#[cfg(not(target_os = "macos"))]
+fn spot(app: &AppHandle, rect: Rect) -> Option<Position> {
+    let (at, size) = (rect.position.to_physical::<f64>(1.0), rect.size.to_physical::<f64>(1.0));
+    let m = app.monitor_from_point(at.x, at.y).ok().flatten().or_else(|| app.primary_monitor().ok().flatten())?;
+    let screen = Area { x: m.position().x as f64, y: m.position().y as f64, w: m.size().width as f64, h: m.size().height as f64 };
+    let (x, y) = place(Area { x: at.x, y: at.y, w: size.width, h: size.height }, screen, m.scale_factor());
+    Some(tauri::PhysicalPosition::new(x, y).into())
 }
 
 /// The popover lost the keyboard: it goes, as a menu would.
 pub fn blurred(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("queue") {
-        let _ = w.hide();
+    if app.get_webview_window("queue").is_some() {
+        hide(app);
         *app.state::<Queue>().hidden.lock().expect("queue lock") = Some(Instant::now());
     }
 }
@@ -467,10 +557,11 @@ pub fn toggle(app: &AppHandle, rect: Rect) {
     let just_hid = app.state::<Queue>().hidden.lock().expect("queue lock").take().is_some_and(|t| t.elapsed() < Duration::from_millis(400));
     if let Some(w) = app.get_webview_window("queue") {
         if just_hid || w.is_visible().unwrap_or(false) {
-            let _ = w.hide();
+            hide(app);
             return;
         }
     }
+    let spot = spot(app, rect);
     let app = app.clone();
     std::thread::spawn(move || {
         let w = match app.get_webview_window("queue") {
@@ -490,22 +581,8 @@ pub fn toggle(app: &AppHandle, rect: Rect) {
                 Err(e) => return eprintln!("hatter queue window: {e}"),
             },
         };
-        let icon = rect.position.to_physical::<f64>(1.0);
-        let size = rect.size.to_physical::<f64>(1.0);
-        let m = app.monitor_from_point(icon.x, icon.y).ok().flatten().or_else(|| app.primary_monitor().ok().flatten());
-        if let Some(m) = m {
-            let s = m.scale_factor();
-            let left = m.position().x as f64;
-            let right = left + m.size().width as f64;
-            let x = place(icon.x, size.width, WIDTH * s, left, right, 8.0 * s);
-            // Under a menu bar at the top; above a taskbar at the bottom.
-            let top = m.position().y as f64;
-            let y = if icon.y < top + m.size().height as f64 / 2.0 {
-                icon.y + size.height + 4.0 * s
-            } else {
-                icon.y - (HEIGHT + 4.0) * s
-            };
-            let _ = w.set_position(PhysicalPosition::new(x, y));
+        if let Some(p) = spot {
+            let _ = w.set_position(p);
         }
         let _ = w.show();
         let _ = w.set_focus();
@@ -581,13 +658,13 @@ mod tests {
     fn the_bar_at_each_step() {
         let b = |left, slack, step| bar(&doc(vec![e("guide", left, slack, step)]));
         assert_eq!((b(2580, 2400, "calm").look, b(2580, 2400, "calm").text), (Look::Plain, "guide 43m".into()));
-        assert_eq!((b(1500, 1320, "heads-up").look, b(1500, 1320, "heads-up").text), (Look::Amber, "guide 25m".into()));
-        assert_eq!((b(460, 280, "soon").look, b(460, 280, "soon").text), (Look::AmberBlock, "guide  7:40 · ▲ 231k".into()));
+        assert_eq!((b(1500, 1320, "heads-up").look, b(1500, 1320, "heads-up").text), (Look::Amber, "heads-up  guide 25m".into()));
+        assert_eq!((b(460, 280, "soon").look, b(460, 280, "soon").text), (Look::AmberBlock, "soon  guide  7:40 · ▲ 231k".into()));
         assert_eq!((b(250, 70, "now").look, b(250, 70, "now").text), (Look::RedBlock, "GO  guide  4:10 · loses context".into()));
         assert_eq!(b(250, 70, "now").label, "hatter, go now to guide, 4 minutes left, then it loses its context");
         let mut money = e("guide", 460, 280, "soon");
         money["loss"] = json!("money");
-        assert_eq!(bar(&doc(vec![money.clone()])).text, "guide  7:40 · 231k", "no mark when only money is lost");
+        assert_eq!(bar(&doc(vec![money.clone()])).text, "soon  guide  7:40 · 231k", "no mark when only money is lost");
         money["step"] = json!("now");
         assert_eq!(bar(&doc(vec![money])).text, "GO  guide  7:40 · re-caches 231k");
     }
@@ -600,8 +677,65 @@ mod tests {
         assert_eq!(bar(&d).text, "all warm · 2 working");
         d["counts"] = json!({"working": 0, "warm": 0, "cold": 4});
         assert_eq!(bar(&d).text, "", "all cold is not all warm");
-        d["give_up"] = json!([e("guide", 130, -50, "now")]);
-        assert_eq!(bar(&d).text, "too late? guide 2:10", "one that cannot be reached is not all warm");
+    }
+
+    #[test]
+    fn every_step_differs_in_words() {
+        for f in [|b: &Bar| b.text.clone(), |b: &Bar| b.label.clone()] {
+            let mut seen: Vec<String> =
+                ["calm", "heads-up", "soon", "now"].iter().map(|s| f(&bar(&doc(vec![e("guide", 1500, 1300, s)])))).collect();
+            seen.sort();
+            seen.dedup();
+            assert_eq!(seen.len(), 4, "{seen:?}");
+        }
+    }
+
+    fn under(sid: &str, left: i64) -> Value {
+        let mut x = e(sid, left, left - 180, "now");
+        x["under_visit"] = json!(true);
+        x
+    }
+
+    #[test]
+    fn go_counts_on_through_the_last_visit() {
+        let queued = bar(&doc(vec![e("guide", 181, 1, "now")]));
+        let mut d = doc(vec![]);
+        d["give_up"] = json!([under("guide", 179)]);
+        let after = bar(&d);
+        assert_eq!((queued.look, queued.text.as_str()), (Look::RedBlock, "GO  guide  3:01 · loses context"));
+        assert_eq!((after.look, after.text.as_str()), (Look::RedBlock, "GO  guide  2:59 · loses context"));
+        assert!(after.label.starts_with("hatter, go now to guide"));
+        // With others queued behind it too, whatever their step.
+        d["queue"] = json!([e("notes", 300, 120, "now")]);
+        d["give_up"] = json!([under("guide", 150)]);
+        assert_eq!(bar(&at(&d, 1100)).text, "GO  guide  0:50 · loses context");
+        assert_eq!(bar(&at(&d, 1150)).text, "GO  notes  2:30 · loses context", "past its deadline the next one shows");
+    }
+
+    #[test]
+    fn one_given_up_for_the_others_or_just_left_does_not_go_first() {
+        let mut d = doc(vec![e("notes", 400, 220, "soon")]);
+        d["give_up"] = json!([e("cheap", 390, 210, "soon")]);
+        assert_eq!(head(&d).unwrap()["session_id"], "notes");
+        let mut left = under("just left", 100);
+        left["held"] = json!(true);
+        d["give_up"] = json!([left]);
+        assert_eq!(head(&d).unwrap()["session_id"], "notes");
+        d["queue"] = json!([]);
+        assert_eq!(head(&d).unwrap()["session_id"], "just left", "nothing else to go to");
+        d["stale"] = json!(true);
+        assert_eq!(head(&d), None);
+    }
+
+    #[test]
+    fn moving_to_the_last_visit_is_not_said_again() {
+        let mut s = Said::default();
+        assert_eq!(s.rise(&doc(vec![e("a", 200, 20, "now")])).as_deref(), Some("now"));
+        let mut d = doc(vec![]);
+        d["give_up"] = json!([under("a", 170)]);
+        assert_eq!(s.rise(&d), None);
+        d["give_up"] = json!([under("b", 170)]);
+        assert_eq!(s.rise(&d).as_deref(), Some("now"), "one first seen there is said");
     }
 
     #[test]
@@ -640,15 +774,36 @@ mod tests {
     }
 
     #[test]
-    fn reads_on_a_change_or_in_time_but_never_past_an_old_copy() {
+    fn reads_on_a_change_or_in_time() {
         let t = |s: u64| Some(SystemTime::UNIX_EPOCH + Duration::from_secs(s));
-        let m: Marks = [t(1000), None, None];
-        assert!(due(&m, None, 1001), "the first read");
-        assert!(!due(&m, Some(&(m, 1001)), 1010), "nothing changed");
-        assert!(due(&m, Some(&(m, 1001)), 1031), "in time");
-        assert!(due(&[t(1000), t(1005), None], Some(&(m, 1001)), 1006), "a session was passed over");
-        assert!(!due(&m, None, 1046), "a read now would reach the hats over ssh");
-        assert!(!due(&[None; 3], None, 1000), "no copy yet: hatter would make one");
+        let m: Marks = [t(1000), None, None, t(900)];
+        let mut p = Pace::default();
+        assert!(!p.due(&[None; 4], 1000, || false), "no copy yet");
+        assert!(p.due(&m, 1001, || false), "the first read");
+        assert!(!p.due(&m, 1010, || panic!("not asked when nothing is due")), "nothing changed");
+        assert!(p.due(&m, 1031, || false), "in time");
+        // A let-go or a move changes no snapshot: read it, however old the copy.
+        assert!(p.due(&[t(1000), None, t(1100), t(900)], 1100, || false), "let go");
+        assert!(p.due(&[t(1000), t(1110), t(1100), t(1110)], 1110, || false), "Next");
+        let back = [t(1000), t(1110), t(1100), None];
+        assert!(p.due(&back, 1120, || false), "Back removes its record");
+        assert!(!p.due(&back, 1000 + STALE + 1, || false), "a stale copy is not read again and again");
+    }
+
+    #[test]
+    fn a_locked_screen_is_not_asked_about_every_second() {
+        let m: Marks = [Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1000)), None, None, None];
+        let (mut p, asked) = (Pace::default(), std::cell::Cell::new(0));
+        for now in 1000..1060 {
+            assert!(!p.due(&m, now, || { asked.set(asked.get() + 1); true }));
+        }
+        assert_eq!(asked.get(), 60 / LOCKED_EVERY);
+        assert!(p.due(&m, 1060, || false), "unlocked: read soon after");
+    }
+
+    #[test]
+    fn the_countdown_never_writes_the_shared_tooltip() {
+        assert!(!include_str!("traybar.rs").contains("set_tooltip"), "wake.rs and the keys own it, on every system");
     }
 
     #[test]
@@ -657,10 +812,29 @@ mod tests {
         assert_eq!([tokens(900), tokens(142_000), tokens(999_600), tokens(1_240_000)], ["900", "142k", "1M", "1.2M"]);
     }
 
+    const A: Area = Area { x: 0.0, y: 0.0, w: 1440.0, h: 900.0 };
+    const B: Area = Area { x: 1440.0, y: -100.0, w: 1920.0, h: 1080.0 };
+    fn icon(x: f64, y: f64) -> Area {
+        Area { x, y, w: 40.0, h: 24.0 }
+    }
+
     #[test]
     fn the_popover_stays_on_the_screen() {
-        assert_eq!(place(500.0, 40.0, 400.0, 0.0, 1440.0, 8.0), 320.0);
-        assert_eq!(place(1400.0, 40.0, 400.0, 0.0, 1440.0, 8.0), 1032.0);
-        assert_eq!(place(-1430.0, 40.0, 400.0, -1440.0, 0.0, 8.0), -1432.0, "a screen to the left");
+        assert_eq!(place(icon(500.0, 0.0), A, 1.0), (320.0, 28.0));
+        assert_eq!(place(icon(1400.0, 0.0), A, 1.0), (1032.0, 28.0), "the right edge");
+        assert_eq!(place(icon(1450.0, -100.0), B, 1.0), (1448.0, -72.0), "the second screen's left edge");
+        assert_eq!(place(icon(500.0, 870.0), A, 1.0), (320.0, 406.0), "above a taskbar");
+        let px = Area { x: 0.0, y: 0.0, w: 2880.0, h: 1800.0 };
+        assert_eq!(place(Area { x: 1000.0, y: 0.0, w: 80.0, h: 48.0 }, px, 2.0), (640.0, 56.0), "in pixels at twice the scale");
+    }
+
+    #[test]
+    fn it_opens_on_the_screen_that_was_clicked() {
+        let i = icon(1200.0, 0.0);
+        assert_eq!(icon_on(Some(i), (1210.0, 5.0), &[A, B]), Some((i, A)));
+        let (at, on) = icon_on(Some(i), (2000.0, -95.0), &[A, B]).unwrap();
+        assert_eq!((at.x, at.y, on), (2000.0, -100.0, B), "the icon's one place is on the other screen");
+        assert_eq!(icon_on(Some(i), (-50.0, 5.0), &[A, B]), Some((i, A)), "the mouse on no screen");
+        assert_eq!(icon_on(None, (5.0, 5.0), &[]), None);
     }
 }

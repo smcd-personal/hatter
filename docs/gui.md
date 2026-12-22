@@ -156,11 +156,11 @@ steps:
 | Step | Menu bar |
 |---|---|
 | calm | name and minutes, plain |
-| heads-up | the same in amber |
-| soon | an amber block with the size too, and ▲ when the loss is context |
+| heads-up | "heads-up", name and minutes, in amber |
+| soon | "soon", name and time on an amber block, with the size too, and ▲ when the loss is context |
 | now | "GO", name, time and what is lost, on a red block: three pulses, then solid |
 | nothing due | "all warm", and how many sessions are working |
-| only sessions that cannot be reached in time | "too late?" and the first of them, in amber |
+| less than one visit left | still "GO", to its deadline: hatter no longer queues it (`under_visit` in [next-json.md](next-json.md)), but going there now may still save it. Next passes it by, so go by its name in the popover |
 | no warm session, or a stale queue | the icon alone |
 
 With Reduce motion on, "now" is a solid red block with an outline and never
@@ -170,12 +170,13 @@ of each session.
 
 The icon itself and its tooltip stay with [the wake](#the-menu-bar-icon-after-a-wake)
 and the keys; the countdown is the text beside it, so both can show at once.
-Outside macOS there is no text beside a tray icon, so the tooltip carries it.
+Linux shows the text plain where the desktop has room for it; Windows has none
+beside a tray icon, and there the popover alone shows the queue.
 
 **The popover.** ![The popover: the queue, with Next, Back, Let go and Keep warm](gui-queue.png)
 A click on the icon opens the queue under it: each session's step, place, time
 left, size, what happens at its deadline and why it is where it is, then those
-it is too late for, those lost, those on a 5 minute cache and those let go.
+there is not enough time for too, those lost, those on a 5 minute cache and those let go.
 A session's name goes to it. **Next** and **Back** are `hatter next` and
 `hatter back`. **Let go** takes a session out of the queue until its next
 request. **Keep warm…** first runs hatter without sending anything and shows
@@ -183,17 +184,19 @@ what it costs; only **Send it** types the prompt into the session, and hatter
 itself refuses a send that no such first run came before. It is not offered
 for a session with a question open or at its size limit. Every button is
 reachable with Tab, Escape closes the question and then the popover, and
-clicking elsewhere closes it too.
+clicking elsewhere closes it too. Closing it drops an open Keep warm
+question. It stays open when Next or Back could not put a tab in front, since
+hatter then says what to do instead.
 
 **How often it reads.** The countdown is the app's own, second by second.
 The queue is read again when one of hatter's queue files changes (the
 autosave timer's read each minute, a move with Next, a let-go), and every 30
 seconds otherwise, since moving to another tab changes the order. A read
-costs one or two cmux calls. The app never reads when hatter's copy is over
-45 seconds old: that read would make hatter ask every hat over ssh, which is
-the timer's job and off with `"prefs": {"next_queue": "off"}`. Past 3
-minutes the queue is stale and nothing is shown. Nothing is read while the
-screen is locked.
+costs one or two cmux calls. The app always reads with `--no-refresh`, which
+goes by hatter's copy and never asks a hat over ssh: that is the timer's
+job, and off with `"prefs": {"next_queue": "off"}`. Past 3 minutes the queue
+is stale and nothing is shown, nor read again until a file changes. Nothing
+is read while the screen is locked.
 
 ### The menu bar icon after a wake
 
@@ -487,7 +490,7 @@ what to show (`?open=all`, `?filters=needs`, `?view=creds`, `?view=health`,
 `?panel=<id>` for an open event's panel,
 `?layout=list`, `?hat=dev`, `?sort=ctx` for the list, `?dialog=settings`, `?more=auth%20refactor&choose=Snooze…` for the ⋯ of
 the thing named and one of its choices, `?warmth=all` for every size band, `?step=now` (or another step,
-`empty`, `stale` or `overload`) for the queue, `?mac=1`). An action's command is
+`empty`, `stale`, `overload` or `last-visit`) for the queue, `?mac=1`). An action's command is
 drawn from the Actions table below, as the app would show it. The clock stands at the fixtures' time, the
 toolbar leaves no room for the macOS window buttons unless asked, and a
 command the stub can't answer puts a red banner across the shot. CI runs it on macOS and keeps the shots as the

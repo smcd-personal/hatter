@@ -2,7 +2,8 @@
 //! is plain text, so on macOS the status item's button gets an attributed
 //! title instead: coloured text, or a rounded block drawn as a picture in the
 //! text. The icon and the tooltip belong to wake.rs and are never touched
-//! here. Elsewhere there is no title to draw on: the tooltip says it.
+//! here, on any system. Elsewhere the title is plain text where the system
+//! has one (Linux), and Windows has none: there the popover shows the queue.
 //!
 //! `HATTER_GUI_TRAY_SHOT=<directory>` writes a PNG of every step and quits,
 //! with nothing on screen: `tools/gui-live-shot` uses it. See docs/gui.md.
@@ -22,7 +23,7 @@ pub enum Phase {
 
 #[cfg(not(target_os = "macos"))]
 pub fn show(app: &AppHandle, bar: &Bar, _: Phase) -> bool {
-    app.tray_by_id("main").is_some_and(|t| t.set_tooltip(Some(&bar.label)).is_ok())
+    app.tray_by_id("main").is_some_and(|t| t.set_title(Some(&bar.text)).is_ok())
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -31,12 +32,12 @@ pub fn reduce_motion() -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub use mac::{reduce_motion, show, shots};
+pub use mac::{anchor, reduce_motion, show, shots};
 
 #[cfg(target_os = "macos")]
 mod mac {
     use super::*;
-    use crate::queue::Look;
+    use crate::queue::{icon_on, Area, Look};
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, Bool};
     use objc2::{AnyThread, MainThreadMarker, MainThreadOnly};
@@ -69,6 +70,28 @@ mod mac {
             true
         })
         .unwrap_or(false)
+    }
+
+    /// The icon and the screen it was clicked on, in points from the top left
+    /// of the first screen. AppKit's own numbers: tray-icon gives pixels at
+    /// one screen's scale, which name no one place when screens differ.
+    pub fn anchor(app: &AppHandle) -> Option<(Area, Area)> {
+        let icon = app
+            .tray_by_id("main")?
+            .with_inner_tray_icon(|t| {
+                let mtm = MainThreadMarker::new()?;
+                Some(t.ns_status_item()?.button(mtm)?.window()?.frame())
+            })
+            .ok()
+            .flatten();
+        let mtm = MainThreadMarker::new()?;
+        let screens = NSScreen::screens(mtm);
+        let top = screens.iter().next()?.frame().size.height;
+        // AppKit counts up from the bottom of the first screen.
+        let area = |r: NSRect| Area { x: r.origin.x, y: top - r.origin.y - r.size.height, w: r.size.width, h: r.size.height };
+        let all: Vec<Area> = screens.iter().map(|s| area(s.frame())).collect();
+        let m = NSEvent::mouseLocation();
+        icon_on(icon.map(area), (m.x, top - m.y), &all)
     }
 
     fn rgb(hex: u32) -> Retained<NSColor> {
@@ -206,7 +229,8 @@ mod mac {
             ("now-pulse", now.clone(), Phase::Dim),
             ("now-reduced-motion", now, Phase::Outlined),
             ("nothing-due", bar(&json!({"stale": false, "queue": [], "counts": {"warm": 3, "working": 2}})), Phase::Solid),
-            ("too-late", bar(&json!({"stale": false, "queue": [], "give_up": [{"tab": "guide", "left": 130}]})), Phase::Solid),
+            ("last-visit", bar(&json!({"stale": false, "queue": [], "give_up": [{"tab": "guide", "left": 130, "slack": -50, "step": "now",
+                "under_visit": true, "loss": "context"}]})), Phase::Solid),
             ("stale", bar(&json!({"stale": true})), Phase::Solid),
         ]
     }

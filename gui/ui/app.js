@@ -841,7 +841,7 @@ if (T.event) {
   T.event.listen("settings", e => applySettings(e.payload));
   T.event.listen("refresh", () => refreshView());
   T.event.listen("queue", e => takeQueue(e.payload));
-  T.event.listen("queue_step", e => { document.getElementById("queue-live").textContent = e.payload; });
+  T.event.listen("queue_step", e => { if (e.payload.to === "main") document.getElementById("queue-live").textContent = e.payload.text; });
 }
 
 // Drawn again only when another session is next up: the app sends the

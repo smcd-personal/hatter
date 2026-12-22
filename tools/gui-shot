@@ -53,6 +53,7 @@ SHOTS = {
     "queue-empty": ("queue.html", "step=empty", 400, 460),
     "queue-stale": ("queue.html", "step=stale", 400, 460),
     "queue-overload": ("queue.html", "step=overload", 400, 460),
+    "queue-last-visit": ("queue.html", "step=last-visit", 400, 460),
     "queue-keep-warm": ("queue.html", "step=calm&keep=1", 400, 460),
 }
 
