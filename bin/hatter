@@ -9773,10 +9773,15 @@ def ps_rows($c; $now; $idle; $busy):
      | .sord = (if $w != null then $w.order else 1e9 end)
      | (if .last != null then $now - .last else null end) as $idle_s
      # Nothing clears approval or question when the human answers: the flag
-     # stands only until the transcript moves past when it was set (#434).
-     # A flag with no time (a hat not provisioned since) always stands.
-     | (if (.wait == "approval" or .wait == "question") and .wat != null and .last != null
-           and .last > .wat + PS_FLAG_JITTER then "" else .wait end) as $wait
+     # stands only until the agent moves past it (#434): a tool call opened
+     # after it, or with none open, any line after it. Not any line while a
+     # call is open: the result of a parallel call, or a background task notice,
+     # can come while the dialog is still up. A flag with no time (a hat not
+     # provisioned since) always stands.
+     | (if (.wait == "approval" or .wait == "question") and .wat != null
+           and ((.pend > 0 and .pend > .wat + PS_FLAG_JITTER)
+                or (.pend == 0 and .last != null and .last > .wat + PS_FLAG_JITTER))
+        then "" else .wait end) as $wait
      | (.pend > 0 and (.start == null or .pend >= .start)) as $open
      | .status = (
          if .st == "asleep" then "asleep"
@@ -20937,8 +20942,8 @@ mid-turn on a dialog (a permission prompt, or a question asked with a
 dialog) come first, since they get nothing done until you answer; then
 sessions not yet left with Next, then nearer ones (same workspace, then
 group, then hat), as long as each session keeps over 30 minutes, or no less
-than in deadline order. So sessions short on time keep their place, and the
-blocked ones go ahead of the rest. The step (calm,
+than in deadline order. So a session short on time keeps its deadline
+place, and a blocked one goes ahead of the others. The step (calm,
 heads-up, soon, now) comes from that slack. When not every deadline can be
 met, it names the sessions to give up so the rest can be reached.
 

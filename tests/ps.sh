@@ -334,6 +334,12 @@ asst "$t" $((NOW - 600)) claude-opus-5-5 1 1 tu8a
 user "$t" $((NOW - 200)) "" '{"message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu8a"}]}}'
 asst "$t" $((NOW - 100)) claude-opus-5-5 1 1 tu8b
 pane @18 s8; pane @21 s8
+t="$proj/s11.jsonl"         # a dialog still up when a parallel call's result comes
+user "$t" $((NOW - 700)) "two things"
+asst "$t" $((NOW - 600)) claude-opus-5-5 1 1 tu11a
+asst "$t" $((NOW - 600)) claude-opus-5-5 1 1 tu11b
+user "$t" $((NOW - 100)) "" '{"message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu11b"}]}}'
+pane @22 s11
 t="$proj/s9.jsonl"          # the turn ended on a question
 user "$t" $((NOW - 400)) "which one"
 asst "$t" $((NOW - 300)) claude-opus-5-5 1 1
@@ -349,6 +355,7 @@ if [ "\$1" = -u ]; then shift; fi
 printf 'dev-a\t6\t@18\tstale\t9.1\t102\t/srv/a\tclaude\tapproval\t\t\t%s\n' $((NOW - 598))
 printf 'dev-a\t7\t@21\tnotime\t9.1\t102\t/srv/a\tclaude\tapproval\t\t\t\n'
 printf 'dev-a\t8\t@19\tasked\t9.1\t102\t/srv/a\tclaude\tquestion\t\t\t%s\n' $((NOW - 299))
+printf 'dev-a\t10\t@22\tparallel\t9.1\t102\t/srv/a\tclaude\tapproval\t\t\t%s\n' $((NOW - 598))
 printf 'dev-a\t9\t@20\tdialog\t9.1\t102\t/srv/a\tclaude\tquestion\t\t\t%s\n' $((NOW - 299))
 EOF
 out=$(ps_ dev --json) || fail "ps --json, flags: $out"
@@ -360,5 +367,7 @@ want asked status question
 want asked blocked false
 want dialog status question
 want dialog blocked true
+want parallel status approval   # a later line, but the dialog's call still open
+want parallel blocked true
 
 echo "ok: ps"
