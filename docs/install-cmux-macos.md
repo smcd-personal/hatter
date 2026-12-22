@@ -158,6 +158,11 @@ to push to, the timer also pushes a backup by itself when the config has
 changed a lot or sat unpushed for a week; `hatter help autosave` has the
 rules.
 
+With autosave on, a workspace whose Claude session is about to lose its prompt
+cache turns amber, then red, in the sidebar (`hatter help autosave`):
+
+![A sidebar row at calm, soon and now](cmux-rows.png)
+
 ## 7. Optional: Claude and Codex logins
 
 If you run Claude Code or Codex on your servers, hatter can push a login from
