@@ -94,6 +94,9 @@ RUN
     # A blocked agent does ring.
     hook '{"hook_event_name":"Notification","notification_type":"permission_prompt","message":"needs Bash"}'; settle
     [[ "$(waiting)" == approval ]] || fail "permission_prompt: @hatter-waiting is '$(waiting)'"
+    # When it was set, for ps to tell a flag that outlived its dialog (#434).
+    at=$(tmux -L "$k" show-options -wqv -t "$pane" @hatter-waiting-at)
+    [[ "$at" =~ ^[0-9]+$ ]] && (( at >= $(date +%s) - 60 )) || fail "permission_prompt: @hatter-waiting-at is '$at', want now"
     [[ "$(osc_count)" == 1 ]] || fail "permission_prompt: $(osc_count) OSC 9 notifications, want 1"
     [[ "$(last_osc)" == "Needs approval in my tab" ]] || fail "permission_prompt: text is '$(last_osc)'"
 

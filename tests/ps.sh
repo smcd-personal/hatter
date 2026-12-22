@@ -159,9 +159,9 @@ want main tab "* main"      # pinned
 want sh model -
 want main cwd /srv/a        # in --json, though not in the table
 # The keys, in the order ps --json has always printed them (#210 rebuilt it),
-# then cache (#383) at the end.
+# then cache (#383), then blocked (#434) at the end.
 keys=$(jq -r '.[0] | keys_unsorted | join(" ")' <<<"$out")
-[ "$keys" = "hat status group workspace tab model ctx idle age cwd last_prompt session_id window_id cache" ] \
+[ "$keys" = "hat status group workspace tab model ctx idle age cwd last_prompt session_id window_id cache blocked" ] \
     || fail "--json keys: $keys"
 
 # --- a hat whose server is not reached: a warning, and nothing listed ---------
@@ -320,5 +320,45 @@ reads=$(wc -l < "$work/jq-closed" | tr -d ' ')
 [ "$reads" -le 2 ] || fail "a long history: jq read $reads closed records, want at most 2 (s7 and bad)"
 rm -f "$work/remote/jq" "$panes/closed/bad.json"
 for n in $(seq 1 200); do rm -f "$panes/closed/old$n.json"; done
+
+# --- a flag that outlived its dialog, and blocked (#434) ----------------------
+# hat-attn records when it set @hatter-waiting (the 12th field). Once the
+# transcript moves past that time, approval or question no longer stands; with
+# no time (a hat not provisioned since) the flag stands as before. Blocked is
+# a dialog with a tool call open; a turn that ended by asking is not.
+want fix blocked true       # approval, its tool call open, no flag time
+want recent blocked false
+t="$proj/s8.jsonl"          # approved 10 minutes ago, still working since
+user "$t" $((NOW - 700)) "ship it"
+asst "$t" $((NOW - 600)) claude-opus-5-5 1 1 tu8a
+user "$t" $((NOW - 200)) "" '{"message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu8a"}]}}'
+asst "$t" $((NOW - 100)) claude-opus-5-5 1 1 tu8b
+pane @18 s8; pane @21 s8
+t="$proj/s9.jsonl"          # the turn ended on a question
+user "$t" $((NOW - 400)) "which one"
+asst "$t" $((NOW - 300)) claude-opus-5-5 1 1
+pane @19 s9
+t="$proj/s10.jsonl"         # AskUserQuestion: its tool call open
+user "$t" $((NOW - 400)) "plan it"
+asst "$t" $((NOW - 300)) claude-opus-5-5 1 1 tu10
+pane @20 s10
+cat > "$work/remote/tmux" <<EOF
+#!/usr/bin/env bash
+if [ "\$1" = -u ]; then shift; fi
+[ "\$1" = list-windows ] || { echo "stub tmux: unexpected: \$*" >&2; exit 1; }
+printf 'dev-a\t6\t@18\tstale\t9.1\t102\t/srv/a\tclaude\tapproval\t\t\t%s\n' $((NOW - 598))
+printf 'dev-a\t7\t@21\tnotime\t9.1\t102\t/srv/a\tclaude\tapproval\t\t\t\n'
+printf 'dev-a\t8\t@19\tasked\t9.1\t102\t/srv/a\tclaude\tquestion\t\t\t%s\n' $((NOW - 299))
+printf 'dev-a\t9\t@20\tdialog\t9.1\t102\t/srv/a\tclaude\tquestion\t\t\t%s\n' $((NOW - 299))
+EOF
+out=$(ps_ dev --json) || fail "ps --json, flags: $out"
+want stale status working   # the transcript moved past the flag
+want stale blocked false
+want notime status approval # no flag time: as before
+want notime blocked true
+want asked status question
+want asked blocked false
+want dialog status question
+want dialog blocked true
 
 echo "ok: ps"

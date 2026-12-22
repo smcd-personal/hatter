@@ -110,12 +110,13 @@ and in each row of `hatter ps --json`, with the same values. A `ps --json`
 row also has `hat`, `group`, `workspace`, `tab` (the title, with `* ` in
 front when pinned) and `window_id`.
 
-Every value is a string, except `cache`. A value that is not known is `-`,
+Every value is a string, except `blocked` and `cache`. A value that is not known is `-`,
 except `session_id`, which is empty.
 
 | Field | Meaning |
 |---|---|
-| `status` | `approval` or `question`: the agent is asking you something. `waiting`: its turn ended. `working`: a tool call has no result yet, or the transcript moved in the last 30 seconds. `idle`: waiting for an hour or more. `snoozed`, `asleep`: a snoozed tab, a hibernated session. `shell`: no agent runs in the tab |
+| `status` | `approval` or `question`: the agent is asking you something. Nothing clears either when you answer, so hatter records when it was set, and once the transcript moves past that time it no longer stands (#434). `waiting`: its turn ended. `working`: a tool call has no result yet, or the transcript moved in the last 30 seconds. `idle`: waiting for an hour or more. `snoozed`, `asleep`: a snoozed tab, a hibernated session. `shell`: no agent runs in the tab |
+| `blocked` | True while the agent is stopped mid-turn on a dialog: status `approval` or `question` with a tool call still open, as a permission prompt, AskUserQuestion or an MCP elicitation leaves it. False for a turn that ended by asking, and for every other status |
 | `model` | The model of the last turn, shortened: `opus-5.5`. `codex` for a Codex tab with nothing more known |
 | `ctx` | Context in use: the last turn's whole input, cached or not, such as `142k` or `1.2M` |
 | `idle` | Time since you or the agent last said anything, such as `5m`, `2h30m` or `3d` |

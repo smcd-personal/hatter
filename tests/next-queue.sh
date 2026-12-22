@@ -13,7 +13,9 @@
 #     reachable, and where more than one must go; the exact boundary of each
 #     step; a 5 minute cache session kept out, and queued with quiet off;
 #     sessions that are not candidates; the current session, kept out of the
-#     queue with its own step
+#     queue with its own step; a session blocked on a dialog ahead of the
+#     rest under the room test, never when held, never for a turn that ended
+#     by asking (#434)
 #   - queue_lost: compacted, gone cold, saved by a request, still running,
 #     unknown, closed
 #   - queue_entries: a state document flattened, times moved to this clock
@@ -268,9 +270,31 @@ expect "not yet: the deadline is still ahead" "$(is "$(lost '[E("x"; null) + {st
 expect "no claim: the new state is unknown" "$(is "$(lost '[E("x"; null) + {state: "unknown"}]')" '""')"
 expect "no claim: the tab is gone" "$(is "$(lost '[]')" '""')"
 
+# --- blocked on a dialog (#434) --------------------------------------------
+# A session stopped mid-turn on a dialog goes ahead of the rest under the
+# same room test: one short on time keeps its place, and a held one gets no
+# preference. A turn that ended by asking is not blocked.
+B='+ {status: "approval", blocked: true}'
+out=$(plan "[E(\"a\"; 3000), E(\"k\"; 5000) $B]")
+expect "blocked: goes ahead of an earlier deadline with room" "$(is "$(order "$out") / $(why "$out" k)" "k a / blocked: waiting for your approval")"
+out=$(plan '[E("a"; 3000), E("k"; 5000) + {status: "question", blocked: true}]')
+expect "blocked: a question dialog says it waits for an answer" "$(is "$(why "$out" k)" "blocked: waiting for your answer")"
+out=$(plan "[E(\"s\"; 1200), E(\"k\"; 5000) $B]")
+expect "blocked: a session short on time keeps its place ahead" "$(is "$(order "$out")" "s k")"
+out=$(plan "[E(\"s\"; 1200), E(\"a\"; 3000), E(\"k\"; 5000) $B]")
+expect "blocked: after the short one, before the one with room" "$(is "$(order "$out")" "s k a")"
+out=$(plan "[E(\"u\"; 3000), E(\"k\"; 4000) $B]" null '[{session_id: "k", at: 10}]')
+expect "blocked: ahead of round robin once the hold is over" "$(is "$(order "$out")" "k u")"
+out=$(NOW=1030 plan "[E(\"u\"; 3000), E(\"k\"; 4000) $B]" null '[{session_id: "k", at: 1000}]')
+expect "blocked: a held one gets no preference" "$(is "$(order "$out") / $(why "$out" k)" "u k / passed over just now: held back 5m after Next")"
+out=$(plan '[E("a"; 3000), E("q"; 5000) + {status: "question", blocked: false}]')
+expect "blocked: a turn that ended by asking keeps deadline order" "$(is "$(order "$out")" "a q")"
+out=$(plan "[E(\"a\"; 3000), E(\"k\"; 5000) $B]")
+expect "blocked: marked on the entry" "$(is "$(jq -c '[.queue[].blocked]' <<<"$out")" '[true,null]')"
+
 # --- queue_entries ---------------------------------------------------------
 doc='{"hats":[{"name":"h1","groups":[{"name":"G","workspaces":[{"name":"w","tabs":[
-  {"title":"t","window_id":"@1","agent":{"session_id":"s","status":"waiting","cache":{"now":1000,"state":"warm",
+  {"title":"t","window_id":"@1","agent":{"session_id":"s","status":"approval","blocked":true,"cache":{"now":1000,"state":"warm",
    "ttl":3600,"loss":"money","ctx":5,"recache_tokens":5,"deadline_in":600,"last_request":900,"compacted":null}}},
   {"title":"sh","window_id":"@2","agent":null}]}]}],
   "ungrouped":[{"name":"u","tabs":[{"title":"x","window_id":"@3","agent":{"session_id":"v","status":"working",
@@ -279,6 +303,8 @@ doc='{"hats":[{"name":"h1","groups":[{"name":"G","workspaces":[{"name":"w","tabs
 out=$(jq -c "$PS_JQ_LIB$QUEUE_JQ"'queue_entries(1100)' <<<"$doc")
 expect "entries: one per agent tab, grouped and not" \
     "$(is "$(jq -r 'map("\(.session_id) \(.group) \(.workspace) \(.tab) \(.window_id)") | join(", ")' <<<"$out")" "s G w t @1, v null u x @3")"
+expect "entries: blocked carried, false when absent" \
+    "$(is "$(jq -c 'map(.blocked)' <<<"$out")" '[true,false]')"
 expect "entries: times moved to this clock" \
     "$(is "$(jq -r 'map("\(.deadline) \(.last_request) \(.compacted)") | join(", ")' <<<"$out")" "1700 1000 null, null 200 300")"
 

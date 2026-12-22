@@ -46,6 +46,7 @@ or when a value changes meaning. Adding a field does not change it.
 | `hat`, `group`, `workspace`, `tab` | Where it is. `group` is null for a workspace in no group |
 | `window_id` | The tmux window, such as `@12` |
 | `status` | `approval`, `question`, `waiting` or `idle`, as in `state --json` |
+| `blocked` | Stopped mid-turn on a dialog, as `blocked` in `state --json` |
 | `left` | Seconds to its deadline: the earlier of the cache's expiry and idle compaction. Null on a lost line |
 | `slack` | Seconds before the user must go to it: `left`, less one visit for each session ahead of it in `queue`, less one for itself. Null for `current` and on a lost line |
 | `step` | `calm` (slack over the urgent line), `heads-up` (the urgent line or less), `soon` (5 or less), `now` (2 or less), `lost` (deadline passed) |
@@ -66,7 +67,8 @@ deadline, and it is waiting on the user (`approval`, `question`, `waiting`,
 **Order.** Earliest deadline first. Ties go to context loss before money,
 then to the larger session.
 
-**Round robin and nearness.** The queue prefers, place by place, a session
+**Blocked, round robin and nearness.** The queue prefers, place by place, a
+session blocked on a dialog (`blocked`, and not held: #434), then a session
 never left with Next, then the one left longest ago (so a session you
 answered and moved on from waits until the others have been visited;
 sessions that start waiting keep going ahead of it until its slack runs

@@ -4003,7 +4003,10 @@ cat > "$HOME/.local/bin/hat-attn" <<'HATATTN'
 # client that mirrors tmux (cmux) shows it on exactly that tab - a ring on the
 # tab, an unread badge on its workspace - and looking at the tab marks it read.
 # Clients that do not draw OSC 9 ignore it. The window also carries the option
-# @hatter-waiting while it waits, for hatter itself to read.
+# @hatter-waiting while it waits, for hatter itself to read, and
+# @hatter-waiting-at, when it was set: nothing clears approval or question
+# when the human answers, so ps takes the flag as stale once the transcript
+# has moved past that time (#434).
 #
 #   needs approval   Claude Notification permission_prompt, Codex PermissionRequest
 #   has a question   Claude Notification elicitation_dialog, PreToolUse AskUserQuestion
@@ -4213,6 +4216,7 @@ case "$ev" in
 esac
 
 tmux set-option -w -t "$TMUX_PANE" @hatter-waiting "$kind" 2>/dev/null
+tmux set-option -w -t "$TMUX_PANE" @hatter-waiting-at "$(date +%s)" 2>/dev/null
 # A snoozed tab's wake (hat-snooze) is news only until the agent moves on.
 tmux set-option -wu -t "$TMUX_PANE" @hatter-woke-at 2>/dev/null
 
@@ -9629,7 +9633,7 @@ started() {
           if (t ~ /^[0-9:]+$/) print now - (d * 86400 + s) }'
 }
 
-wins=$(tmux list-windows -a -F "#{session_name}	#{window_index}	#{window_id}	#{window_name}	#{pid}.#{start_time}	#{pane_pid}	#{pane_current_path}	#{pane_current_command}	#{@hatter-waiting}	#{@hatter-pinned}	#{@hatter-snooze-until}" 2>/dev/null) \
+wins=$(tmux list-windows -a -F "#{session_name}	#{window_index}	#{window_id}	#{window_name}	#{pid}.#{start_time}	#{pane_pid}	#{pane_current_path}	#{pane_current_command}	#{@hatter-waiting}	#{@hatter-pinned}	#{@hatter-snooze-until}	#{@hatter-waiting-at}" 2>/dev/null) \
     || { echo "@@hatter-err tmux is not running"; exit 0; }
 
 # Each tab in the background, into its own file, then printed in order:
@@ -9637,7 +9641,7 @@ wins=$(tmux list-windows -a -F "#{session_name}	#{window_index}	#{window_id}	#{w
 out=$(mktemp -d "${TMPDIR:-/tmp}/hat-ps.XXXXXX") || { echo "@@hatter-err no temp dir"; exit 0; }
 trap 'rm -rf "$out"; echo @@hatter-ok' EXIT
 k=0
-while IFS="$US" read -r s i w n srv ppid cwd cmd wait pin snz; do
+while IFS="$US" read -r s i w n srv ppid cwd cmd wait pin snz wat; do
     [ -n "$w" ] || continue
     k=$((k + 1))
     (
@@ -9660,11 +9664,11 @@ EOF
     IFS="$US" read -r m rm ctx last pend cb la prompt <<EOF
 $facts
 EOF
-    printf 'live\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037\037%s\n' \
+    printf 'live\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037\037%s\037%s\n' \
         "$s" "$i" "$w" "$(printf '%s' "$n" | clean)" "$pin" "$snz" "$wait" "$akind" \
         "$( [ -n "$akind" ] && printf '%s' "${sid:-}")" "${m:-}" "${rm:-}" "${ctx:-}" "$first" "${last:-}" "${pend:-}" \
         "$astart" "$(printf '%s' "$cwd" | clean)" "$(printf '%s' "${prompt:-}" | cut -c1-300)" "$cmd" \
-        "$( [ "$akind" = claude ] && cache_field "${sid:-}" "${cb:-}" "${la:-}")"
+        "$( [ "$akind" = claude ] && cache_field "${sid:-}" "${cb:-}" "${la:-}")" "${wat:-}"
     ) > "$out/$(printf '%05d' "$k")" &
 done <<WINS
 $(printf '%s\n' "$wins" | tr '\t' '\037')
@@ -9733,6 +9737,9 @@ def tok: if . == null or . == 0 then "-"
 # claude-opus-5-5 -> opus-5.5; claude-3-5-haiku-20241022 -> 3-5-haiku
 def short_model: if . == "" then "-" else
     sub("^claude-"; "") | sub("-[0-9]{8}$"; "") | sub("-(?<a>[0-9]+)-(?<b>[0-9]+)$"; "-\(.a).\(.b)") end;
+# A transcript line this many seconds past @hatter-waiting-at moved past the
+# flag: its times are whole seconds, and a line can be stamped a moment late.
+def PS_FLAG_JITTER: 5;
 def rank: {approval: 0, question: 0, waiting: 1, working: 2, idle: 3, snoozed: 4, asleep: 5, shell: 6}[.] // 7;
 def scrub: if type == "string" then gsub("[\u0000-\u001f\u007f]"; " ") else . end;
 
@@ -9757,7 +9764,7 @@ def ps_rows($c; $now; $idle; $busy):
         snz: .[7], wait: .[8], agent: .[9], sid: .[10], m: .[11], rm: .[12], ctx: (.[13] | num),
         first: (.[14] | num), last: (.[15] | num), pend: (.[16] | num // 0), start: (.[17] | num),
         cwd: .[18], prompt: .[19], cmd: .[20], since: (.[21] // "" | num),
-        cache: (.[22] // "" | fromjson? // null)}
+        cache: (.[22] // "" | fromjson? // null), wat: (.[23] // "" | num)}
      | ($where[.ws] // null) as $w
      | .hat = ps_owner($where)
      | .group = (if $w != null and $w.hat == .hat then $w.group else "-" end)
@@ -9765,15 +9772,25 @@ def ps_rows($c; $now; $idle; $busy):
      | .gord = (if .group == "-" then 1e9 else ($gorder[.group] // 1e9) end)
      | .sord = (if $w != null then $w.order else 1e9 end)
      | (if .last != null then $now - .last else null end) as $idle_s
+     # Nothing clears approval or question when the human answers: the flag
+     # stands only until the transcript moves past when it was set (#434).
+     # A flag with no time (a hat not provisioned since) always stands.
+     | (if (.wait == "approval" or .wait == "question") and .wat != null and .last != null
+           and .last > .wat + PS_FLAG_JITTER then "" else .wait end) as $wait
+     | (.pend > 0 and (.start == null or .pend >= .start)) as $open
      | .status = (
          if .st == "asleep" then "asleep"
          elif .snz != "" or .ws == "hatter-snooze" then "snoozed"
          elif .agent == "" then "shell"
-         elif .wait == "approval" or .wait == "question" then .wait
-         elif .pend > 0 and (.start == null or .pend >= .start) then "working"
-         elif .wait == "" and $idle_s != null and $idle_s < $busy then "working"
+         elif $wait == "approval" or $wait == "question" then $wait
+         elif $open then "working"
+         elif $wait == "" and $idle_s != null and $idle_s < $busy then "working"
          elif $idle_s != null and $idle_s >= $idle then "idle"
          else "waiting" end)
+     # Blocked: stopped mid-turn on a dialog (a permission prompt,
+     # AskUserQuestion, an MCP elicitation), all of which hold a tool call
+     # open. A turn that ended on a question holds none (#434).
+     | .blocked = ((.status == "approval" or .status == "question") and $open)
      | .model = (if .agent == "codex" and .m == "" then "codex" else (.m | short_model) end)
      | .ctxs = (.ctx | tok)
      | .idle_n = (if .status == "shell" then null else $idle_s end)
@@ -9873,7 +9890,7 @@ def cache_facts:
   end;
 
 def ps_agent: cache_facts as $cache
-             | {status, model, ctx: .ctxs, idle: .idles, age: .ages,
+             | {status, blocked, model, ctx: .ctxs, idle: .idles, age: .ages,
                cwd: (if .cwd == "" then "-" else .cwd end),
                last_prompt: (if .prompt == "" then "-" else .prompt end),
                session_id: .sid} | map_values(scrub) | .cache = $cache;
@@ -9928,7 +9945,7 @@ def skey($k):
 # The key order ps --json has always had.
 | {hat: $w.hat, status: $a.status, group: $w.group, workspace: $w.workspace, tab: $w.tab,
    model: $a.model, ctx: $a.ctx, idle: $a.idle, age: $a.age, cwd: $a.cwd, last_prompt: $a.last_prompt,
-   session_id: $a.session_id, window_id: .wid, cache: $a.cache, index: .idx}'
+   session_id: $a.session_id, window_id: .wid, cache: $a.cache, blocked: $a.blocked, index: .idx}'
 
 
 # ps_render <rows file> <width> <wide 0|1> <hat column 0|1>: the table.
@@ -10437,9 +10454,12 @@ def q_near($here):
     elif $here.workspace != null and .workspace == $here.workspace then 0
     elif $here.group != null and .group == $here.group then 1
     else 2 end;
-# Round robin (#405): never left with Next first, then the one left longest
-# ago; nearness, then deadline, within that.
-def q_pref($here): [(.left_at // 0), q_near($here)] + q_edf;
+# Blocked on a dialog first (#434): the agent gets no work done until it is
+# answered. Not a held one: the user just moved on from it. Then round robin
+# (#405): never left with Next first, then the one left longest ago;
+# nearness, then deadline, within that.
+def q_blocked_first: .blocked == true and (.held | not);
+def q_pref($here): [(if q_blocked_first then 0 else 1 end), (.left_at // 0), q_near($here)] + q_edf;
 def q_near_why($n): ["same workspace", "same group", "same hat"][$n];
 
 # Let go (#389): $ARGS.named.letgo is [{session_id, at}], marks set with
@@ -10474,8 +10494,8 @@ def q_ok($v; $base):
     | all(range(length); $l[.].held or $s[.] > Q_ROOM or $s[.] >= $base[$l[.].session_id]);
 
 # The order of the sessions that can all be reached: place by place, the most
-# preferred session (never left with Next, else left longest ago, then
-# nearest) whose choice, with the rest in deadline order, passes q_ok. Placing
+# preferred session (blocked on a dialog, then never left with Next, else
+# left longest ago, then nearest) whose choice, with the rest in deadline order, passes q_ok. Placing
 # the rest in deadline order always passes, so a place is always filled.
 def q_order($v; $here):
     # Deadline order, held sessions last: they have no claim, so they set no
@@ -10498,6 +10518,9 @@ def q_order($v; $here):
             elif $c.session_id == $st.rest[0].session_id and $c.session_id != $prefs[0].session_id then
                 (if $c.passed then "passed over, back in front: its time is short"
                  else "earliest deadline: a preferred one would leave too little slack" end)
+            elif ($c | q_blocked_first) then
+                (if $c.status == "approval" then "blocked: waiting for your approval"
+                 else "blocked: waiting for your answer" end)
             elif $c.passed then "passed over: its turn, left longest ago"
             elif $c.session_id == $st.rest[0].session_id then "earliest deadline"
             elif $n < 3 then q_near_why($n)
@@ -10560,7 +10583,7 @@ def queue_entries($fetched):
      | .agent as $a | $a.cache as $c
      | ($fetched - ($c.now // $fetched)) as $skew
      | {session_id: $a.session_id, hat: $h, group: $g, workspace: $ws, tab: $tab, window_id: $wid,
-        status: $a.status, state: $c.state, ttl: $c.ttl, loss: $c.loss, ctx: $c.ctx,
+        status: $a.status, blocked: ($a.blocked == true), state: $c.state, ttl: $c.ttl, loss: $c.loss, ctx: $c.ctx,
         recache_tokens: $c.recache_tokens, band: ($c.band // null),
         deadline: (if $c.deadline_in == null then null else $fetched + $c.deadline_in end),
         last_request: (if $c.last_request == null then null else $c.last_request + $skew end),
@@ -20909,10 +20932,13 @@ left, less a visit for each session ahead of it and one for itself, since it
 is only safe once a request is sent. A visit counts 3 minutes until hatter
 has measured yours: from 10 visits made with Next (each ending at the next
 Next or Back), it counts their median, and judges whether every deadline
-can be met with the longer ones (the upper quartile). Sessions not yet left
-with Next come first, then
-nearer ones (same workspace, then group, then hat), as long as each session
-keeps over 30 minutes, or no less than in deadline order. The step (calm,
+can be met with the longer ones (the upper quartile). Sessions stopped
+mid-turn on a dialog (a permission prompt, or a question asked with a
+dialog) come first, since they get nothing done until you answer; then
+sessions not yet left with Next, then nearer ones (same workspace, then
+group, then hat), as long as each session keeps over 30 minutes, or no less
+than in deadline order. So sessions short on time keep their place, and the
+blocked ones go ahead of the rest. The step (calm,
 heads-up, soon, now) comes from that slack. When not every deadline can be
 met, it names the sessions to give up so the rest can be reached.
 
