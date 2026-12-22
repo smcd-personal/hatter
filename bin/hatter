@@ -1572,7 +1572,9 @@ cmux_change() {
         "workspace-group set-color"|"workspace-group set-icon"|"workspace-group pin"|\
         "workspace-group collapse"|"workspace-group rename"|"workspace-group add"|\
         "rename-workspace "*|"reorder-workspace "*|"reload-config "|"notify "*|\
-        "set-status "*|"clear-status "*|"rpc remote.tmux.mirror") ;;
+        "set-status "*|"clear-status "*|"rpc remote.tmux.mirror"|\
+        "workspace-action set-color"|"workspace-action clear-color"|\
+        "set-progress "*|"clear-progress "*) ;;
         *) focus_save ;;
     esac
     cmux "$@"
@@ -10749,10 +10751,16 @@ queue_here_map() {
 # queue_here <snapshot>: the same, asking cmux for its tree, and for the pane
 # map of the workspace in front when its tab name names no session.
 queue_here() {
-    local tree wi here sf map
+    local tree
     have_cmux || { echo null; return 0; }
     tree=$(cmux_json tree --all </dev/null 2>/dev/null) || { echo null; return 0; }
-    wi=$(queue_where_in "$1" "$tree")
+    queue_here_from "$1" "$tree"
+}
+
+# queue_here_from <snapshot> <tree>: the same, from a tree already read.
+queue_here_from() {
+    local wi here sf map
+    wi=$(queue_where_in "$1" "$2")
     sf=$(sed -n 1p <<<"$wi"); sf=${sf##*|}
     here=$(sed -n 2p <<<"$wi"); [[ -n "$here" ]] || here=null
     map="$QUEUE_DIR/.here.$$"
@@ -16590,6 +16598,287 @@ watch_paste_guard() {
     return 0
 }
 
+# ------------------------------------------- urgency on cmux's sidebar rows
+#
+# The queue's urgency on each workspace's row (#387): amber at "soon", red at
+# "now", and a progress bar whose label is the countdown and the tab it is for.
+# A workspace takes the step of its most urgent queued tab; calm and heads-up
+# show nothing. Several rows may be red at once, since each is true.
+#
+# Every ROWS_EVERY seconds the watcher starts one round (rows_round) in the
+# background, never two at a time, so a slow cmux holds up no heal and no
+# close. A round asks cmux nothing until a session is at soon or now, or a row
+# is painted. rows_plan, a pure jq step the tests drive directly, says what to
+# change; a round with nothing to change changes nothing. The label moves once
+# a minute at soon and every ROWS_LABEL_STEP seconds at now, so a red row costs
+# at most four calls a minute.
+#
+# What hatter painted is kept in ROWS_STATE, by workspace id, with the colour
+# and progress the row had before, and written before the first call. So a
+# later round, or the next watcher, takes off exactly that and puts back what
+# was there. A colour that is no longer one of hatter's two was set by someone
+# since, and stays. cmux keeps a row's colour across its own restart but may
+# give the workspace a new id, so a painted row whose id has gone is looked
+# for once more by its title.
+ROWS_EVERY=${HATTER_ROWS_EVERY:-5}
+ROWS_LABEL_STEP=15
+ROWS_CAP=60                  # a round still running after this is stopped
+ROWS_AMBER='#7A4E0E'         # cmux lightens a row's colour: its tab lines stay readable on this
+ROWS_RED='#D92C2C'
+ROWS_BLINK_SLEEP=${HATTER_ROWS_BLINK_SLEEP:-0.5}
+ROWS_STATE="$QUEUE_DIR/rows.json"
+ROWS_AT=0
+ROWS_PID=""
+ROWS_STARTED=0
+
+# rows_plan: what to change, one JSON object a line. Input: null. Variables:
+#   $doc     the queue document (docs/next-json.md)
+#   $state   {<workspace id>: {title, step, label, prior_color, prior_progress, done}}
+#   $wss     [{id, title}]: cmux's workspaces now
+#   $c       hatter's config: which destinations record a workspace's name
+#   $reduced true: no blink
+# Out, in this order:
+#   {op: "move", from, id}     a painted row whose workspace has a new id
+#   {op: "forget", id}         a painted row whose workspace is gone
+#   {op: "clear", id}
+#   {op: "paint", id, title, step, color, value, label, blink}
+#   {op: "label", id, value, label}
+# shellcheck disable=SC2016
+ROWS_JQ='
+def rank: {"now": 0, "soon": 1}[.step];
+def clock($n): "\($n / 60 | floor):\($n % 60 | if . < 10 then "0\(.)" else "\(.)" end)";
+# The step as a word too, so the row never relies on colour alone.
+def row_label:
+    (.tab // "" | gsub("[[:cntrl:]]"; " ") | if length > 24 then .[:23] + "…" else . end) as $t
+    | (if .step == "now" then "GO · " + clock((.left / $every | floor) * $every)
+       else "soon · \(.left / 60 | floor)m" end)
+      + (if $t == "" then "" else " · " + $t end);
+def row_value: ([.left / (.ttl // 3600), 1] | min) * 100 | floor / 100;
+($wss | map(.id)) as $ids
+# A title cmux shows once.
+| ($wss | group_by(.title) | map(select(length == 1) | {key: .[0].title, value: .[0].id}) | from_entries) as $by
+# A painted row under a new id, unless that one is painted too.
+| [$state | to_entries[] | select(.key as $k | $ids | index($k) | not)
+   | {from: .key, id: ($by[.value.title] // null)}] as $gone
+| [$gone[] | select(.id != null and $state[.id] == null)] as $moved
+| (reduce $moved[] as $m ($state; .[$m.id] = .[$m.from]) | with_entries(select(.key as $k | $ids | index($k)))) as $st
+# Titles recorded on a destination, to tell two hats with one name apart.
+| ([$c.groups[]? | ($c.hats[.hat // ""].ssh // null) as $d | select($d != null)
+    | (.sessions // {}) | keys_unsorted[] | {t: ., d: $d}]
+   + [$doc.queue[] | {t: .workspace, d: ($c.hats[.hat].ssh // null)}]
+   | group_by(.t) | map({key: .[0].t, value: (map(.d) | unique | length)}) | from_entries) as $dests
+| ([$doc.queue[] | select(.step == "soon" or .step == "now")
+    | .workspace as $w | select($w != null and $dests[$w] == 1 and $by[$w] != null)
+    | . + {id: $by[$w]}]
+   | group_by(.id) | map(min_by([rank, .left]))) as $want
+| ($want | map(.id)) as $on
+| ($moved[] | {op: "move", from, id}),
+  ($gone[] | select(.from as $f | any($moved[]; .from == $f) | not) | {op: "forget", id: .from}),
+  ($st | keys_unsorted[] | select(. as $k | $on | index($k) | not) | {op: "clear", id: .}),
+  ($want[] | . as $w | ($st[.id] // null) as $p
+   | if $p == null or $p.step != .step or $p.done != true then
+         {op: "paint", id, title: .workspace, step, color: (if .step == "now" then $red else $amber end),
+          value: row_value, "label": row_label,
+          blink: (.step == "now" and ($p.step // "") != "now" and ($reduced | not))}
+     elif $p.label != row_label then {op: "label", id, value: row_value, "label": row_label}
+     else empty end)
+'
+
+# rows_plan <doc> <state> <wss> <config> <reduced: true|false>
+rows_plan() {
+    jq -nc --argjson doc "$1" --argjson state "$2" --argjson wss "$3" --argjson c "$4" --argjson reduced "$5" \
+        --argjson every "$ROWS_LABEL_STEP" --arg amber "$ROWS_AMBER" --arg red "$ROWS_RED" "$ROWS_JQ"
+}
+
+# Should nothing blink: the system's Reduce Motion, or Claude Code's own
+# prefersReducedMotion.
+rows_reduced_motion() {
+    local d="${CLAUDE_CONFIG_DIR:-$HOME/.claude}" f
+    if command -v defaults >/dev/null 2>&1; then
+        [[ "$(defaults read com.apple.universalaccess reduceMotion 2>/dev/null)" != 1 ]] || return 0
+        [[ "$(defaults read com.apple.Accessibility ReduceMotionEnabled 2>/dev/null)" != 1 ]] || return 0
+    fi
+    for f in "$d/settings.json" "$d/settings.local.json"; do
+        jq -e '.prefersReducedMotion == true' "$f" >/dev/null 2>&1 && return 0
+    done
+    return 1
+}
+
+rows_state() {
+    jq -ce 'select(type == "object")' "$ROWS_STATE" 2>/dev/null || echo '{}'
+}
+
+# rows_state_set <jq filter> [jq args...]: change the record, whole or not at all.
+rows_state_set() {
+    local f="$1" new; shift
+    new=$(rows_state | jq -c "$@" "$f") || return 1
+    mkdir -p "$QUEUE_DIR" 2>/dev/null || return 1
+    printf '%s\n' "$new" > "$ROWS_STATE.new.$$" && mv -f "$ROWS_STATE.new.$$" "$ROWS_STATE"
+}
+
+# rows_look <workspace id>: its row now, as {color, progress: {value, label}},
+# either null when unset; "ours" says it is one hatter paints. Fails when cmux
+# does not say.
+rows_look() {
+    local out
+    out=$(cmux sidebar-state --workspace "$1" </dev/null 2>/dev/null) || return 1
+    [[ "$out" == *color=* && "$out" == *progress=* ]] || return 1
+    jq -Rnc --arg a "$ROWS_AMBER" --arg r "$ROWS_RED" '
+        [inputs] as $l
+        | def field($k): first($l[] | select(startswith($k + "=")) | .[($k | length) + 1:]) // "none"
+            | if . == "none" or . == "" then null else . end;
+          field("color") as $c | field("progress") as $p
+        | {color: $c, progress: (if $p == null then null
+             else ($p | capture("^(?<value>[0-9.]+) ?(?<label>.*)$")) // null end)}
+        | .color_ours = ((.color // "" | ascii_upcase) as $u | $u == $a or $u == $r)
+        | .progress_ours = ((.progress.label // "") | test("^(GO|soon) · "))' <<<"$out"
+}
+
+rows_color() { cmux_change workspace-action set-color "$2" --workspace "$1" >/dev/null 2>&1 </dev/null; }
+
+rows_progress() {
+    if [[ -n "$3" ]]; then cmux_change set-progress "$2" --label "$3" --workspace "$1" >/dev/null 2>&1 </dev/null
+    else cmux_change set-progress "$2" --workspace "$1" >/dev/null 2>&1 </dev/null; fi
+}
+
+# rows_clear <workspace id>: take off what hatter painted and put back what was
+# there before. Kept in the record when cmux does not answer, to try again.
+rows_clear() {
+    local id="$1" look color value label ok=1
+    look=$(rows_look "$id") || return 0
+    IFS=$'\037' read -r color value label < <(rows_state | jq -r --arg id "$id" '.[$id]
+        | [.prior_color // "", .prior_progress.value // "", .prior_progress.label // ""] | join("\u001f")') || true
+    if [[ "$(jq -r .color_ours <<<"$look")" == true ]]; then
+        if [[ -n "$color" ]]; then rows_color "$id" "$color" || ok=0
+        else cmux_change workspace-action clear-color --workspace "$id" >/dev/null 2>&1 </dev/null || ok=0; fi
+    fi
+    if [[ "$(jq -r .progress_ours <<<"$look")" == true ]]; then
+        if [[ -n "$value" ]]; then rows_progress "$id" "$value" "$label" || ok=0
+        else cmux_change clear-progress --workspace "$id" >/dev/null 2>&1 </dev/null || ok=0; fi
+    fi
+    [[ "$ok" == 0 ]] || rows_state_set 'del(.[$id])' --arg id "$id" || true
+    return 0
+}
+
+# Every row hatter painted, taken off: the watcher is stopping, or the pref is off.
+rows_clear_all() {
+    local id
+    [[ -s "$ROWS_STATE" ]] && have_cmux || return 0
+    while IFS= read -r id; do
+        [[ -z "$id" ]] || rows_clear "$id"
+    done < <(rows_state | jq -r 'keys_unsorted[]')
+    return 0
+}
+
+# rows_apply: run rows_plan's lines (stdin).
+rows_apply() {
+    local line op id from step color value label blink title look blinkers="" i
+    # The plan is read whole first: a blink must not leave it half read.
+    while IFS= read -r line; do
+        IFS=$'\037' read -r op id from step color value label blink title < <(jq -r \
+            '[.op, .id, .from, .step, .color, .value, .label, .blink, .title] | map(. // "" | tostring) | join("\u001f")' <<<"$line") || true
+        case "$op" in
+            move) rows_state_set '.[$id] = .[$from] | del(.[$from])' --arg id "$id" --arg from "$from" || true ;;
+            forget) rows_state_set 'del(.[$id])' --arg id "$id" || true ;;
+            clear) rows_clear "$id" ;;
+            label)
+                rows_progress "$id" "$value" "$label" || continue
+                rows_state_set '.[$id].label = $l' --arg id "$id" --arg l "$label" || true ;;
+            paint)
+                # What the row had before is what is there now, unless that is
+                # hatter's own: a colour set since the last step counts too.
+                look=$(rows_look "$id") || continue
+                # Recorded before the first call: a round that dies half way
+                # leaves a row the next one still knows to be hatter's.
+                rows_state_set '.[$id] = ({prior_color: (if $k.color_ours then .[$id].prior_color else $k.color end),
+                                           prior_progress: (if $k.progress_ours then .[$id].prior_progress else $k.progress end),
+                                           title: $t, step: $s, "label": $l, done: false})' \
+                    --arg id "$id" --arg t "$title" --arg s "$step" --arg l "$label" --argjson k "$look" || continue
+                rows_progress "$id" "$value" "$label" || continue
+                if [[ "$blink" == true ]]; then blinkers+="$id"$'\n'; continue; fi
+                rows_color "$id" "$color" || continue
+                rows_state_set '.[$id].done = true' --arg id "$id" || true ;;
+        esac
+    done
+    # Three blinks, then solid, all rows together. Between red and amber: a
+    # round cut short leaves one of hatter's own colours, and the next round
+    # makes it red without blinking again.
+    [[ -n "$blinkers" ]] || return 0
+    for i in 1 2 3; do
+        while IFS= read -r id; do [[ -z "$id" ]] || rows_color "$id" "$ROWS_RED" || true; done <<<"$blinkers"
+        sleep "$ROWS_BLINK_SLEEP"
+        while IFS= read -r id; do [[ -z "$id" ]] || rows_color "$id" "$ROWS_AMBER" || true; done <<<"$blinkers"
+        sleep "$ROWS_BLINK_SLEEP"
+    done
+    while IFS= read -r id; do
+        [[ -n "$id" ]] || continue
+        rows_color "$id" "$ROWS_RED" || continue
+        rows_state_set '.[$id].done = true' --arg id "$id" || true
+    done <<<"$blinkers"
+    return 0
+}
+
+# rows_round: one look at the queue and at cmux, and the changes it asks for.
+rows_round() {
+    local snap="$QUEUE_DIR/snapshot.json" now visit visit_hi quiet passed urgent hold letgo
+    local doc state hot tree here wss reduced=false plan
+    if [[ "$(cfg '.prefs.next_rows // "on"' 2>/dev/null)" == off ]]; then rows_clear_all; return 0; fi
+    [[ -s "$snap" ]] || snap=/dev/null
+    queue_inputs
+    now=$(date +%s)
+    state=$(rows_state)
+    doc=$(queue_doc "$snap" null) || return 0
+    # Without the session the user is in, every slack is the same or shorter:
+    # nothing at soon or now here means nothing with it.
+    hot=$(jq 'any(.queue[]; .step == "soon" or .step == "now")' <<<"$doc") || return 0
+    [[ "$hot" == true || "$state" != '{}' ]] || return 0
+    # Nobody is looking at a dark wake's screen, and its queue is old.
+    if mac_dark_wake; then return 0; fi
+    tree=$(cmux_json tree --all </dev/null 2>/dev/null) || return 0
+    wss=$(jq -c '[.windows[]?.workspaces[]? | select(.id != null and .title != null) | {id, title: (.title | tostring)}]' \
+        <<<"$tree" 2>/dev/null) || return 0
+    # An empty tree is a cmux still starting, not every workspace gone.
+    [[ -n "$wss" && "$wss" != '[]' ]] || return 0
+    if [[ "$hot" == true ]]; then
+        here=$(queue_here_from "$snap" "$tree")
+        doc=$(queue_doc "$snap" "$here") || return 0
+    fi
+    if rows_reduced_motion; then reduced=true; fi
+    plan=$(rows_plan "$doc" "$state" "$wss" "$(cat "$CONFIG")" "$reduced") || return 0
+    [[ -z "$plan" ]] || rows_apply <<<"$plan"
+    return 0
+}
+
+# watch_act's part: start a round that is due, in the background, once the
+# one before is done. One that hangs is stopped.
+watch_rows() {
+    local now
+    [[ -z "${HATTER_WATCH_DRY:-}" ]] || return 0
+    now=$(date +%s)
+    if [[ -n "$ROWS_PID" ]] && kill -0 "$ROWS_PID" 2>/dev/null; then
+        (( now - ROWS_STARTED > ROWS_CAP )) || return 0
+        kill_tree "$ROWS_PID"
+    fi
+    ROWS_PID=""
+    (( now - ROWS_AT >= ROWS_EVERY )) || return 0
+    ROWS_AT=$now
+    # After a sleep the hats are read again first; then the rows follow.
+    [[ "$WATCH_WAKE_PENDING" == 0 ]] || return 0
+    ( rows_round ) </dev/null >/dev/null 2>&1 &
+    ROWS_PID=$!
+    ROWS_STARTED=$now
+    return 0
+}
+
+# The watcher was told to stop: its rows go with it. Not when it restarts to
+# pick up a new hatter, since the next one takes the record over.
+watch_rows_stop() {
+    [[ -z "$ROWS_PID" ]] || kill_tree "$ROWS_PID"
+    ROWS_PID=""
+    rows_clear_all
+    return 0
+}
+
 # Act on what watch_stream collected (its heals, heal_all, closes and sync),
 # and clear what was done. Heal first, so the sync records where the tabs were
 # dropped. The closes are checked under the same wait as the sync, and before
@@ -16654,6 +16943,7 @@ watch_act() {
     watch_working
     watch_adopt
     watch_queue
+    watch_rows
     # A reattach that is due again (#229) is a close to look at, like one
     # that just came in.
     local retry=0
@@ -16811,8 +17101,8 @@ watch_run() {
         return 0
     fi
     mkdir -p "$AUTOSAVE_DIR"
-    trap 'watch_cleanup; exit 143' TERM
-    trap 'watch_cleanup; exit 130' INT
+    trap 'watch_rows_stop; watch_cleanup; exit 143' TERM
+    trap 'watch_rows_stop; watch_cleanup; exit 130' INT
     WATCH_SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
     WATCH_SELF_MTIME=$(lock_mtime "$WATCH_SELF")
     watch_rec watch.start ok "" "" "" "following cmux events"
@@ -16999,6 +17289,8 @@ autosave_uninstall() {
     launchctl bootout "gui/$(id -u)/$AUTOSAVE_LABEL" 2>/dev/null || true
     launchctl bootout "gui/$(id -u)/$WATCH_LABEL" 2>/dev/null || true
     rm -f "$AUTOSAVE_PLIST" "$WATCH_PLIST"
+    # The watcher clears its rows as it stops; this is for one that could not.
+    rows_clear_all
     info "Autosave timer and watcher removed (existing snapshots kept)"
 }
 
@@ -20327,6 +20619,21 @@ every 5 seconds, one ssh round trip per server. Turn it off with "prefs":
 (often long worktree paths) are a cmux setting: "sidebar":
 {"showBranchDirectory": false} in ~/.config/cmux/cmux.json hides them.
 
+The watcher also shows the queue's urgency (see `hatter help next`) on each
+workspace's row in the sidebar. The row turns amber when one of its sessions is
+at "soon" and red at "now", with a progress bar whose label is the step, the
+time left and the tab, such as "GO · 1:45 · api". The bar is the share of the
+cache's lifetime that is left. A workspace takes the step of its most
+urgent queued session, and calm and heads-up show nothing. A row that turns red
+blinks three times first, unless the Mac's Reduce Motion or Claude Code's
+prefersReducedMotion is on. The selected row keeps cmux's own colour. It looks
+every 5 seconds; the label moves once a minute at "soon" and every 15 seconds at
+"now". When the step drops, the session is let go, the queue goes stale or the
+watcher stops, the row gets back the colour and progress it had before; a
+colour you set in the meantime stays. A workspace name that cmux shows twice, or
+that two servers record, is left alone. Turn it off with "prefs":
+{"next_rows": "off"}.
+
 The watcher also guards pastes into mirrored tabs. cmux closes a whole
 mirrored workspace when text with a carriage return (CR, as copied from many
 web pages and Windows programs) is pasted into one of its tabs, and it has no
@@ -20922,6 +21229,9 @@ starts a read when its copy is getting old. It never waits on a server, so
 it can be a minute behind. A copy older than 3 minutes offers nothing:
 --list says so, and next reads the hats first. So does next when cmux no
 longer shows the tab it picked, and then it picks again.
+
+In cmux, the watcher shows "soon" and "now" on the workspace's sidebar row
+(`hatter help autosave`).
 
 The urgent line, 30 minutes, is where the steps turn to heads-up and where
 deadline order takes over; "prefs": {"next_urgent_minutes": 45} moves it.

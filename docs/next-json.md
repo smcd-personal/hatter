@@ -129,6 +129,7 @@ Under `~/.local/state/hatter/queue/` (`$XDG_STATE_HOME` when set):
 | `let-go` | `hatter next --let-go` | `<session id> <epoch>` lines: when each session was let go; lines over a week old are dropped |
 | `keep-warm-pending` | `hatter next --keep-warm` without a terminal | `<session id> <epoch>`: the first step, which `--yes` within 2 minutes confirms |
 | `keep-warm.log` | `hatter next --keep-warm` | `<epoch> <session id> <outcome>` lines, the last 500: `sent`, `kept` (its request was seen), `unseen` (none within 90 seconds) or `failed` (not sent) |
+| `rows.json` | the watcher | the cmux sidebar rows it has coloured (`hatter help autosave`), by workspace id, each with the colour and progress the row had before; empty when none is |
 
 **The urgent line** is 30 minutes. `"prefs": {"next_urgent_minutes": 45}` sets it, in whole minutes from 1 to 720; anything else is 30. It is where `heads-up` starts and where deadline order takes over from round robin and nearness.
 
