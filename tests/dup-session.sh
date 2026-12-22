@@ -221,6 +221,11 @@ setup home-shown "$CROSS"
 expect "restore: the group cmux shows it in is home, asked from the other group" \
     "$(yes_if [ "$(home_of Old shared)" = Lab ])"
 expect "...and asked from that group" "$(yes_if [ "$(home_of Lab shared)" = Lab ])"
+# Another window holds a workspace of the same name first (a mirror in a
+# sibling's window): the lookup is in each group's own window.
+setup home-mirror "$CROSS"
+jq '.windows[0].workspaces += [{"id": "a9", "title": "shared", "panes": []}]' "$d/tree.json" > "$d/t" && mv "$d/t" "$d/tree.json"
+expect "a same-named workspace in an earlier window does not decide it" "$(yes_if [ "$(home_of Old shared)" = Lab ])"
 setup home-first "$GONE"
 jq '.windows[1].workspaces |= map(select(.id != "x1"))' "$d/tree.json" > "$d/t" && mv "$d/t" "$d/tree.json"
 expect "shown nowhere: the first recorded group is home" "$(yes_if [ "$(home_of Also shared)" = Old ])"
@@ -229,12 +234,41 @@ expect "a session one group records has no dup home" "$(yes_if [ -z "$(home_of O
 setup restore-two "$GONE"
 jq '.windows[1].workspaces |= map(select(.id != "x1"))' "$d/tree.json" > "$d/t" && mv "$d/t" "$d/tree.json"
 echo '{"groups": [{"id": "g-lab", "name": "Lab", "member_workspace_ids": ["b1"]}, {"id": "g-also", "name": "Also", "member_workspace_ids": ["b1"]}]}' > "$d/groups.W2.json"
-hatter_in restore beta || true
+echo '{"groups": [{"id": "g-ops", "name": "Ops", "member_workspace_ids": ["a1"]}, {"id": "g-old", "name": "Old", "member_workspace_ids": []}]}' > "$d/groups.W1.json"
+hatter_in restore alpha beta || true
 expect "restore of the second group skips it, saying where it goes" \
     "$(yes_if grep -q 'skip beta / Also / shared (also recorded in Old' "$d/out")"
 
+# The first-recorded group belongs to a hat this restore does not cover: the
+# session must not be left for it (it would be in no group).
+setup restore-out-of-set "$GONE"
+jq '.windows[1].workspaces |= map(select(.id != "x1"))' "$d/tree.json" > "$d/t" && mv "$d/t" "$d/tree.json"
+echo '{"groups": [{"id": "g-lab", "name": "Lab", "member_workspace_ids": ["b1"]}, {"id": "g-also", "name": "Also", "member_workspace_ids": ["b1"]}]}' > "$d/groups.W2.json"
+hatter_in restore beta || true
+expect "restore of beta alone: the first group is alpha's, so beta restores it" \
+    "$(yes_if eval '! grep -q "skip beta / Also / shared" "$d/out"')"
+
+# A disabled hat's group is not a candidate, in sync or restore.
+DIS=$(jq '.hats.alpha.disabled = true' <<<"$CROSS")
+setup disabled "$DIS"
+hatter_in sync || true
+expect "sync leaves a disabled hat's entry alone" \
+    "$(yes_if [ "$(cfg_of '.groups.Old.sessions | has("shared")')" = true ])"
+expect "...and does not say it recorded the session twice" "$(yes_if eval '! grep -q "more than one group" "$d/out"')"
+setup disabled-home "$DIS"
+expect "restore does not count a disabled hat's group" "$(yes_if [ -z "$(home_of Lab shared)" ])"
+
+# A hat whose window cmux does not show: its entries are not judged.
+setup no-window "$CROSS"
+jq '.windows |= map(select(.id != "W1"))' "$d/tree.json" > "$d/t" && mv "$d/t" "$d/tree.json"
+rm "$d/groups.W1.json"
+hatter_in sync || true
+expect "a hat with no window open keeps its entry" \
+    "$(yes_if [ "$(cfg_of '.groups.Old.sessions | has("shared")')" = true ])"
+
 setup restore-first "$GONE"
 jq '.windows[1].workspaces |= map(select(.id != "x1"))' "$d/tree.json" > "$d/t" && mv "$d/t" "$d/tree.json"
+echo '{"groups": [{"id": "g-ops", "name": "Ops", "member_workspace_ids": ["a1"]}, {"id": "g-old", "name": "Old", "member_workspace_ids": []}]}' > "$d/groups.W1.json"
 hatter_in restore alpha || true
 expect "restore of the first group does not skip it" "$(yes_if eval '! grep -q "skip alpha / Old / shared" "$d/out"')"
 

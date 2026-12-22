@@ -873,19 +873,23 @@ session_group() {
 # its tmux server, so the scope is the server, not the hat. A group that is
 # managed (Unassigned) is not counted: sibling_claims (#407) settles those.
 
-# dup_stale_entries <shown>: <shown> is "host US group US session" lines for
-# what cmux showed this pass, in a real group. Prints "group US session US
+# dup_stale_entries <shown> <hats>: <shown> is "host US group US session"
+# lines for what cmux showed this pass, in a real group; <hats> the hats whose
+# window was read this pass, one per line. Only their groups are judged: a hat
+# that is disabled, has no window open or whose window could not be read is
+# left as it was. Prints "group US session US
 # group it is shown in" for every config entry of that session on the same
 # server in a group cmux did not show it in. A session cmux shows in two
 # groups is a title clash of two workspaces: both are kept.
 dup_stale_entries() {
     [[ -n "$1" ]] || return 0
-    cfg --arg f "$1" '
-        ($f | split("\n") | map(select(. != "") | split("\u001f") | {h: .[0], g: .[1], s: .[2]})) as $fr
+    cfg --arg f "$1" --arg r "$2" '
+        ($r | split("\n") | map(select(. != ""))) as $read
+        | ($f | split("\n") | map(select(. != "") | split("\u001f") | {h: .[0], g: .[1], s: .[2]})) as $fr
         | . as $c
         | .groups | to_entries[]
         | .key as $g | (.value.hat // "") as $hat | ($c.hats[$hat].ssh // "") as $host
-        | select($host != "" and (.value.managed | not))
+        | select($host != "" and (.value.managed | not) and ($read | index($hat)))
         | (.value.sessions // {} | keys_unsorted[]) as $s
         | [$fr[] | select(.h == $host and .s == $s)] as $at
         | select(($at | length) > 0 and ($at | any(.g == $g) | not))
@@ -902,16 +906,19 @@ dup_session_note() {
         echo "  ${line%%$'\t'*}: recorded in more than one group (${line#*$'\t'}); kept in all, restore uses the first"
     done < <(cfg -r '. as $c
         | [.groups | to_entries[]
-           | select(.value.managed | not) | .key as $g | ($c.hats[.value.hat // ""].ssh // "") as $h
-           | select($h != "") | (.value.sessions // {} | keys_unsorted[]) as $s | {h: $h, s: $s, g: $g}]
+           | select(.value.managed | not) | .key as $g | ($c.hats[.value.hat // ""] // {}) as $ht
+           | ($ht.ssh // "") as $h
+           | select($h != "" and ($ht.disabled | not)) | (.value.sessions // {} | keys_unsorted[]) as $s | {h: $h, s: $s, g: $g}]
         | group_by([.h, .s])[] | select(length > 1)
         | [.[0].s, ([.[].g] | join(", "))] | join("\t")')
 }
 
-# restore_dup_home <group> <session>: when the server's config records the
-# session in more than one real group, prints the one restore puts it in: the
-# group cmux shows it in now (in its hat's window), else the first recorded.
-# Prints nothing when only one group records it.
+# restore_dup_home <group> <session>: when the config records the session in
+# more than one real group of one server, prints the group restore puts it in:
+# the one cmux shows it in now (in that group's hat window, whichever hat it
+# is), else the first recorded among the hats this restore covers
+# (RESTORE_HATS, when set). A disabled hat's group is not a candidate. Prints
+# nothing when only one group records it.
 restore_dup_home() {
     local group="$1" session="$2" host cands c ref w gj disp
     host=$(hat_ssh "$(group_hat "$group")")
@@ -919,23 +926,31 @@ restore_dup_home() {
     cands=$(cfg --arg g "$group" --arg s "$session" --arg h "$host" '
         . as $c | [.groups | to_entries[]
             | select((.value.sessions[$s]? != null) and (.value.managed | not)
-                     and ($c.hats[.value.hat // ""].ssh // "") == $h) | .key] | .[]')
+                     and (($c.hats[.value.hat // ""] // {}) as $ht
+                          | ($ht.ssh // "") == $h and ($ht.disabled | not))) | .key] | .[]')
     [[ "$(grep -c . <<<"$cands")" -gt 1 ]] || return 0
-    ref=$(workspace_ref_by_title "$session")
-    if [[ -n "$ref" ]]; then
-        while IFS= read -r c; do
-            [[ -n "$c" ]] || continue
-            w=$(find_hat_window "$(group_hat "$c")" 2>/dev/null) || w=""
-            [[ -n "$w" ]] || continue
-            disp=$(group_display "$c")
-            gj=$(window_groups_json "$w" 2>/dev/null) || continue
-            if jq -e --arg n "$disp" --arg r "$ref" \
-                  'any(.groups[]?; .name == $n and ((.member_workspace_ids // []) | index($r)))' <<<"$gj" >/dev/null 2>&1; then
-                printf '%s' "$c"; return 0
-            fi
-        done <<<"$cands"
-    fi
-    head -1 <<<"$cands"
+    while IFS= read -r c; do
+        [[ -n "$c" ]] || continue
+        w=$(find_hat_window "$(group_hat "$c")" 2>/dev/null) || w=""
+        [[ -n "$w" ]] || continue
+        # Looked up in this window: another window can hold a workspace of the
+        # same name (a mirror, or a session of another server).
+        ref=$(workspace_ref_by_title "$session" "$w")
+        [[ -n "$ref" ]] || continue
+        disp=$(group_display "$c")
+        gj=$(window_groups_json "$w" 2>/dev/null) || continue
+        if jq -e --arg n "$disp" --arg r "$ref" \
+              'any(.groups[]?; .name == $n and ((.member_workspace_ids // []) | index($r)))' <<<"$gj" >/dev/null 2>&1; then
+            printf '%s' "$c"; return 0
+        fi
+    done <<<"$cands"
+    while IFS= read -r c; do
+        [[ -n "$c" ]] || continue
+        if [[ -z "${RESTORE_HATS:-}" ]] || grep -qxF -- "$(group_hat "$c")" <<<"$RESTORE_HATS"; then
+            printf '%s' "$c"; return 0
+        fi
+    done <<<"$cands"
+    printf '%s' "$group"
 }
 
 # hat_existing_session <hat> <name>: the existing session a name means on a
@@ -13500,7 +13515,7 @@ sync_once() {
     pids=()
 
     # Work out the new config, all in memory, saying what was found.
-    local patch='{}' adopt="" forget="" w host gname gkey order recorded owner wjson seen ukey shown_in="" stale=""
+    local patch='{}' adopt="" forget="" w host gname gkey order recorded owner wjson seen ukey shown_in="" stale="" read_hats=""
     local lives=() wjsons=() gjsons=() wsjsons=() insts=() inst
     for ((i = 0; i < n; i++)); do
         hat="${hats[$i]}" w="${wins[$i]}" host="${hosts[$i]}"
@@ -13557,6 +13572,7 @@ sync_once() {
         groups_json=$(window_groups_json "$w" 2>/dev/null) || { groups_json='{"groups":[]}'; gread=0; }
         ws_json=$(window_ws_json "$w" 2>/dev/null) || { ws_json='{"workspaces":[]}'; wread=0; }
         [[ "$gread" == 1 && "$wread" == 1 ]] || cmux_read=0
+        if [[ "$cmux_read" == 1 ]]; then read_hats+="$hat"$'\n'; fi
         if [[ "$cmux_read" == 1 ]]; then
             wjsons[$i]="$wjson" gjsons[$i]="$groups_json" wsjsons[$i]="$ws_json"
         else
@@ -13746,7 +13762,7 @@ sync_once() {
     # into it. Dropped here; "kept (...)" above only means cmux shows it
     # nowhere.
     local sg ss sh sto
-    stale=$(dup_stale_entries "$shown_in")
+    stale=$(dup_stale_entries "$shown_in" "$read_hats")
     while IFS=$'\x1f' read -r sg ss sto; do
         [[ -n "$sg" ]] || continue
         sh=$(group_hat "$sg")
@@ -13902,6 +13918,7 @@ both_lists() {
 # Groups a restore found in another order than the config records, one per
 # line: "<window>\x1f<hat> / <group>\x1f<workspace ids, recorded order>".
 RESTORE_DRIFT=""
+RESTORE_HATS=""            # the hats this restore covers, one per line (#247)
 RESTORE_ORDER=ask          # ask, stored or current: --order
 
 # Settle the groups in RESTORE_DRIFT, once, after every hat: put the stored
@@ -14028,6 +14045,9 @@ cmd_restore() {
     fi
 
     local hat
+    # Which hats this restore covers: a session recorded by a hat outside it
+    # is not left for that hat to restore (#247).
+    RESTORE_HATS="$hats"
     while IFS= read -r hat; do
         [[ -z "$hat" ]] && continue
         local host dir
