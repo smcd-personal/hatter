@@ -379,9 +379,13 @@ out=$(cmd_next --json --here s2)
 expect "a session lost since the last read has one line" \
     "$(is "$(jq -r '.lost | map("\(.session_id): \(.why)") | join(", ")' <<<"$out")" "s1: cache gone cold: the next prompt writes 100k again")"
 expect "and is no longer queued" "$(is "$(order "$out")" "s3")"
+expect "counts: every session read, by status and cache state (#388)" \
+    "$(is "$(jq -c .counts <<<"$out")" "$(jq -c '[.entries[]] | {working: (map(select(.status == "working")) | length), warm: (map(select(.state == "warm")) | length), cold: (map(select(.state == "cold")) | length)}' "$q/snapshot.json")")"
+expect "counts: the cold one is counted, and a warm one" "$(is "$(jq -r '"\(.counts.cold) \(.counts.warm > 0)"' <<<"$out")" "1 true")"
 
 jq -c --argjson f "$((now - 200))" '.fetched = $f' "$q/snapshot.json" > "$work/s" && mv "$work/s" "$q/snapshot.json"
 out=$(cmd_next --json --here s2)
+expect "a stale snapshot counts nothing" "$(is "$(jq -r .counts <<<"$out")" "null")"
 expect "a stale snapshot offers nothing" "$(is "$(jq -r '"\(.stale) \(.queue | length) \(.lost | length)"' <<<"$out")" "true 0 0")"
 out=$(cmd_next --list --here s2)
 grep -q '^The queue is stale' <<<"$out" && r=y || r=n

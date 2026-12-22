@@ -29,6 +29,7 @@ or when a value changes meaning. Adding a field does not change it.
 | `age` | `now` less `fetched`: how far behind the queue may be |
 | `stale` | True when that read is over 3 minutes old, or there is none. A stale queue offers nothing: `queue`, `give_up`, `lost` and `short` are empty |
 | `visit` | Seconds one visit counts: 180 until 10 visits are measured, then their median (at least 30) |
+| `counts` | Every Claude session in the last read, whether or not it is queued: `{working, warm, cold}`, by status and by cache state. A working session is usually warm too. Null when stale |
 | `here` | Where the user is: `{session_id, hat, group, workspace}`, any of them null, or null when it is not known. The tab cmux has focused names the session by its tab name, else by its tmux window: cmux usually shows the title the agent set, not the window name |
 | `current` | The session the user is in, as an [entry](#entry), or null. It is never in `queue`. Its `step` comes from its time left, not slack, and is null unless its cache is warm |
 | `queue` | The sessions to attend to, in order. Each is an entry with `position`, from 1 |

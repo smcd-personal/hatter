@@ -11003,6 +11003,10 @@ queue_doc() {
                      let_go: (.let_go // false), why};
           {schema: $schema, now: $now, fetched: $f, age: (if $f == null then null else $now - $f end),
            stale: $old, visit: $visit, here: $h,
+           counts: (if $old then null
+                    else {working: ([$es[] | select(.status == "working")] | length),
+                          warm: ([$es[] | select(.state == "warm")] | length),
+                          cold: ([$es[] | select(.state == "cold")] | length)} end),
            current: (if $p.current == null then null else $p.current | pick end),
            let_go: [$p.let_go[] | pick + {let_go: true}],
            queue: [$p.queue[] | pick + {position}],
