@@ -345,12 +345,15 @@ env PATH="$work/bin:$PATH" XDG_CONFIG_HOME="$work/cfg" TMPDIR="$work" STUB_DIR="
 # cmux-calls.awk lists every cmux call as "<line> <function> <tool> <verb>",
 # wherever it sits in a command and never in a comment, string or heredoc. Only
 # reads may call cmux directly. focus_restore is the restore itself, and
-# cmux_change and cmux_json pass on a verb they were given ("?").
-reads='^(list-windows|tree|events|read-screen|identify|list-status|sidebar-state|list-panes|list-pane-surfaces|list-panels|current-window|current-workspace|workspace list|workspace-group list|rpc remote\.tmux\.pane_surfaces|rpc remote\.tmux\.state)$'
+# cmux_change and cmux_json pass on a verb they were given ("?"). armed_start
+# starts the one focus call hatter next --armed is for.
+reads='^(list-windows|tree|events|read-screen|identify|list-status|sidebar-state|list-panes|list-pane-surfaces|list-panels|current-window|current-workspace|workspace list|workspace-group list|rpc remote\.tmux\.pane_surfaces|rpc remote\.tmux\.state|rpc system\.tree)$'
 bare() {
     awk -f "$here/cmux-calls.awk" "$1" | awk -F '\t' -v r="$reads" '
         $4 ~ r { next }
         $2 == "focus_restore" && $4 ~ /^(focus-window|select-workspace|focus-pane|focus-panel)$/ { next }
+        # Started ahead, sent only by next_go, after focus_on_purpose (#396).
+        $2 == "armed_start" && $4 == "rpc surface.focus" { next }
         ($2 == "cmux_change" || $2 == "cmux_json") && $4 == "?" { next }
         { print }'
 }

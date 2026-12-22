@@ -380,6 +380,14 @@ key is written as modifiers and a key joined by `+`, such as
 Option key. A key another app already holds is refused, and the keys before
 stay in force.
 
+Next is started before it is asked for: while a key is set for it, the app
+keeps one `hatter next --armed` waiting, which has already connected to cmux,
+and a press only tells it to go. cmux hangs up after 30 seconds, so it
+connects afresh every 20 while someone is at the machine. The app starts another after each press,
+every 10 minutes, and when `hatter` is replaced; when none is waiting, a press
+runs a plain `hatter next`. The cmux CLI does its own authentication, so
+neither the app nor hatter ever holds cmux's socket password.
+
 cmux has no key of its own for these. Its shortcuts bind cmux's own actions;
 a custom `command` action (a nightly feature) runs in the focused terminal
 or a new tab, which would type into the session in front or open a tab per

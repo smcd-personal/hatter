@@ -12,6 +12,8 @@
 #   - a stale target (cmux no longer shows its tab) is read again and picked
 #     afresh; one cmux never shows gives up without moving
 #   - a client that cannot focus prints the target and records nothing
+#   - armed, the calls made ahead are used, plain ones stand in when cmux has
+#     restarted, and a run never told to go does nothing and holds no lock
 #   - the passed file keeps one line a session, and drops old lines
 #
 # Needs bash and jq.
@@ -240,6 +242,129 @@ expect "passed: one line a session, old and broken lines dropped" \
     "$(is "$(awk '{print $1}' "$q/passed" | tr '\n' ' ')" "s9 s2 ")"
 queue_mark_passed 'bad id;x'
 expect "passed: an id that is not one is not written" "$(is "$(grep -c bad "$q/passed")" "0")"
+
+# --- armed (#396) --------------------------------------------------------------
+# Real processes this time: a stub cmux on PATH, whose rpc with "-" waits for
+# its params to end, as the CLI does. Calls made ahead log as "armed", the
+# rest as "plain". Each run is capped, so a call left waiting fails the test.
+stub="$work/stub"; mkdir -p "$stub"
+printf '%s' "$fixture_tree" | jq -c '.windows |= map(del(.active)) | .active = {window_id: "WIN1"}' > "$work/tree.rpc"
+printf '%s' "$fixture_tree" > "$work/tree.cli"
+cat > "$stub/cmux" <<'STUB'
+#!/usr/bin/env bash
+[[ "$1" != --id-format ]] || shift 2
+how=plain; params=""; [[ "$1" != rpc ]] || params="${3:-}"
+if [[ "$1" == rpc && "$params" == - ]]; then
+    how=armed; params=$(cat)
+    [[ ! -e "$STUB_DIR/gone" ]] || exit 1
+fi
+[[ "$1" == rpc ]] && what="$2" || what="$*"
+echo "$how $what $params" >> "$STUB_DIR/calls"
+case "$what" in
+    system.tree) cat "$STUB_DIR/tree.rpc" ;;
+    tree*) cat "$STUB_DIR/tree.cli" ;;
+    remote.tmux.pane_surfaces) cat "$STUB_DIR/maps/$(jq -r .session <<<"$params")" ;;
+    surface.focus|focus-panel*) echo '{"ok":true}' ;;
+    *) exit 1 ;;
+esac
+STUB
+chmod +x "$stub/cmux"
+armed() { # armed <what to send>: one real armed run
+    printf "$1" | STUB_DIR="$work" PATH="$stub:$PATH" TMPDIR="$work/tmp" \
+        perl -e 'alarm 20; exec @ARGV' /bin/bash "$root/bin/hatter" next --armed 2>&1
+}
+said() { cut -d' ' -f1,2 "$calls" 2>/dev/null | sort | uniq -c | awk '{print $2, $3, $1}' | tr '\n' ';'; }
+moves_plain() { sed -n 's/^plain focus-panel --panel //p' "$calls" | tr -d ' '; }
+# The stub says someone is there, whatever the machine the test runs on says.
+printf '#!/bin/sh\necho "  \\"HIDIdleTime\\" = 1000000000"\n' > "$stub/ioreg"; chmod +x "$stub/ioreg"
+mkdir -p "$work/tmp"
+
+fresh warm; reset
+out=$(armed 'go\n')
+expect "armed: goes to the head" "$(is "$(head -n 1 <<<"$out" | mins)" "Next: h1 / G / w1 / one (waiting, Nm left, calm)")"
+expect "armed: every call was made ahead, one map for the one workspace" \
+    "$(is "$(said)" "armed remote.tmux.pane_surfaces 1;armed surface.focus 1;armed system.tree 1;")"
+expect "armed: the focus call names the tab" "$(is "$(sed -n 's/^armed surface.focus //p' "$calls")" '{"surface_id":"SF-ONE"}')"
+expect "armed: records where it left from" "$(is "$(cat "$q/back")" "WIN1|WS1|P1|SF-TWO")"
+expect "armed: marks the session it left" "$(is "$(awk '{print $1}' "$q/passed")" "s2")"
+
+# The user on s1 under a title of the agent's own, and the head in another
+# workspace: both maps are used.
+fresh warm warm cold; reset
+jq -c '(.windows[0].workspaces[0].panes[0].surfaces) |= map(.title = "* agent" | .selected_in_pane = (.id == "SF-ONE"))' \
+    "$work/tree.rpc" > "$work/t" && cp "$work/tree.rpc" "$work/tree.keep" && mv "$work/t" "$work/tree.rpc"
+armed 'go\n' >/dev/null
+expect "armed: two maps when the head is in another workspace" \
+    "$(is "$(said)" "armed remote.tmux.pane_surfaces 2;armed surface.focus 1;armed system.tree 1;")"
+expect "armed: and goes there" "$(is "$(sed -n 's/^armed surface.focus //p' "$calls")" '{"surface_id":"SF-THREE"}')"
+mv "$work/tree.keep" "$work/tree.rpc"
+
+# cmux restarted while armed: every armed call fails, and plain ones do it.
+fresh warm; reset; : > "$work/gone"
+out=$(armed 'go\n'); rm -f "$work/gone"
+expect "armed, cmux restarted since: plain calls make the move" \
+    "$(is "$(grep -c '^armed' "$calls")|$(moves_plain)" "0|SF-ONE")"
+
+# A stale snapshot: the read in between must not keep the calls waiting.
+fresh warm; reset
+jq -c '.fetched -= 400' "$q/snapshot.json" > "$work/s" && mv "$work/s" "$q/snapshot.json"
+before=$(date +%s); armed 'go\n' >/dev/null; took=$(( $(date +%s) - before ))
+expect "armed, stale snapshot: ends by itself" "$(is "$(( took < 18 ))" "1")"
+
+# A copy old enough to refresh in the background, and a slow server: the move
+# does not wait for the read. The read starts with the word, so a move that
+# waits takes at least as long as the server.
+fresh warm; reset
+jq -c '.fetched -= 70' "$q/snapshot.json" > "$work/s" && mv "$work/s" "$q/snapshot.json"
+touch -t "$(date -r "$(( $(date +%s) - 70 ))" +%Y%m%d%H%M.%S 2>/dev/null || date -d '-70 seconds' +%Y%m%d%H%M.%S)" "$q/snapshot.json"
+printf '#!/bin/sh\necho x >> "%s/ssh-ran"\nsleep 9\nexit 255\n' "$work" > "$stub/ssh"; chmod +x "$stub/ssh"
+before=$(date +%s); armed 'go\n' >/dev/null; took=$(( $(date +%s) - before ))
+expect "armed, a background read under way: the move does not wait for it" "$(is "$(( took < 7 ))" "1")"
+expect "armed, a background read under way: still by calls made ahead" \
+    "$(is "$(said)" "armed remote.tmux.pane_surfaces 1;armed surface.focus 1;armed system.tree 1;")"
+for _ in 1 2 3 4 5 6 7 8 9 10; do [[ -s "$work/ssh-ran" ]] && break; sleep 0.3; done
+expect "armed, a background read under way: there was one" "$(is "$([[ -s "$work/ssh-ran" ]] && echo yes)" "yes")"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do [[ -d "$q/.lock" ]] || break; sleep 1; done
+rm -f "$stub/ssh"
+
+# Never told to go: nothing happens, and the waiting calls are ended before
+# their params are, or cmux would get a focus call with none.
+fresh warm; reset
+armed '' >/dev/null; armed 'stop\n' >/dev/null
+expect "armed, never told to go: asks cmux nothing" "$(is "$(cat "$calls")" "")"
+expect "armed, never told to go: records nothing" "$(is "$([[ -e "$q/back" || -e "$q/passed" ]] && echo written || echo none)" "none")"
+
+# cmux hangs up on a call left waiting: they are renewed, and the move made
+# after that still uses calls made ahead.
+fresh warm; reset
+out=$( { sleep 5; printf 'go\n'; } | STUB_DIR="$work" PATH="$stub:$PATH" TMPDIR="$work/tmp" HATTER_ARMED_RENEW=3 \
+    perl -e 'alarm 20; exec @ARGV' /bin/bash "$root/bin/hatter" next --armed 2>&1)
+expect "armed for longer than a renewal: still goes, by calls made ahead" \
+    "$(is "$(said)" "armed remote.tmux.pane_surfaces 1;armed surface.focus 1;armed system.tree 1;")"
+
+# Nobody at the machine: no calls are kept, and a move uses plain ones.
+printf '#!/bin/sh\necho "  \\"HIDIdleTime\\" = 900000000000"\n' > "$stub/ioreg"; chmod +x "$stub/ioreg"
+fresh warm; reset
+armed 'go\n' >/dev/null
+expect "armed with nobody there: plain calls make the move" "$(is "$(grep -c '^armed' "$calls")|$(moves_plain)" "0|SF-ONE")"
+printf '#!/bin/sh\necho "  \\"HIDIdleTime\\" = 1000000000"\n' > "$stub/ioreg"
+
+# While it waits it holds no lock: another hatter can write the config.
+mkfifo "$work/hold"
+armed_wait() { STUB_DIR="$work" PATH="$stub:$PATH" TMPDIR="$work/tmp" perl -e 'alarm 20; exec @ARGV' \
+    /bin/bash "$root/bin/hatter" next --armed < "$work/hold" >/dev/null 2>&1; }
+armed_wait & waiter=$!
+exec 7> "$work/hold"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    ls "$work"/tmp/hatter-armed.*/focus >/dev/null 2>&1 && break; sleep 0.2
+done
+expect "armed and waiting: ready" "$(is "$(ls "$work"/tmp/hatter-armed.*/focus 2>/dev/null | wc -l | tr -d ' ')" "1")"
+expect "armed and waiting: no config lock is held" "$(is "$(hatter_lock 1 >/dev/null 2>&1 && echo free || echo held)" "free")"
+hatter_unlock
+exec 7>&-; wait "$waiter" 2>/dev/null
+left=0; for x in "$work"/tmp/hatter-armed.*; do [[ -e "$x" ]] && left=$((left + 1)); done
+expect "armed: no scratch directory is left" "$(is "$left" "0")"
+expect "armed: goes with nothing else" "$(is "$( (cmd_next --armed --refresh) 2>&1 )" "error: --armed goes alone")"
 
 left=0; for x in "$q"/.go.*; do [[ -e "$x" ]] && left=$((left + 1)); done
 expect "nothing left behind in the queue directory" "$(is "$left" "0")"

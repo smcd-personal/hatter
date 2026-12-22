@@ -1723,6 +1723,7 @@ focus_restore() {
 hatter_on_exit() {
     local rc="${1:-0}"
     set +e
+    armed_stop
     # --focus asks to stay where a run went, which only means anything when it
     # got there: a run that failed goes back.
     [[ "$rc" == 0 ]] || HATTER_FOCUS_KEEP=0
@@ -1732,8 +1733,100 @@ hatter_on_exit() {
 }
 
 cmux_pane_map() {
-    cmux rpc remote.tmux.pane_surfaces \
-        "$(jq -nc --arg h "$1" --arg s "$2" '{host: $h, session: $s}')" 2>/dev/null
+    local p
+    p=$(jq -nc --arg h "$1" --arg s "$2" '{host: $h, session: $s}')
+    armed_call map1 "$p" || armed_call map2 "$p" || cmux rpc remote.tmux.pane_surfaces "$p" 2>/dev/null
+}
+
+# Armed cmux calls (#396). A cmux CLI call takes about 140 ms, nearly all of
+# it spent connecting and authenticating; the answer itself takes a few. Given
+# "-" for its params, `cmux rpc` connects first and then waits for them on
+# stdin, for up to 30 seconds: then cmux hangs up. So hatter next --armed
+# starts the calls a move needs ahead of time, renews them (ARMED_RENEW),
+# and each then answers in a few ms. The CLI does its own authentication:
+# hatter never sees the socket password.
+#
+# Four calls, each good for one use, by name, with the descriptor that feeds
+# it: tree 4, map1 5, map2 6, focus 9. (3, 7 and 8 are used elsewhere.)
+ARMED_DIR=""      # its directory while armed, else empty: every call is a plain one
+ARMED_PIDS=()
+ARMED_RENEW=${HATTER_ARMED_RENEW:-20}   # seconds; at least 3, and under cmux's 30
+ARMED_AWAY=120                          # nobody at the machine for this long: none are kept
+
+# Seconds since the last key or mouse; 0 where the system does not say.
+user_idle() {
+    local n=""
+    if command -v ioreg >/dev/null 2>&1; then
+        n=$(ioreg -rd1 -c IOHIDSystem 2>/dev/null | awk '/"HIDIdleTime"/ { print int($NF / 1000000000); exit }')
+    fi
+    [[ "$n" =~ ^[0-9]+$ ]] && echo "$n" || echo 0
+}
+
+# armed_start: start the four. Fails, with nothing left running, without cmux.
+armed_start() {
+    local n
+    have_cmux || return 1
+    ARMED_DIR=$(mktemp -d "${TMPDIR:-/tmp}/hatter-armed.XXXXXX") || { ARMED_DIR=""; return 1; }
+    for n in tree map1 map2 focus; do
+        mkfifo -m 600 "$ARMED_DIR/$n.in" || { armed_stop; return 1; }
+    done
+    # Each closes the descriptors opened before it: one left open in another
+    # child would keep a call waiting for the end of its params.
+    ( exec cmux rpc system.tree - ) < "$ARMED_DIR/tree.in" > "$ARMED_DIR/tree" 2>/dev/null &
+    ARMED_PIDS[4]=$!; exec 4> "$ARMED_DIR/tree.in"
+    ( exec 4>&-; exec cmux rpc remote.tmux.pane_surfaces - ) < "$ARMED_DIR/map1.in" > "$ARMED_DIR/map1" 2>/dev/null &
+    ARMED_PIDS[5]=$!; exec 5> "$ARMED_DIR/map1.in"
+    ( exec 4>&- 5>&-; exec cmux rpc remote.tmux.pane_surfaces - ) < "$ARMED_DIR/map2.in" > "$ARMED_DIR/map2" 2>/dev/null &
+    ARMED_PIDS[6]=$!; exec 6> "$ARMED_DIR/map2.in"
+    ( exec 4>&- 5>&- 6>&-; exec cmux rpc surface.focus - ) < "$ARMED_DIR/focus.in" > "$ARMED_DIR/focus" 2>/dev/null &
+    ARMED_PIDS[9]=$!; exec 9> "$ARMED_DIR/focus.in"
+}
+
+# armed_call <name> <params>: use that call and print its answer. Fails when
+# not armed, when it was used already, and when cmux refused or has gone, and
+# then the caller makes a plain call. Run it in hatter's own shell, not in a
+# pipe or $( ): the descriptor has to be closed here for cmux to go on.
+armed_call() {
+    local fd rc=0
+    [[ -n "$ARMED_DIR" ]] || return 1
+    case "$1" in tree) fd=4 ;; map1) fd=5 ;; map2) fd=6 ;; focus) fd=9 ;; *) return 1 ;; esac
+    [[ -n "${ARMED_PIDS[$fd]:-}" ]] || return 1
+    # A call that has ended has no reader: writing to it would end hatter.
+    if kill -0 "${ARMED_PIDS[$fd]}" 2>/dev/null; then
+        ( trap '' PIPE; printf '%s' "$2" >&"$fd" ) 2>/dev/null || rc=1
+    else
+        rc=1
+    fi
+    case "$fd" in 4) exec 4>&- ;; 5) exec 5>&- ;; 6) exec 6>&- ;; 9) exec 9>&- ;; esac
+    wait "${ARMED_PIDS[$fd]}" 2>/dev/null || rc=1
+    ARMED_PIDS[$fd]=""
+    [[ "$rc" == 0 && -s "$ARMED_DIR/$1" ]] || return 1
+    cat "$ARMED_DIR/$1"
+}
+
+# armed_shut: let go of the descriptors in a subshell, before it starts
+# anything that may outlive the next armed call (a refresh in the background,
+# the shared ssh it opens): held open there, cmux would wait on them until it
+# ended. It has to be an exec in a subshell of its own. Redirections on a
+# function call leave copies bash saved open in every subshell it starts.
+armed_shut() { [[ -z "$ARMED_DIR" ]] || exec 4>&- 5>&- 6>&- 9>&-; }
+
+# armed_stop: end the calls not used. They are killed before their params are
+# closed: a call whose params just end would run with none.
+armed_stop() {
+    local fd
+    [[ -n "$ARMED_DIR" ]] || return 0
+    for fd in 4 5 6 9; do
+        [[ -z "${ARMED_PIDS[$fd]:-}" ]] || kill -9 "${ARMED_PIDS[$fd]}" 2>/dev/null || true
+    done
+    for fd in 4 5 6 9; do
+        [[ -z "${ARMED_PIDS[$fd]:-}" ]] || wait "${ARMED_PIDS[$fd]}" 2>/dev/null || true
+    done
+    { exec 4>&- 5>&- 6>&- 9>&-; } 2>/dev/null || true
+    ARMED_PIDS=()
+    rm -f "$ARMED_DIR"/tree "$ARMED_DIR"/map1 "$ARMED_DIR"/map2 "$ARMED_DIR"/focus "$ARMED_DIR"/*.in
+    rmdir "$ARMED_DIR" 2>/dev/null || true
+    ARMED_DIR=""
 }
 
 # The tmux window ids of a mirrored workspace, one per line, in the order cmux
@@ -10804,7 +10897,10 @@ queue_refresh() {
 # not say or the tab is not one of hatter's. One jq: next runs on a key.
 queue_where_in() {
     jq -r --slurpfile snap "$1" '
-        (first(.windows[]? | select(.active == true) | . as $w
+        # The CLI marks the active window; the bare RPC (an armed call) only
+        # names it at the top.
+        .active.window_id? as $aw
+        | (first(.windows[]? | select(.active == true or ($aw != null and .active == null and .id == $aw)) | . as $w
                | .workspaces[]? | select(.selected == true) | . as $ws
                | .panes[]? | select(.focused == true) | . as $p
                | .surfaces[]? | select(.selected_in_pane == true)
@@ -11378,6 +11474,8 @@ cmd_next() {
             --list|--json)
                     [[ "$mode" == go || "$mode" == "${1#--}" ]] || die "$1 does not go with --${mode}"
                     mode=${1#--}; shift ;;
+            --armed) [[ "$mode" == go && $# -eq 1 ]] || die "--armed goes alone"
+                    mode=armed; shift ;;
             --refresh) refresh=1; shift ;;
             --here) [[ -n "${2:-}" ]] || die "--here needs a session id"
                     here=$(jq -nc --arg s "$2" '{session_id: $s}'); shift 2 ;;
@@ -11399,6 +11497,7 @@ cmd_next() {
     if [[ -z "$target" && -n "$here" ]]; then target=$(jq -r '.session_id' <<<"$here"); fi
     case "$mode" in
         go) next_go "$refresh" "$here"; return ;;
+        armed) [[ "$refresh$here" == 0 ]] || die "--armed goes alone"; next_armed; return ;;
         let-go) next_let_go "$target"; return ;;
         keep-warm) next_keep_warm "$target" "$yes"; return ;;
         stats) next_stats "$days"; return ;;
@@ -11468,6 +11567,18 @@ next_surface() {
     jq -r --arg w "$5" 'first(.panes[]? | select(.window_id == $w) | .surface_id) // empty' "$dir/m.$k" 2>/dev/null || true
 }
 
+# next_map <maps dir> <keys file> <hat> <workspace>: fetch the map next_surface
+# reads, when it is not there yet (an armed next asks for none up front).
+next_map() {
+    local dir="$1" k h w d
+    while IFS=$'\t' read -r k h w d; do
+        [[ "$h" == "$3" && "$w" == "$4" ]] || continue
+        [[ -n "$ARMED_DIR" && ! -s "$dir/m.$k" && -n "$d" ]] && ssh_dest_ok "$d" || return 0
+        cmux_pane_map "$d" "$w" </dev/null > "$dir/m.$k" || rm -f "$dir/m.$k"
+        return 0
+    done < "$2"
+}
+
 # focus_on_purpose <focus now, or ->: the move about to be made is the point
 # of the run, so nothing puts focus back on exit. Where focus is now is
 # recorded as already known ("-": not needed), so cmux_change does not spend
@@ -11512,11 +11623,11 @@ next_go() {
                    | [.key, .value[0], .value[1], $d] | @tsv)' "$snap" > "$keys" 2>/dev/null \
            && [[ "$(head -n 1 "$keys")" == fresh ]]; then
             if (( now - $(lock_mtime "$snap") > QUEUE_REFRESH_AFTER )); then
-                ( queue_refresh </dev/null >/dev/null 2>&1 & ) || true
+                ( armed_shut; queue_refresh </dev/null >/dev/null 2>&1 & ) || true
             fi
         elif (( reads++ < 2 )); then
             [[ "$refresh" == 1 ]] || echo "Reading the hats first: the queue is too old to go by." >&2
-            queue_refresh block
+            if [[ -n "$ARMED_DIR" ]]; then ( armed_shut; queue_refresh block ); else queue_refresh block; fi
             refresh=0
             continue
         else
@@ -11525,7 +11636,14 @@ next_go() {
             return 0
         fi
 
-        if have_cmux; then
+        if [[ -n "$ARMED_DIR" ]] && armed_call tree '{"all_windows":true}' > "$dir/tree"; then
+            # The maps are asked for as they are needed, two at most: the
+            # workspace in front, and the one gone to.
+            tree=$(cat "$dir/tree")
+        elif have_cmux; then
+            # Armed, but cmux has gone or restarted since, or this is a second
+            # round: plain calls from here on.
+            armed_stop
             ( cmux_json tree --all </dev/null > "$dir/tree" 2>/dev/null || rm -f "$dir/tree" ) &
             pids=("$!")
             while IFS=$'\t' read -r k h w d; do
@@ -11550,6 +11668,7 @@ next_go() {
                 if [[ -n "$h" ]]; then
                     # Through the environment: awk -v would read a backslash as an escape.
                     k=$(QH="${h%%$'\t'*}" QW="${h#*$'\t'}" awk -F '\t' '$2 == ENVIRON["QH"] && $3 == ENVIRON["QW"] { print $1; exit }' "$keys" 2>/dev/null)
+                    [[ -z "$k" ]] || next_map "$dir" "$keys" "${h%%$'\t'*}" "${h#*$'\t'}"
                     if [[ -n "$k" && -s "$dir/m.$k" ]]; then cp "$dir/m.$k" "$dir/m.here"
                     else queue_here_map "$here" "$dir/m.here"; fi
                     [[ -s "$dir/m.here" ]] && here=$(queue_here_by_surface "$snap" "$here" "${origin##*|}" "$dir/m.here")
@@ -11578,6 +11697,7 @@ next_go() {
             echo "This client cannot put a tab in front: go there by hand."
             return 0
         fi
+        next_map "$dir" "$keys" "$hat" "$ws"
         surface=$(next_surface "$dir" "$keys" "$hat" "$ws" "$wid")
         [[ -n "$surface" ]] && break
         # cmux does not show it: the snapshot is behind. Read again and pick
@@ -11595,7 +11715,8 @@ next_go() {
 
     next_clean "$dir"
     focus_on_purpose "${origin:--}"
-    cmux_change focus-panel --panel "$surface" >/dev/null 2>&1 </dev/null \
+    armed_call focus "{\"surface_id\":\"$surface\"}" >/dev/null \
+        || cmux_change focus-panel --panel "$surface" >/dev/null 2>&1 </dev/null \
         || die "cmux would not put $where in front"
     # A move from somewhere unknown leaves nothing to go back to: an older
     # record would send back to where an earlier next left from.
@@ -11608,6 +11729,34 @@ next_go() {
     stats_visit_close "$sid"
     stats_visit_open "$to"
     echo "Next: $where"
+}
+
+# hatter next --armed (#396): next, ready before it is asked for. It starts
+# the cmux calls the move needs, then waits for the word "go" on a line of
+# stdin and makes the move. Everything about the queue is read after the word.
+# Stdin ending, or any other word, ends it with nothing done. The calls are
+# renewed before cmux hangs up on them; a word that comes meanwhile waits in
+# the pipe. While nobody is at the machine none are kept, and a move just after
+# is made with plain calls. For a program
+# that holds a key, such as the desktop app; one run makes one move.
+next_armed() {
+    local word t
+    trap 'exit 143' TERM INT HUP
+    while :; do
+        (( $(user_idle) >= ARMED_AWAY )) || armed_start || true
+        t=$SECONDS word=""
+        IFS= read -r -t "$ARMED_RENEW" word && break
+        word=""
+        # bash 3.2's read says the same for time running out and for the end
+        # of stdin; the clock tells them apart. An end taken for the first
+        # shows at once on the next round.
+        (( SECONDS - t >= ARMED_RENEW - 1 )) || break
+        armed_stop
+    done
+    # In this shell, not a subshell: see armed_call. A run that dies in here
+    # ends its calls from the EXIT trap.
+    [[ "$word" != go ]] || next_go 0 ""
+    armed_stop
 }
 
 # hatter back: where the user was before the last next. Once: the record goes
@@ -21373,6 +21522,7 @@ hatter next --list | --json [--refresh] [--here <session id>]
 hatter next --let-go [<session>]
 hatter next --keep-warm [<session>] [--yes]
 hatter next --stats [--days N]
+hatter next --armed
 hatter back
 
 hatter next puts the session at the head of the queue in front: its window,
@@ -21455,6 +21605,12 @@ A session on a 5 minute cache is shown with its time left but never queued;
                  keep-warm prompts, visits and the visit length in use, and
                  idle compactions that were due and did not come. The records
                  stay on this machine (docs/next-json.md#files)
+
+  --armed        for a program that holds a key: get ready, wait for the word
+                 "go" on a line of stdin, then go to the head of the queue.
+                 Being ready saves the time cmux takes to let hatter in, so
+                 the move comes in well under 300 ms. One run makes one move;
+                 stdin ending instead ends it with nothing done
 
 <session> is a session id or its first 4 characters or more, a tab name, or
 <workspace>/<tab>; with none, the session in the tab cmux has focused (or the
@@ -22257,6 +22413,13 @@ case "$cmd" in
     # attach ends in exec, which skips the EXIT trap that would unlock.
     # sync takes the lock itself, only for its final write.
     rack|edit|list|ls|help|""|-h|--help|autosave|history|panel|attach|find|ps|state|resize|shortcuts|sync|_drag-plan|_leftover-plan|_drag-heal|_adopt-plan|_adopt-blank|_adopt-one|_hist-record|snooze|unsnooze|snoozed|hibernated|wake) ;;
+    # next and back never write the config, and an armed next (#396) waits for
+    # minutes: with the lock it would hold up every other hatter. The two that
+    # act on a session still take turns.
+    next|back)
+        case " $* " in
+            *" --let-go "*|*" --keep-warm "*) hatter_lock 20 || die "another hatter is writing the config - try again in a moment" ;;
+        esac ;;
     *) hatter_lock 20 || die "another hatter is writing the config - try again in a moment" ;;
 esac
 

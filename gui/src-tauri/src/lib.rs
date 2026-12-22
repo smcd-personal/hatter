@@ -5,7 +5,7 @@
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +19,7 @@ use tauri::{AppHandle, Emitter, Manager, Theme, WebviewUrl, WebviewWindowBuilder
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 pub mod actions;
+pub mod armed;
 pub mod panels;
 pub mod settings;
 pub mod shot;
@@ -110,12 +111,17 @@ fn capture(
     path: &OsString,
     args: &[&str],
     timeout: Duration,
-) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), String> {
-    let what = format!("hatter {}", args.join(" "));
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
+    let child = start(bin, path, args, Stdio::null())?;
+    finish(child, &format!("hatter {}", args.join(" ")), timeout)
+}
+
+/// Start `hatter <args>` with both outputs piped, in its own process group.
+fn start(bin: &Path, path: &OsString, args: &[&str], stdin: Stdio) -> Result<Child, String> {
     let mut cmd = Command::new(bin);
     cmd.args(args)
         .env("PATH", path)
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // Its own process group, so a run that is stopped takes what it started
@@ -125,9 +131,28 @@ fn capture(
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("could not run {}: {e}", bin.display()))?;
+    cmd.spawn()
+        .map_err(|e| format!("could not run {}: {e}", bin.display()))
+}
+
+/// Kill a run and everything it started, and wait for it.
+fn stop(child: &mut Child) {
+    #[cfg(unix)]
+    unsafe {
+        // The group's id is the child's pid (process_group(0)).
+        libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Wait for a run started with `start`, and return how it ended with its
+/// stdout and stderr.
+fn finish(
+    mut child: Child,
+    what: &str,
+    timeout: Duration,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
     // Read both pipes on their own threads, so a child that fills one pipe
     // can't stall while this thread waits on the clock.
     let mut out_pipe = child.stdout.take().expect("stdout is piped");
@@ -147,19 +172,13 @@ fn capture(
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if start.elapsed() >= timeout => {
-                #[cfg(unix)]
-                unsafe {
-                    // The group's id is the child's pid (process_group(0)).
-                    libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
-                }
-                let _ = child.kill();
-                let _ = child.wait();
+                stop(&mut child);
                 return Err(format!(
                     "{what} gave no answer in {}s, so it was stopped",
                     timeout.as_secs()
                 ));
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(e) => return Err(format!("lost track of hatter: {e}")),
         }
     };
@@ -177,8 +196,11 @@ pub fn run_hatter(
     args: &[&str],
     timeout: Duration,
 ) -> Result<Vec<u8>, String> {
-    let what = format!("hatter {}", args.join(" "));
-    let (status, stdout, stderr) = capture(bin, path, args, timeout)?;
+    answer(&format!("hatter {}", args.join(" ")), capture(bin, path, args, timeout)?)
+}
+
+/// A finished run's stdout, or its failure with the start of its stderr.
+fn answer(what: &str, (status, stdout, stderr): (ExitStatus, Vec<u8>, Vec<u8>)) -> Result<Vec<u8>, String> {
     if !status.success() {
         let code = status
             .code()
@@ -686,6 +708,8 @@ struct Keys {
     bound: Mutex<Vec<(Shortcut, &'static str)>>,
     /// A key's run is under way: another press waits for none, it is dropped.
     busy: AtomicBool,
+    /// The `hatter next` started ahead of the key (#396).
+    next: armed::Armed,
     /// Why a key in the settings is not in force, if one isn't.
     problem: Mutex<Option<String>>,
 }
@@ -734,7 +758,32 @@ fn bind_keys(app: &AppHandle, s: &Settings) -> Result<(), String> {
     }
     *keys.bound.lock().expect("keys lock") = want;
     *keys.problem.lock().expect("keys lock") = None;
+    // Off the main thread: starting a process here could hold up the window.
+    let app = app.clone();
+    std::thread::spawn(move || keep_armed(&app));
     Ok(())
+}
+
+/// Have a `hatter next` ready while a key is set for it, and none otherwise.
+fn keep_armed(app: &AppHandle) {
+    let keys = app.state::<Keys>();
+    let wanted = keys.bound.lock().expect("keys lock").iter().any(|(_, a)| *a == "next");
+    if !wanted {
+        keys.next.drop_it();
+    } else if let Ok((bin, path)) = locate() {
+        keys.next.keep(&bin, &path);
+    }
+}
+
+/// How often the waiting run is looked at.
+const ARMED_CHECK: Duration = Duration::from_secs(20);
+
+/// Keep it ready for as long as the app runs.
+fn watch_armed(app: AppHandle) {
+    loop {
+        std::thread::sleep(ARMED_CHECK);
+        keep_armed(&app);
+    }
 }
 
 /// The arguments a key's action runs, from the fixed list.
@@ -774,13 +823,20 @@ fn on_key(app: &AppHandle, sc: &Shortcut) {
             }
         }
         let _done = Done(app.clone());
-        let r = locate().and_then(|(bin, path)| run_hatter(&bin, &path, args, KEY_TIMEOUT));
+        let ready = if action == "next" { app.state::<Keys>().next.go(KEY_TIMEOUT) } else { None };
+        let r = ready.unwrap_or_else(|| {
+            locate().and_then(|(bin, path)| run_hatter(&bin, &path, args, KEY_TIMEOUT))
+        });
         let said = key_said(&r);
         if let Err(e) = &r {
             eprintln!("hatter {action}: {e}");
         }
         if let Some(tray) = app.tray_by_id("main") {
             let _ = tray.set_tooltip(Some(if said.is_empty() { "hatter".to_string() } else { format!("hatter: {said}") }));
+        }
+        // The next press can come while this starts: it waits in the pipe.
+        if action == "next" {
+            keep_armed(&app);
         }
     });
 }
@@ -973,6 +1029,8 @@ pub fn run() {
                 }
             }
             let handle = app.handle().clone();
+            std::thread::spawn(move || watch_armed(handle));
+            let handle = app.handle().clone();
             std::thread::spawn(move || watch_panels(handle));
 
             let show = MenuItem::with_id(app, "show", "Show hatter", true, None::<&str>)?;
@@ -1038,8 +1096,13 @@ pub fn run() {
                 }
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running the hatter app");
+        .build(tauri::generate_context!())
+        .expect("error while running the hatter app")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                app.state::<Keys>().next.drop_it();
+            }
+        });
 }
 
 #[cfg(all(test, unix))]
