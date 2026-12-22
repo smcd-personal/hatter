@@ -1,0 +1,93 @@
+{
+  "schema": 1,
+  "now": 1767268800,
+  "fetched": 1767268780,
+  "age": 20,
+  "stale": false,
+  "visit": 180,
+  "counts": {
+    "working": 1,
+    "warm": 4,
+    "cold": 2
+  },
+  "here": {
+    "session_id": null,
+    "hat": "dev",
+    "group": null,
+    "workspace": "scratch"
+  },
+  "current": null,
+  "let_go": [],
+  "queue": [
+    {
+      "session_id": "00000000-0000-0000-0000-000000000004",
+      "hat": "dev",
+      "group": "Web app",
+      "workspace": "webapp-docs",
+      "tab": "guide",
+      "window_id": "@4",
+      "status": "waiting",
+      "left": 2580,
+      "slack": 2400,
+      "step": "calm",
+      "loss": "context",
+      "ctx": 231000,
+      "recache_tokens": 231000,
+      "ttl": 3600,
+      "band": "idle",
+      "passed": false,
+      "held": false,
+      "let_go": false,
+      "why": "earliest deadline",
+      "position": 1
+    },
+    {
+      "session_id": "00000000-0000-0000-0000-000000000006",
+      "hat": "dev",
+      "group": "Web app",
+      "workspace": "webapp-docs",
+      "tab": "release notes",
+      "window_id": "@11",
+      "status": "question",
+      "left": 3120,
+      "slack": 2760,
+      "step": "calm",
+      "loss": "money",
+      "ctx": 168000,
+      "recache_tokens": 168000,
+      "ttl": 3600,
+      "band": "heavy",
+      "passed": false,
+      "held": false,
+      "let_go": false,
+      "why": "same group",
+      "position": 2
+    }
+  ],
+  "overload": false,
+  "give_up": [],
+  "lost": [],
+  "short": [
+    {
+      "session_id": "00000000-0000-0000-0000-000000000001",
+      "hat": "dev",
+      "group": "Web app",
+      "workspace": "webapp-api",
+      "tab": "auth refactor",
+      "window_id": "@2",
+      "status": "approval",
+      "left": 180,
+      "slack": 180,
+      "step": "soon",
+      "loss": "money",
+      "ctx": 142000,
+      "recache_tokens": 142000,
+      "ttl": 300,
+      "band": "light",
+      "passed": false,
+      "held": false,
+      "let_go": false,
+      "why": "5 minute cache: too short to queue"
+    }
+  ]
+}

@@ -216,6 +216,15 @@ expect "overload names every session to give up" \
 out=$(plan '[E("a"; 3000), E("b"; 1000)]')
 expect "no overload when all can be reached" "$(is "$(jq -r '"\(.overload) \(.give_up | length)"' <<<"$out")" "false 0")"
 
+# Under a visit left (#388): given up even alone, but marked, since going
+# there now can still save it. One given up for the others' sake is not.
+under() { jq -r '[.give_up[] | "\(.session_id) \(.under_visit) \(.why)"] | join(", ")' <<<"$1"; }
+expect "under a visit left, alone: given up and marked" \
+    "$(is "$(under "$(plan '[E("a"; 179)]')")" "a true less than a visit left: only going now can save it")"
+expect "a whole visit left, alone: queued" "$(is "$(order "$(plan '[E("a"; 180)]')")" "a")"
+expect "given up for the others: not marked" \
+    "$(is "$(under "$(plan '[E("a"; 240), E("b"; 240) + {recache_tokens: 200000}]')")" "a false cannot be reached with the others in time; least to lose")"
+
 # Steps, from slack (time left less 180 for a lone session).
 # A session with less than a visit left cannot be reached: it is to give up.
 step() { jq -r '(.queue[0].step // .give_up[0].step // .lost[0].step)' <<<"$(plan "[E(\"a\"; $1)]")"; }
@@ -379,9 +388,13 @@ out=$(cmd_next --json --here s2)
 expect "a session lost since the last read has one line" \
     "$(is "$(jq -r '.lost | map("\(.session_id): \(.why)") | join(", ")' <<<"$out")" "s1: cache gone cold: the next prompt writes 100k again")"
 expect "and is no longer queued" "$(is "$(order "$out")" "s3")"
+expect "counts: every session read, by status and cache state (#388)" \
+    "$(is "$(jq -c .counts <<<"$out")" "$(jq -c '[.entries[]] | {working: (map(select(.status == "working")) | length), warm: (map(select(.state == "warm")) | length), cold: (map(select(.state == "cold")) | length)}' "$q/snapshot.json")")"
+expect "counts: the cold one is counted, and a warm one" "$(is "$(jq -r '"\(.counts.cold) \(.counts.warm > 0)"' <<<"$out")" "1 true")"
 
 jq -c --argjson f "$((now - 200))" '.fetched = $f' "$q/snapshot.json" > "$work/s" && mv "$work/s" "$q/snapshot.json"
 out=$(cmd_next --json --here s2)
+expect "a stale snapshot counts nothing" "$(is "$(jq -r .counts <<<"$out")" "null")"
 expect "a stale snapshot offers nothing" "$(is "$(jq -r '"\(.stale) \(.queue | length) \(.lost | length)"' <<<"$out")" "true 0 0")"
 out=$(cmd_next --list --here s2)
 grep -q '^The queue is stale' <<<"$out" && r=y || r=n
@@ -411,6 +424,21 @@ expect "--refresh waits out a held lock and reads" "$(is "$(( $(jq -r .fetched "
 echo 'not json' > "$q/snapshot.json"
 queue_refresh
 expect "a corrupt snapshot is replaced, not kept" "$(is "$(jq -r '.entries | length' "$q/snapshot.json")" "3")"
+
+# --no-refresh (#388): an old copy is gone by and starts no read; without it
+# the same copy starts one in the background.
+queue_refresh() { : > "$work/read"; }
+touch -t 202001010000 "$q/snapshot.json"
+rm -f "$work/read"; cmd_next --json --no-refresh >/dev/null; sleep 1
+expect "--no-refresh starts no read of an old copy" "$([[ ! -e "$work/read" ]] && echo y || echo n)"
+cmd_next --json >/dev/null
+for _ in 1 2 3 4 5 6 7 8 9 10; do [[ -e "$work/read" ]] && break; sleep 0.3; done
+expect "without it an old copy starts one" "$([[ -e "$work/read" ]] && echo y || echo n)"
+for a in "" "--json --refresh" "--let-go s2"; do
+    # shellcheck disable=SC2086
+    ( cmd_next --no-refresh $a ) >/dev/null 2>&1 && r=n || r=y
+    expect "--no-refresh is refused with '$a'" "$r"
+done
 
 # No snapshot: said so, with the read left to the background (stubbed here).
 queue_refresh() { :; }

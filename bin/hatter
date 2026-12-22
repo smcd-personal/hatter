@@ -10663,7 +10663,11 @@ def q_reachable($v):
         .keep += [$e]
         | if $e.left - (.keep | length) * $v < 0 then
             (.keep | min_by([q_value, -.left])) as $m
-            | .drop += [$m | .why = "cannot be reached with the others in time; least to lose"]
+            # Under one visit of its own left, it goes whatever else is queued,
+            # but going there now may still save it: that is not too late.
+            | .drop += [$m | .under_visit = (.left < $v)
+                        | .why = (if .under_visit then "less than a visit left: only going now can save it"
+                                  else "cannot be reached with the others in time; least to lose" end)]
             | .keep |= map(select(.session_id != $m.session_id))
           else . end);
 
@@ -11003,11 +11007,15 @@ queue_doc() {
                      let_go: (.let_go // false), why};
           {schema: $schema, now: $now, fetched: $f, age: (if $f == null then null else $now - $f end),
            stale: $old, visit: $visit, here: $h,
+           counts: (if $old then null
+                    else {working: ([$es[] | select(.status == "working")] | length),
+                          warm: ([$es[] | select(.state == "warm")] | length),
+                          cold: ([$es[] | select(.state == "cold")] | length)} end),
            current: (if $p.current == null then null else $p.current | pick end),
            let_go: [$p.let_go[] | pick + {let_go: true}],
            queue: [$p.queue[] | pick + {position}],
            overload: $p.overload,
-           give_up: [$p.give_up[] | pick],
+           give_up: [$p.give_up[] | pick + {under_visit}],
            # Only losses a refresh confirmed: a session past its deadline in
            # this copy may have had a request since it was read.
            # A session let go raises nothing at its deadline (#389).
@@ -11468,7 +11476,7 @@ next_stats() {
 }
 
 cmd_next() {
-    local mode=go refresh=0 here="" now age visit visit_hi quiet passed urgent hold letgo snap doc target="" yes=0 days=7
+    local mode=go refresh=0 reads=1 here="" now age visit visit_hi quiet passed urgent hold letgo snap doc target="" yes=0 days=7
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --list|--json)
@@ -11477,6 +11485,7 @@ cmd_next() {
             --armed) [[ "$mode" == go && $# -eq 1 ]] || die "--armed goes alone"
                     mode=armed; shift ;;
             --refresh) refresh=1; shift ;;
+            --no-refresh) reads=0; shift ;;
             --here) [[ -n "${2:-}" ]] || die "--here needs a session id"
                     here=$(jq -nc --arg s "$2" '{session_id: $s}'); shift 2 ;;
             --let-go|--keep-warm)
@@ -11493,6 +11502,10 @@ cmd_next() {
     done
     [[ "$yes" == 0 || "$mode" == keep-warm ]] || die "--yes goes with --keep-warm"
     [[ "$days" == 7 || "$mode" == stats ]] || die "--days goes with --stats"
+    if [[ "$reads" == 0 ]]; then
+        [[ "$mode" == list || "$mode" == json ]] || die "--no-refresh goes with --list or --json"
+        [[ "$refresh" == 0 ]] || die "--no-refresh does not go with --refresh"
+    fi
     # The box and the app name the session they are about with --here.
     if [[ -z "$target" && -n "$here" ]]; then target=$(jq -r '.session_id' <<<"$here"); fi
     case "$mode" in
@@ -11510,7 +11523,7 @@ cmd_next() {
         now=$(date +%s)
         age=$(( now - $(lock_mtime "$snap") ))
         # In the background, so this read never waits on a server.
-        if [[ ! -s "$snap" ]] || (( age > QUEUE_REFRESH_AFTER )); then
+        if [[ "$reads" == 1 ]] && { [[ ! -s "$snap" ]] || (( age > QUEUE_REFRESH_AFTER )); }; then
             ( queue_refresh </dev/null >/dev/null 2>&1 & ) || true
         fi
     fi
@@ -21518,7 +21531,7 @@ USAGE
     ;;
     next) cat <<'USAGE'
 hatter next [--refresh] [--here <session id>]
-hatter next --list | --json [--refresh] [--here <session id>]
+hatter next --list | --json [--refresh | --no-refresh] [--here <session id>]
 hatter next --let-go [<session>]
 hatter next --keep-warm [<session>] [--yes]
 hatter next --stats [--days N]
@@ -21580,6 +21593,8 @@ A session on a 5 minute cache is shown with its time left but never queued;
   --list         the queue, for people
   --json         the queue as JSON, for programs (docs/next-json.md)
   --refresh      read the hats first and wait for it
+  --no-refresh   with --list or --json: go by the copy there is, however old,
+                 and start no read of the hats
   --here <id>    count this Claude session as the one you are in, rather
                  than the tab cmux has focused
   --let-go [<session>]

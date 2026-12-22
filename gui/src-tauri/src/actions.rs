@@ -16,7 +16,7 @@ pub struct Action {
     /// The command after `hatter`. `{x}` is a value the page must give,
     /// `{x?}` one it may leave out, which drops the hole.
     pub argv: &'static str,
-    /// For an action that removes something: the holes whose values, joined
+    /// For an action that removes something, or types into a session: the holes whose values, joined
     /// by spaces, the page must send again as `confirm` ("dev claude"). The
     /// preview needs no confirm; the run does, and the page adds it only from
     /// the button that names what goes, so a removal can't start from any
@@ -52,6 +52,16 @@ pub const ACTIONS: &[Action] = &[
     a("sync", "sync", None, 300),
     a("panel.reattach", "panel reattach {event}", None, 180),
     a("panel.dismiss", "panel dismiss {event}", None, 30),
+    // The queue (#388). Next may read the hats first, when the queue is old.
+    a("queue.next", "next", None, 60),
+    a("queue.back", "back", None, 30),
+    a("queue.let-go", "next --let-go {sid}", None, 30),
+    // Keeping warm types a prompt into the session, so it takes two runs:
+    // the first sends nothing and says what it costs, and hatter sends only
+    // when the second comes within two minutes of it. The second reads the
+    // hats, sends, and waits up to 90 seconds to see the request.
+    a("queue.keep-warm", "next --keep-warm {sid}", None, 120),
+    a("queue.keep-warm-send", "next --keep-warm {sid} --yes", Some("sid"), 240),
 ];
 
 pub fn find(name: &str) -> Option<&'static Action> {
@@ -74,6 +84,11 @@ fn event_id(v: &str) -> bool {
         && parts[1..].iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// A Claude session's id, with the characters hatter allows in one.
+fn session_id(v: &str) -> bool {
+    plain(v) && v.len() <= 80 && v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 /// Whether `v` is a good value for the hole `hole`. Names, groups, tabs and
 /// times are free text to hatter, which checks them itself; the rest have a
 /// shape.
@@ -85,6 +100,7 @@ fn valid(hole: &str, v: &str) -> Result<(), String> {
         "when" => plain(v) && v.len() <= 64,
         "hat" | "session" | "group" | "name" | "tab" | "sel" => plain(v),
         "event" => event_id(v),
+        "sid" => session_id(v),
         _ => return Err(format!("the action has an unknown hole {{{hole}}}")),
     };
     if ok {
@@ -157,7 +173,7 @@ fn build(name: &str, args: &Map<String, Value>, run: bool) -> Result<Vec<String>
         let want: Vec<&str> = hs.split(' ').map(|h| value(h).unwrap_or_default()).collect();
         let want = want.join(" ");
         if args.get("confirm").and_then(Value::as_str) != Some(want.as_str()) {
-            return Err(format!("{name} removes {want:?}: it runs only when confirm is {want:?}"));
+            return Err(format!("{name} asks first: it runs only when confirm is {want:?}"));
         }
     }
     Ok(out)
@@ -273,6 +289,19 @@ mod tests {
         assert!(plan("creds.clear", &args(json!({"hat": "dev", "agent": "codex", "confirm": "dev"}))).is_err());
         assert_eq!(plan("creds.clear", &args(json!({"hat": "dev", "agent": "codex", "confirm": "dev codex"}))).unwrap(),
                    ["creds", "clear", "dev", "codex"]);
+    }
+
+    #[test]
+    fn keeping_warm_takes_two_steps() {
+        let a = json!({"sid": "0000-01"});
+        assert_eq!(plan("queue.keep-warm", &args(a.clone())).unwrap(), ["next", "--keep-warm", "0000-01"], "the first never says --yes");
+        assert!(plan("queue.keep-warm-send", &args(a)).unwrap_err().contains("confirm"));
+        assert!(plan("queue.keep-warm-send", &args(json!({"sid": "0000-01", "confirm": "0000-02"}))).is_err());
+        assert_eq!(plan("queue.keep-warm-send", &args(json!({"sid": "0000-01", "confirm": "0000-01"}))).unwrap(),
+                   ["next", "--keep-warm", "0000-01", "--yes"]);
+        for bad in ["--yes", "", "a b", "a/b"] {
+            assert!(plan("queue.let-go", &args(json!({"sid": bad}))).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
