@@ -26,6 +26,7 @@ node ../tests/stub.test.js            # the screenshot stub answers every comman
 node ../tests/actions.test.js         # the action dialog
 node ../tests/health.test.js          # the Health tab
 node ../tests/list.test.js            # the list layout
+node ../tests/queue.test.js           # the queue popover, and warmth in the tree
 ```
 
 The app runs the `hatter` on your machine. It looks on `PATH`, then in
@@ -82,6 +83,18 @@ hat or tab that has focus keeps it when the tree refreshes. Each tab is labelled
 workspace and hat. Only messages about going to a tab and errors are
 announced, not each refresh.
 
+**Warmth.** Under each Claude tab's facts are its size band, as a mark, a
+word and a colour (light, heavy, compacts if idle, at the limit), and how
+long its prompt cache has: a bar and the time left, amber under 15 minutes
+and red under 5, with "then compacts" when Claude Code will compact it
+before the cache expires. A cold session is grey and says what opening it
+re-caches. A tab whose cache is not known shows neither. The numbers and the
+bands are [`cache`](state-json.md#cache)'s; the countdown moves between
+refreshes. "next up" marks the session at the head of
+[the queue](#the-queue-in-the-menu-bar).
+
+![The tree with a tab in each size band, and the next one marked](gui-warmth.png)
+
 ### The list
 
 ![The list: every tab in columns, sorted by when its cache expires](gui-list.png)
@@ -127,9 +140,60 @@ run, it gets one more run when that one ends. A run that takes more than 90
 seconds is stopped and reported. Nothing runs while the window is hidden, and
 showing it refreshes, since each run reaches every hat over ssh.
 
-Closing the window hides it. The tray or menu bar icon shows it again, and its
-menu has Settings and Quit. With Keep hatter in the menu bar (or tray) turned
+Closing the window hides it. Open hatter in the
+[popover](#the-queue-in-the-menu-bar) under the tray or menu bar icon shows it
+again, as does Show hatter in the icon's menu, which also has Settings and Quit. With Keep hatter in the menu bar (or tray) turned
 off, closing the window quits instead.
+
+### The queue in the menu bar
+
+![The menu bar at each step](gui-tray.png)
+
+Beside the menu bar icon is the session to go to next and how long it has,
+from [`hatter next --json`](next-json.md), which defines the queue and the
+steps:
+
+| Step | Menu bar |
+|---|---|
+| calm | name and minutes, plain |
+| heads-up | the same in amber |
+| soon | an amber block with the size too, and ▲ when the loss is context |
+| now | "GO", name, time and what is lost, on a red block: three pulses, then solid |
+| nothing due | "all warm", and how many sessions are working |
+| only sessions that cannot be reached in time | "too late?" and the first of them, in amber |
+| no warm session, or a stale queue | the icon alone |
+
+With Reduce motion on, "now" is a solid red block with an outline and never
+pulses. The item's spoken label says the same in words. When the step of the
+session next up rises, the app's open window announces it, once for each step
+of each session.
+
+The icon itself and its tooltip stay with [the wake](#the-menu-bar-icon-after-a-wake)
+and the keys; the countdown is the text beside it, so both can show at once.
+Outside macOS there is no text beside a tray icon, so the tooltip carries it.
+
+**The popover.** ![The popover: the queue, with Next, Back, Let go and Keep warm](gui-queue.png)
+A click on the icon opens the queue under it: each session's step, place, time
+left, size, what happens at its deadline and why it is where it is, then those
+it is too late for, those lost, those on a 5 minute cache and those let go.
+A session's name goes to it. **Next** and **Back** are `hatter next` and
+`hatter back`. **Let go** takes a session out of the queue until its next
+request. **Keep warm…** first runs hatter without sending anything and shows
+what it costs; only **Send it** types the prompt into the session, and hatter
+itself refuses a send that no such first run came before. It is not offered
+for a session with a question open or at its size limit. Every button is
+reachable with Tab, Escape closes the question and then the popover, and
+clicking elsewhere closes it too.
+
+**How often it reads.** The countdown is the app's own, second by second.
+The queue is read again when one of hatter's queue files changes (the
+autosave timer's read each minute, a move with Next, a let-go), and every 30
+seconds otherwise, since moving to another tab changes the order. A read
+costs one or two cmux calls. The app never reads when hatter's copy is over
+45 seconds old: that read would make hatter ask every hat over ssh, which is
+the timer's job and off with `"prefs": {"next_queue": "off"}`. Past 3
+minutes the queue is stale and nothing is shown. Nothing is read while the
+screen is locked.
 
 ### The menu bar icon after a wake
 
@@ -319,6 +383,11 @@ refused, and hatter is not run. A test checks this table against the list.
 | `sync` | `hatter sync` | |
 | `panel.reattach` | `hatter panel reattach <event>` | |
 | `panel.dismiss` | `hatter panel dismiss <event>` | |
+| `queue.next` | `hatter next` | |
+| `queue.back` | `hatter back` | |
+| `queue.let-go` | `hatter next --let-go <sid>` | |
+| `queue.keep-warm` | `hatter next --keep-warm <sid>` | |
+| `queue.keep-warm-send` | `hatter next --keep-warm <sid> --yes` | yes |
 
 `<tab>` is the tab's index in its workspace; a hibernated tab, which has
 none, is woken by its name. `[name]` may be left out. Restore works on a whole hat (hatter
@@ -326,11 +395,13 @@ restores a group by restoring its hat). Each hat's Unassigned group is
 hatter's own, so it offers nothing and is never offered as a place to move
 a workspace to (see `hatter help group`).
 
-**Asks first:** the action removes something. The dialog says exactly what
+**Asks first:** the action removes something, or types into a session
+(`queue.keep-warm-send`, which the popover offers only under the cost that
+`queue.keep-warm` printed). For one that removes, the dialog says exactly what
 goes (the session and its hat, or which login and its hat), and the button
 that runs it names it ("Remove dev-atlas"). The app runs it only when the
-request repeats what goes as `confirm` (the session; the hat and the agent),
-and the page adds that only from that button, so a removal can't start from
+request repeats what goes as `confirm` (the session; the hat and the agent; the session's id),
+and the page adds that only from that button, so none can start from
 any other path in the page by mistake. It is a guard against mistakes, not a
 lock: the page is the app's own.
 
@@ -405,7 +476,7 @@ settings and under the filters. Saving from the app writes a good file again.
 Chromium; `--browser PATH` picks one) and writes a light and a dark PNG of each
 of these to `DIR`: hats closed, hats open, a filter on, the Credentials tab,
 the list (and one hat's list, sorted by context), the Health tab, a workspace's history, an open event's history, an event panel, the settings dialog, the Settings window, a tab's actions and one action's
-form. `--only NAME` takes just some,
+form, the tree with every size band, and the popover at each step. `--only NAME` takes just some,
 `--scheme light` or `dark` just one look. No window opens and focus never
 moves, so it can run while someone works at the machine.
 
@@ -415,7 +486,8 @@ what to show (`?open=all`, `?filters=needs`, `?view=creds`, `?view=health`,
 `?history=dev/webapp-api` for a row's history link,
 `?panel=<id>` for an open event's panel,
 `?layout=list`, `?hat=dev`, `?sort=ctx` for the list, `?dialog=settings`, `?more=auth%20refactor&choose=Snooze…` for the ⋯ of
-the thing named and one of its choices, `?mac=1`). An action's command is
+the thing named and one of its choices, `?warmth=all` for every size band, `?step=now` (or another step,
+`empty`, `stale` or `overload`) for the queue, `?mac=1`). An action's command is
 drawn from the Actions table below, as the app would show it. The clock stands at the fixtures' time, the
 toolbar leaves no room for the macOS window buttons unless asked, and a
 command the stub can't answer puts a red banner across the shot. CI runs it on macOS and keeps the shots as the
@@ -439,6 +511,10 @@ with `open -g`, so focus never moves; the default is the release bundle from
 `cargo tauri build --bundles app`) or the bare binary (run directly, as CI
 does). The stand-in fails the run if the app asks hatter for anything but
 the three reads.
+
+It also writes `tray-<step>-light.png` and `-dark.png`, the menu bar item at
+each step: with `HATTER_GUI_TRAY_SHOT=<directory>` the app draws them with
+AppKit, on a stand-in strip rather than in the menu bar, and quits.
 
 What neither tool shows still needs the window in front: the title bar and
 window buttons, the menus, the tray, the About panel, and clicks that go
@@ -466,6 +542,9 @@ black version in the menu bar, which it tints to suit the bar.
   - `creds` runs `hatter creds list --json` and `creds_status` runs
     `hatter creds status --json`. Neither takes anything from the page, and
     neither document holds a token.
+  - `queue` gives the last `hatter next --json` the app read, brought up to
+    now. It runs nothing, like `queue_close` and `open_main`, which only
+    hide the popover and show the main window.
   - `get_settings` and `set_settings` read and keep the settings. They run
     nothing. `set_settings` takes a whole settings object and checks every
     field against the table above before it keeps any: an unknown key, a
@@ -480,7 +559,7 @@ black version in the menu bar, which it tints to suit the bar.
 - Nothing listens on a port, so no other program or web page can drive it.
 - The windows are granted only three of Tauri's own permissions
   (`gui/src-tauri/capabilities/default.json`): to listen for the app's
-  events (settings changed, Refresh from the menu) and to drag the window by
+  events (settings changed, Refresh from the menu, the queue moving on) and to drag the window by
   its toolbar. Everything else is the app's own commands.
 - The app refuses a state or creds document whose `schema` it does not know, rather than
   drawing a tree it may misread.

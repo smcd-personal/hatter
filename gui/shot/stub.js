@@ -18,6 +18,10 @@
 //   ?choose=<choice>      then that choice in its dialog, e.g. choose=Snooze…
 //   ?layout=list         the list layout (#417); ?hat=<name> picks one hat,
 //                         ?sort=<column> clicks that column's heading
+//   ?warmth=all           the tree with a tab in every size band (#388)
+//   ?step=<step>          the head of the queue at that step: calm, heads-up,
+//                         soon or now; or empty, stale, overload
+//   ?keep=1               the popover with its keep-warm question open
 //   ?mac=1                the toolbar's room for the macOS window buttons;
 //                         without it there is none, even when the browser
 //                         runs on a Mac, so a shot is the same everywhere
@@ -85,6 +89,42 @@
     }).filter(w => w !== null).join(" ");
   }
 
+  // The queue with its head at a step, or in one of its other states.
+  const STEPS = { calm: [2580, 2400], "heads-up": [1500, 1320], soon: [460, 280], now: [250, 70] };
+  function queueDoc() {
+    const d = JSON.parse(JSON.stringify(F.next));
+    const step = q.get("step");
+    if (!step) return d;
+    if (STEPS[step]) {
+      Object.assign(d.queue[0], { left: STEPS[step][0], slack: STEPS[step][1], step });
+    } else if (step === "empty") {
+      d.queue = []; d.short = [];
+    } else if (step === "stale") {
+      Object.assign(d, { stale: true, queue: [], short: [], counts: null, age: 400 });
+    } else if (step === "overload") {
+      const e = Object.assign({}, d.queue[1], { left: 140, slack: -40, step: "now",
+        why: "cannot be reached with the others in time; least to lose" });
+      Object.assign(d, { overload: true, give_up: [e], queue: [d.queue[0]],
+        lost: [Object.assign({}, d.short[0], { left: null, slack: null, step: "lost",
+          why: "cache gone cold: the next prompt writes 142k again" })], short: [] });
+    } else {
+      banner("no step " + step);
+    }
+    return d;
+  }
+
+  // Every band and a cold tab, on the fixture's own tabs.
+  if (q.get("warmth") === "all") {
+    const want = { "@2": ["limit", 351000, 220, "money"], "@3": ["heavy", 171000, 2100, "money"] };
+    F.state.hats.flatMap(h => h.groups.flatMap(g => g.workspaces)).flatMap(w => w.tabs).forEach(t => {
+      const w = want[t.window_id];
+      if (!w) return;
+      Object.assign(t.agent.cache, { state: "warm", band: w[0], ctx: w[1], recache_tokens: w[1], ttl: 3600,
+        deadline_in: w[2], expires_in: w[2], loss: w[3] });
+      t.agent.ctx = w[1] / 1000 + "k";
+    });
+  }
+
   const recorded = [];
   const COMMANDS = {
     state: () => ({ ms: 400, doc: F.state }),
@@ -107,11 +147,20 @@
     panels_ready: () => null,
     get_settings: () => ({ settings: Object.assign({}, settings), problem: null }),
     set_settings: args => { recorded.push(["set_settings", args]); return args.settings; },
+    queue: () => queueDoc(),
+    queue_close: () => { recorded.push(["queue_close"]); return null; },
+    open_main: () => { recorded.push(["open_main"]); return null; },
     goto: args => { recorded.push(["goto", args]); return null; },
     plan_action: args => actionLine(args.action, args.args),
     run_action: args => {
       recorded.push(["run_action", args]);
-      return { command: actionLine(args.action, args.args), code: 0, stdout: "", stderr: "" };
+      // hatter's own words for the first step of keeping a session warm.
+      const stdout = args.action !== "queue.keep-warm" ? "" :
+        "Keep warm: dev / Web app / webapp-docs / guide, 43m left.\n" +
+        "  Cost: one warm read of 231k (cached input), and a short reply.\n" +
+        "  Not doing it: when it goes cold, its next prompt writes 231k to the cache again.\n" +
+        "To send it, run again within 2 minutes: hatter next --keep-warm " + args.args.sid + " --yes\n";
+      return { command: actionLine(args.action, args.args), code: 0, stdout, stderr: "" };
     },
   };
 
@@ -139,6 +188,13 @@
   // person would make.
   function apply() {
     document.body.classList.toggle("mac", q.get("mac") === "1");
+    // Chrome lays out no window under 500 wide: hold the popover at its own.
+    if (document.body.classList.contains("queue-window")) document.body.style.setProperty("width", "400px");
+    if (q.get("keep") === "1") {
+      const b = [...document.getElementById("q-body").querySelectorAll("button")]
+        .find(x => x.textContent === "Keep warm…");
+      if (b) b.click(); else banner("no Keep warm button");
+    }
     if (q.get("view") === "creds" || q.get("view") === "health") {
       const tab = document.getElementById("tab-" + q.get("view"));
       if (tab) tab.click();

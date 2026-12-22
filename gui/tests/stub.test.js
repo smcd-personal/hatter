@@ -18,6 +18,7 @@ const fixtures = {
   health: JSON.parse(read("../src-tauri/tests/fixtures/health.json")),
   history: JSON.parse(read("../src-tauri/tests/fixtures/history.json")),
   panels: JSON.parse(read("../src-tauri/tests/fixtures/panels.json")),
+  next: JSON.parse(read("../src-tauri/tests/fixtures/next.json")),
   actions: actionTable(),
 };
 
@@ -38,7 +39,7 @@ function actionTable() {
 function appCommands() {
   const m = read("../src-tauri/src/lib.rs").match(/generate_handler!\[([^\]]*)\]/);
   assert(m, "lib.rs has no generate_handler! list");
-  return m[1].split(",").map(s => s.trim()).filter(Boolean);
+  return m[1].split(",").map(s => s.trim().split("::").pop()).filter(Boolean);
 }
 
 // The commands the page calls: every invoke("name") in gui/ui.
@@ -77,7 +78,7 @@ async function page(search, before = () => {}) {
   // Note each refused command, then pass the refusal on as the app would.
   const invoke = window.__TAURI__.core.invoke;
   window.__TAURI__.core.invoke = (cmd, args) => invoke(cmd, args).catch(e => { rejected.push(cmd); throw e; });
-  for (const f of ["creds.js", "health.js", "panels.js", "actions.js", "app.js"]) vm.runInContext(read("../ui/" + f), ctx);
+  for (const f of ["creds.js", "health.js", "panels.js", "actions.js", "warmth.js", "app.js"]) vm.runInContext(read("../ui/" + f), ctx);
   const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r)); };
   await settle();
   before(document);

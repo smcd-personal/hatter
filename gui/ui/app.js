@@ -171,14 +171,24 @@ function historyButton(what, scope) {
 // Acting on a hat's tree needs its server: not for a saved layout.
 const canAct = hat => hat.live && hat.reachable && acts();
 
+// The queue, from the app (src/queue.rs): only its head matters here.
+let queue = null;
+function isNext(a) {
+  const head = queue && !queue.stale && queue.queue && queue.queue[0];
+  return !!(head && a && a.session_id && head.session_id === a.session_id);
+}
+const WARMTH = () => window.HatterWarmth;
+const sinceRead = () => Math.max(0, Math.floor((Date.now() - fetchedAt) / 1000));
+
 function tabRow(hat, ws, tab) {
   const li = el("li", "tab");
   const a = tab.agent;
+  const next = isNext(a);
   const s = statusOf(tab);
   const st = s ? STATUS[s] : ["·", a ? a.status : "saved", "quiet"];
   li.append(statusPill(st[0], st[1], st[2]));
   const label = (tab.title || "untitled tab") + ", " + st[1] + (tab.pinned ? ", pinned" : "") +
-    ", in " + ws.name + " on " + hat.name;
+    (next ? ", next up" : "") + ", in " + ws.name + " on " + hat.name;
   const name = el("span", "tab-name");
   if (canGo(hat, tab)) {
     const b = el("button", "go nav title", tab.title || "(untitled)");
@@ -195,6 +205,7 @@ function tabRow(hat, ws, tab) {
     name.append(el("span", "title", tab.title || "(untitled)"));
   }
   if (tab.pinned) name.append(el("span", "tag", "pinned"));
+  if (next) name.append(el("span", "tag next-up", "next up"));
   li.append(name);
   const bits = [];
   if (tab.snoozed) bits.push("wakes " + when(tab.snoozed.until));
@@ -207,7 +218,13 @@ function tabRow(hat, ws, tab) {
   if (tab.title) tail.append(historyButton((tab.title) + " in " + ws.name, { hat: hat.name, workspace: ws.name, tab: tab.title }));
   if (canAct(hat)) tail.append(moreButton((tab.title || "untitled tab") + " in " + ws.name, () => acts().forTab(hat, ws, tab)));
   li.append(tail);
-  if (a && a.last_prompt && a.last_prompt !== "-") li.append(el("div", "prompt", a.last_prompt));
+  const warmth = a && WARMTH() ? WARMTH().tabWarmth(a.cache, sinceRead()) : null;
+  const prompt = a && a.last_prompt && a.last_prompt !== "-";
+  if (prompt) li.append(el("div", "prompt" + (warmth ? " short" : ""), a.last_prompt));
+  if (warmth) {
+    if (a.cache.state === "cold") li.classList.add("cold");
+    li.append(warmth);
+  }
   return li;
 }
 
@@ -432,7 +449,14 @@ function fillExpiry(span, cache) {
 function tick() {
   clearTimeout(ticker);
   ticker = null;
-  if (layout !== "list" || view !== "hats" || document.hidden) return;
+  if (view !== "hats" || document.hidden) return;
+  if (layout !== "list") {
+    // The tree's countdowns, when it has any.
+    if (!WARMTH() || !tree.querySelectorAll("span.left").length) return;
+    WARMTH().tick(tree, sinceRead());
+    ticker = setTimeout(tick, 5000);
+    return;
+  }
   for (const s of tree.querySelectorAll("span.exp-words")) if (s.dataset.rel !== undefined) fillExpiry(s, null);
   ticker = setTimeout(tick, 5000);
 }
@@ -580,6 +604,7 @@ function render() {
     const now = doc.generated || Math.floor(Date.now() / 1000);
     tree.replaceChildren(...ordered(hats).map(h => hatBlock(h, on, isOpen(h, n), now)));
   }
+  tick();
   if (focused === undefined) return;
   // The same control if it is still there; else the one now in its place,
   // or the last; else the tree itself, so focus is never dropped.
@@ -815,6 +840,17 @@ document.getElementById("close-settings").addEventListener("click", () => {
 if (T.event) {
   T.event.listen("settings", e => applySettings(e.payload));
   T.event.listen("refresh", () => refreshView());
+  T.event.listen("queue", e => takeQueue(e.payload));
+  T.event.listen("queue_step", e => { document.getElementById("queue-live").textContent = e.payload; });
+}
+
+// Drawn again only when another session is next up: the app sends the
+// queue on every read of it.
+function takeQueue(q) {
+  const head = x => (x && !x.stale && x.queue && x.queue[0] ? x.queue[0].session_id : null);
+  const moved = head(q) !== head(queue);
+  queue = q;
+  if (moved) render();
 }
 
 // Settings first, so the first tree is drawn with them; a failure to read
@@ -824,3 +860,4 @@ invoke("get_settings").then(r => {
   setFilters(settings.filters);
   if (r.problem) statusLine.textContent = r.problem;
 }, () => {}).then(refresh);
+if (WARMTH()) invoke("queue").then(takeQueue, () => {});
