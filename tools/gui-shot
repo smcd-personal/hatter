@@ -33,6 +33,7 @@ SHOTS = {
     "hats": ("index.html", "", 900, 640),
     "hats-open": ("index.html", "open=all", 900, 640),
     "hats-filter": ("index.html", "open=all&filters=needs", 900, 640),
+    "warmth": ("index.html", "open=all&warmth=all&step=now&hat=dev", 900, 640),
     "list": ("index.html", "layout=list", 900, 640),
     "list-hat": ("index.html", "layout=list&hat=dev&sort=ctx", 900, 640),
     "creds": ("index.html", "view=creds", 900, 640),
@@ -44,6 +45,15 @@ SHOTS = {
     "settings-window": ("settings.html", "", 560, 720),
     "actions": ("index.html", "open=all&more=auth%20refactor", 900, 640),
     "action-form": ("index.html", "open=all&more=auth%20refactor&choose=Snooze%E2%80%A6", 900, 640),
+    # The popover under the menu bar icon, at its size in queue.rs (#388).
+    "queue-calm": ("queue.html", "step=calm", 400, 460),
+    "queue-heads-up": ("queue.html", "step=heads-up", 400, 460),
+    "queue-soon": ("queue.html", "step=soon", 400, 460),
+    "queue-now": ("queue.html", "step=now", 400, 460),
+    "queue-empty": ("queue.html", "step=empty", 400, 460),
+    "queue-stale": ("queue.html", "step=stale", 400, 460),
+    "queue-overload": ("queue.html", "step=overload", 400, 460),
+    "queue-keep-warm": ("queue.html", "step=calm&keep=1", 400, 460),
 }
 
 # Blink's preferred colour scheme: 0 is dark, 1 is light.
@@ -91,7 +101,8 @@ def build_page(dest):
     fixtures = {}
     for key, name in (("state", "state.json"), ("creds", "creds-list.json"),
                       ("creds_status", "creds-status.json"), ("health", "health.json"),
-                      ("history", "history.json"), ("panels", "panels.json")):
+                      ("history", "history.json"), ("panels", "panels.json"),
+                      ("next", "next.json")):
         with open(os.path.join(FIXTURES, name), encoding="utf-8") as f:
             fixtures[key] = json.load(f)
     fixtures["actions"] = action_table()
@@ -99,7 +110,7 @@ def build_page(dest):
         f.write("window.__SHOT_FIXTURES__ = " + json.dumps(fixtures) + ";\n")
     shutil.copy(STUB, os.path.join(dest, "shot-stub.js"))
     tags = '<script src="shot-fixtures.js"></script>\n  <script src="shot-stub.js"></script>\n  '
-    for page in ("index.html", "settings.html"):
+    for page in ("index.html", "settings.html", "queue.html"):
         p = os.path.join(dest, page)
         with open(p, encoding="utf-8") as f:
             html = f.read()
