@@ -869,6 +869,75 @@ session_group() {
         | select(.value.sessions[$s] and ($l == "" or .value.hat == $l)) | .key' | head -1
 }
 
+# One group per session per server (#247). Hats on one ssh destination share
+# its tmux server, so the scope is the server, not the hat. A group that is
+# managed (Unassigned) is not counted: sibling_claims (#407) settles those.
+
+# dup_stale_entries <shown>: <shown> is "host US group US session" lines for
+# what cmux showed this pass, in a real group. Prints "group US session US
+# group it is shown in" for every config entry of that session on the same
+# server in a group cmux did not show it in. A session cmux shows in two
+# groups is a title clash of two workspaces: both are kept.
+dup_stale_entries() {
+    [[ -n "$1" ]] || return 0
+    cfg --arg f "$1" '
+        ($f | split("\n") | map(select(. != "") | split("\u001f") | {h: .[0], g: .[1], s: .[2]})) as $fr
+        | . as $c
+        | .groups | to_entries[]
+        | .key as $g | (.value.hat // "") as $hat | ($c.hats[$hat].ssh // "") as $host
+        | select($host != "" and (.value.managed | not))
+        | (.value.sessions // {} | keys_unsorted[]) as $s
+        | [$fr[] | select(.h == $host and .s == $s)] as $at
+        | select(($at | length) > 0 and ($at | any(.g == $g) | not))
+        | [$g, $s, $at[0].g] | join("\u001f")'
+}
+
+# dup_session_note: say, one line each, every session the config records in
+# more than one real group of one server. Nothing is changed: with cmux
+# showing it in neither, nothing says which entry is right.
+dup_session_note() {
+    local line
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        echo "  ${line%%$'\t'*}: recorded in more than one group (${line#*$'\t'}); kept in all, restore uses the first"
+    done < <(cfg -r '. as $c
+        | [.groups | to_entries[]
+           | select(.value.managed | not) | .key as $g | ($c.hats[.value.hat // ""].ssh // "") as $h
+           | select($h != "") | (.value.sessions // {} | keys_unsorted[]) as $s | {h: $h, s: $s, g: $g}]
+        | group_by([.h, .s])[] | select(length > 1)
+        | [.[0].s, ([.[].g] | join(", "))] | join("\t")')
+}
+
+# restore_dup_home <group> <session>: when the server's config records the
+# session in more than one real group, prints the one restore puts it in: the
+# group cmux shows it in now (in its hat's window), else the first recorded.
+# Prints nothing when only one group records it.
+restore_dup_home() {
+    local group="$1" session="$2" host cands c ref w gj disp
+    host=$(hat_ssh "$(group_hat "$group")")
+    [[ -n "$host" ]] || return 0
+    cands=$(cfg --arg g "$group" --arg s "$session" --arg h "$host" '
+        . as $c | [.groups | to_entries[]
+            | select((.value.sessions[$s]? != null) and (.value.managed | not)
+                     and ($c.hats[.value.hat // ""].ssh // "") == $h) | .key] | .[]')
+    [[ "$(grep -c . <<<"$cands")" -gt 1 ]] || return 0
+    ref=$(workspace_ref_by_title "$session")
+    if [[ -n "$ref" ]]; then
+        while IFS= read -r c; do
+            [[ -n "$c" ]] || continue
+            w=$(find_hat_window "$(group_hat "$c")" 2>/dev/null) || w=""
+            [[ -n "$w" ]] || continue
+            disp=$(group_display "$c")
+            gj=$(window_groups_json "$w" 2>/dev/null) || continue
+            if jq -e --arg n "$disp" --arg r "$ref" \
+                  'any(.groups[]?; .name == $n and ((.member_workspace_ids // []) | index($r)))' <<<"$gj" >/dev/null 2>&1; then
+                printf '%s' "$c"; return 0
+            fi
+        done <<<"$cands"
+    fi
+    head -1 <<<"$cands"
+}
+
 # hat_existing_session <hat> <name>: the existing session a name means on a
 # hat, or nothing. The name as given if it carries the hat's prefix or the
 # config records it under this hat; then "<hat>-<name>" if that is recorded (a
@@ -13431,7 +13500,7 @@ sync_once() {
     pids=()
 
     # Work out the new config, all in memory, saying what was found.
-    local patch='{}' adopt="" forget="" w host gname gkey order recorded owner wjson seen ukey
+    local patch='{}' adopt="" forget="" w host gname gkey order recorded owner wjson seen ukey shown_in="" stale=""
     local lives=() wjsons=() gjsons=() wsjsons=() insts=() inst
     for ((i = 0; i < n; i++)); do
         hat="${hats[$i]}" w="${wins[$i]}" host="${hosts[$i]}"
@@ -13552,6 +13621,9 @@ sync_once() {
                 windows=$(sync_windows_merge "${order:-[]}" "$recorded" <<<"$windows")
                 fresh=$(jq --arg s "$title" --argjson wj "$windows" '.[$s] = {windows: $wj}' <<<"$fresh")
                 seen+="$title"$'\n'
+                # Where cmux really shows it, for dup_stale_entries. Not
+                # Unassigned: a session shown there is one no group placed.
+                [[ "$gname" == "$UNASSIGNED" ]] || shown_in+="$host$US$gkey$US$title"$'\n'
                 echo "  $hat / $gname / $title  ($(jq 'length' <<<"$windows") tabs)"
             done < <(jq -r --arg n "$gname" '.groups[] | select(.name==$n) | .member_workspace_ids[]?' <<<"$groups_json")
 
@@ -13668,6 +13740,19 @@ sync_once() {
     rm -rf "$tmp"
     cmux_snapshot_drop
 
+    # A session belongs to one group per server (#247). An entry in a group
+    # cmux does not show it in, while cmux shows it in another group on the
+    # same server, is a stale second home: restore would move the workspace
+    # into it. Dropped here; "kept (...)" above only means cmux shows it
+    # nowhere.
+    local sg ss sh sto
+    stale=$(dup_stale_entries "$shown_in")
+    while IFS=$'\x1f' read -r sg ss sto; do
+        [[ -n "$sg" ]] || continue
+        sh=$(group_hat "$sg")
+        echo "  ${sh:+$sh / }$(group_display "$sg") / $ss  dropped (cmux shows it in $(group_display "$sto"))"
+    done <<<"$stale"
+
     # Which hat windows are minimized, and minimize again after a cmux
     # restart those that were (#423), with the windows found above.
     local mini_pairs=""
@@ -13692,7 +13777,8 @@ sync_once() {
     while IFS=$'\x1f' read -r gname hat; do
         [[ -n "$gname" ]] && register_group "$gname" "$hat"
     done <<<"$adopt"
-    jq_write --argjson p "$patch" --argjson f "$(printf '%s' "$forget" | jq -R . | jq -sc .)" '
+    jq_write --argjson p "$patch" --argjson f "$(printf '%s' "$forget" | jq -R . | jq -sc .)" \
+        --argjson st "$(printf '%s' "$stale" | jq -R 'select(length > 0) | split("\u001f") | {g: .[0], s: .[1]}' | jq -sc .)" '
         reduce $f[] as $k (.; del(.groups[$k]))
         | reduce ($p | to_entries[]) as $e (.;
             .groups[$e.key].color       = $e.value.color
@@ -13700,7 +13786,11 @@ sync_once() {
             | .groups[$e.key].pinned    = $e.value.pinned
             | .groups[$e.key].collapsed = $e.value.collapsed
             | .groups[$e.key].sessions  = $e.value.sessions)
+        | reduce $st[] as $x (.; del(.groups[$x.g].sessions[$x.s]))
         | '"$PRUNE_UNASSIGNED"' | '"$SYNC_ORDER_JQ"
+    # Still recorded twice: cmux shows it in neither group, so nothing says
+    # which is right. Both stay; restore uses the first.
+    dup_session_note
     # What ran where, for the next pass: only once this pass's decisions are
     # written, and under the lock, so a retried or failed pass cannot erase the
     # evidence it judged by, and an older look never overwrites a newer one.
@@ -14003,7 +14093,7 @@ cmd_restore() {
         # goes in after the workspace recorded before it. If the ones already
         # there stand in another order than the recorded one, nothing is
         # moved yet: restore_settle_order asks once, after every hat.
-        local gref wref prev made glist wsl members want display ahead a here
+        local gref wref prev made glist wsl members want display ahead a here home
         while IFS= read -r group; do
             [[ -z "$group" ]] && continue
             # An empty Unassigned is not created; settling below removes it.
@@ -14020,6 +14110,13 @@ cmd_restore() {
             members=$(group_members "$glist" "$gref")
             while IFS= read -r session; do
                 [[ -z "$session" ]] && continue
+                # Recorded in two groups: it goes in one only, and a workspace
+                # already in a group that records it is not pulled out (#247).
+                home=$(restore_dup_home "$group" "$session")
+                if [[ -n "$home" && "$home" != "$group" ]]; then
+                    echo "  skip $hat / $display / $session (also recorded in $(group_display "$home"), which restores it)"
+                    continue
+                fi
                 wref=$(wait_for_workspace "$session" "$win" 20)
                 if [[ -z "$wref" ]]; then
                     warn "no workspace appeared for '$session'"
@@ -21773,6 +21870,15 @@ restore --missing` mirrors again, or "kept (running, in no cmux group)", which
 sync then puts back in its group in cmux. An entry is dropped only when its
 session is no longer running on the server: "dropped (not running)". To close
 a workspace for good, use `hatter rm`.
+
+A session belongs to one group per server: hats on one ssh destination share
+its tmux server, so the rule holds across them too. When a session is recorded
+in a group cmux does not show it in, and cmux shows it in another group on the
+same server, sync drops the first entry: "dropped (cmux shows it in <group>)".
+With cmux showing it in neither group, nothing says which is right: both stay
+and sync names them. restore puts it in one group only (the one cmux shows it
+in, else the first recorded) and does not pull a workspace out of a group that
+records it.
 
 A group is forgotten once cmux no longer shows it and it records no session:
 "forgotten (empty, and no longer in cmux)". So deleting an empty group in cmux
