@@ -16622,6 +16622,7 @@ watch_paste_guard() {
 # for once more by its title.
 ROWS_EVERY=${HATTER_ROWS_EVERY:-5}
 ROWS_LABEL_STEP=15
+ROWS_STOP_CAP=3
 ROWS_CAP=60                  # a round still running after this is stopped
 ROWS_AMBER='#7A4E0E'         # cmux lightens a row's colour: its tab lines stay readable on this
 ROWS_RED='#D92C2C'
@@ -16637,9 +16638,11 @@ ROWS_STARTED=0
 #   $wss     [{id, title}]: cmux's workspaces now
 #   $c       hatter's config: which destinations record a workspace's name
 #   $reduced true: no blink
+#   $now     epoch seconds
 # Out, in this order:
 #   {op: "move", from, id}     a painted row whose workspace has a new id
-#   {op: "forget", id}         a painted row whose workspace is gone
+#   {op: "miss", id}           a painted row cmux does not show: noted, with the time
+#   {op: "forget", id}         one not shown for a day
 #   {op: "clear", id}
 #   {op: "paint", id, title, step, color, value, label, blink}
 #   {op: "label", id, value, label}
@@ -16654,7 +16657,15 @@ def row_label:
        else "soon · \(.left / 60 | floor)m" end)
       + (if $t == "" then "" else " · " + $t end);
 def row_value: ([.left / (.ttl // 3600), 1] | min) * 100 | floor / 100;
-($wss | map(.id)) as $ids
+# Every session whose time is running out. One the queue gives up on is still
+# running out: any session is given up once less than one visit is left, so
+# without these a red row would clear for its last minutes. The one in front
+# counts too, or its row would clear, and blink afresh, on each visit; but not
+# while it works, is let go, or is on a 5 minute cache (kept quiet elsewhere).
+(($doc.queue // []) + ($doc.give_up // [])
+ + [$doc.current // empty | select(.step != null and .status != "working" and (.let_go | not) and .ttl != 300)
+    | .front = true]) as $due
+| ($wss | map(.id)) as $ids
 # A title cmux shows once.
 | ($wss | group_by(.title) | map(select(length == 1) | {key: .[0].title, value: .[0].id}) | from_entries) as $by
 # A painted row under a new id, unless that one is painted too.
@@ -16665,15 +16676,24 @@ def row_value: ([.left / (.ttl // 3600), 1] | min) * 100 | floor / 100;
 # Titles recorded on a destination, to tell two hats with one name apart.
 | ([$c.groups[]? | ($c.hats[.hat // ""].ssh // null) as $d | select($d != null)
     | (.sessions // {}) | keys_unsorted[] | {t: ., d: $d}]
-   + [$doc.queue[] | {t: .workspace, d: ($c.hats[.hat].ssh // null)}]
+   + [$due[] | {t: .workspace, d: ($c.hats[.hat].ssh // null)}]
    | group_by(.t) | map({key: .[0].t, value: (map(.d) | unique | length)}) | from_entries) as $dests
-| ([$doc.queue[] | select(.step == "soon" or .step == "now")
+| ([$due[]
     | .workspace as $w | select($w != null and $dests[$w] == 1 and $by[$w] != null)
-    | . + {id: $by[$w]}]
+    | . + {id: $by[$w]}
+    # In front, its step comes from its time left, which is gentler than the
+    # slack it was painted from: a red row stays red.
+    | (if .front and .step == "soon" and $st[.id].step == "now" then .step = "now" else . end)
+    | select(.step == "soon" or .step == "now")]
    | group_by(.id) | map(min_by([rank, .left]))) as $want
 | ($want | map(.id)) as $on
 | ($moved[] | {op: "move", from, id}),
-  ($gone[] | select(.from as $f | any($moved[]; .from == $f) | not) | {op: "forget", id: .from}),
+  # Not shown is not gone: after a cmux restart a mirror comes back only when
+  # it is attached again, still in its colour. Kept for a day, then forgotten.
+  ($gone[] | select(.from as $f | any($moved[]; .from == $f) | not) | .from as $f
+   | ($state[$f].missing // null) as $m
+   | if $m == null then {op: "miss", id: $f}
+     elif $now - $m > 86400 then {op: "forget", id: $f} else empty end),
   ($st | keys_unsorted[] | select(. as $k | $on | index($k) | not) | {op: "clear", id: .}),
   ($want[] | . as $w | ($st[.id] // null) as $p
    | if $p == null or $p.step != .step or $p.done != true then
@@ -16684,9 +16704,9 @@ def row_value: ([.left / (.ttl // 3600), 1] | min) * 100 | floor / 100;
      else empty end)
 '
 
-# rows_plan <doc> <state> <wss> <config> <reduced: true|false>
+# rows_plan <doc> <state> <wss> <config> <reduced: true|false> <now>
 rows_plan() {
-    jq -nc --argjson doc "$1" --argjson state "$2" --argjson wss "$3" --argjson c "$4" --argjson reduced "$5" \
+    jq -nc --argjson doc "$1" --argjson state "$2" --argjson wss "$3" --argjson c "$4" --argjson reduced "$5" --argjson now "$6" \
         --argjson every "$ROWS_LABEL_STEP" --arg amber "$ROWS_AMBER" --arg red "$ROWS_RED" "$ROWS_JQ"
 }
 
@@ -16778,10 +16798,15 @@ rows_apply() {
         IFS=$'\037' read -r op id from step color value label blink title < <(jq -r \
             '[.op, .id, .from, .step, .color, .value, .label, .blink, .title] | map(. // "" | tostring) | join("\u001f")' <<<"$line") || true
         case "$op" in
-            move) rows_state_set '.[$id] = .[$from] | del(.[$from])' --arg id "$id" --arg from "$from" || true ;;
+            miss) rows_state_set '.[$id].missing = $n' --arg id "$id" --argjson n "$(date +%s)" || true ;;
+            move) rows_state_set '.[$id] = (.[$from] | del(.missing)) | del(.[$from])' --arg id "$id" --arg from "$from" || true ;;
             forget) rows_state_set 'del(.[$id])' --arg id "$id" || true ;;
             clear) rows_clear "$id" ;;
             label)
+                # Progress someone else put there since is kept to put back.
+                look=$(rows_look "$id") || continue
+                [[ "$(jq -r '.progress_ours or .progress == null' <<<"$look")" == true ]] \
+                    || rows_state_set '.[$id].prior_progress = $k.progress' --arg id "$id" --argjson k "$look" || continue
                 rows_progress "$id" "$value" "$label" || continue
                 rows_state_set '.[$id].label = $l' --arg id "$id" --arg l "$label" || true ;;
             paint)
@@ -16828,9 +16853,9 @@ rows_round() {
     now=$(date +%s)
     state=$(rows_state)
     doc=$(queue_doc "$snap" null) || return 0
-    # Without the session the user is in, every slack is the same or shorter:
-    # nothing at soon or now here means nothing with it.
-    hot=$(jq 'any(.queue[]; .step == "soon" or .step == "now")' <<<"$doc") || return 0
+    # With nobody in front, every session is in one of these lists, and its
+    # slack is the same or shorter: nothing at soon or now here means nothing.
+    hot=$(jq 'any((.queue + .give_up)[]; .step == "soon" or .step == "now")' <<<"$doc") || return 0
     [[ "$hot" == true || "$state" != '{}' ]] || return 0
     # Nobody is looking at a dark wake's screen, and its queue is old.
     if mac_dark_wake; then return 0; fi
@@ -16844,7 +16869,7 @@ rows_round() {
         doc=$(queue_doc "$snap" "$here") || return 0
     fi
     if rows_reduced_motion; then reduced=true; fi
-    plan=$(rows_plan "$doc" "$state" "$wss" "$(cat "$CONFIG")" "$reduced") || return 0
+    plan=$(rows_plan "$doc" "$state" "$wss" "$(cat "$CONFIG")" "$reduced" "$now") || return 0
     [[ -z "$plan" ]] || rows_apply <<<"$plan"
     return 0
 }
@@ -16873,9 +16898,18 @@ watch_rows() {
 # The watcher was told to stop: its rows go with it. Not when it restarts to
 # pick up a new hatter, since the next one takes the record over.
 watch_rows_stop() {
+    local pid i
     [[ -z "$ROWS_PID" ]] || kill_tree "$ROWS_PID"
     ROWS_PID=""
-    rows_clear_all
+    [[ -z "${HATTER_WATCH_DRY:-}" && -s "$ROWS_STATE" ]] || return 0
+    # launchd kills a watcher that is slow to stop, so a cmux that does not
+    # answer gets ROWS_STOP_CAP seconds. What is left stays on record.
+    ( rows_clear_all ) </dev/null >/dev/null 2>&1 & pid=$!
+    for (( i = 0; i < ROWS_STOP_CAP * 10; i++ )); do
+        kill -0 "$pid" 2>/dev/null || return 0
+        sleep 0.1
+    done
+    kill_tree "$pid"
     return 0
 }
 
@@ -17101,8 +17135,8 @@ watch_run() {
         return 0
     fi
     mkdir -p "$AUTOSAVE_DIR"
-    trap 'watch_rows_stop; watch_cleanup; exit 143' TERM
-    trap 'watch_rows_stop; watch_cleanup; exit 130' INT
+    trap 'watch_cleanup; watch_rows_stop; exit 143' TERM
+    trap 'watch_cleanup; watch_rows_stop; exit 130' INT
     WATCH_SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
     WATCH_SELF_MTIME=$(lock_mtime "$WATCH_SELF")
     watch_rec watch.start ok "" "" "" "following cmux events"
@@ -17290,6 +17324,11 @@ autosave_uninstall() {
     launchctl bootout "gui/$(id -u)/$WATCH_LABEL" 2>/dev/null || true
     rm -f "$AUTOSAVE_PLIST" "$WATCH_PLIST"
     # The watcher clears its rows as it stops; this is for one that could not.
+    # Not both at once: one could take the other's work for the user's.
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        [[ "$(rows_state)" != '{}' ]] || break
+        sleep 0.5
+    done
     rows_clear_all
     info "Autosave timer and watcher removed (existing snapshots kept)"
 }
@@ -20624,7 +20663,7 @@ workspace's row in the sidebar. The row turns amber when one of its sessions is
 at "soon" and red at "now", with a progress bar whose label is the step, the
 time left and the tab, such as "GO · 1:45 · api". The bar is the share of the
 cache's lifetime that is left. A workspace takes the step of its most
-urgent queued session, and calm and heads-up show nothing. A row that turns red
+urgent session, one the queue gives up on included, and calm and heads-up show nothing. A row that turns red
 blinks three times first, unless the Mac's Reduce Motion or Claude Code's
 prefersReducedMotion is on. The selected row keeps cmux's own colour. It looks
 every 5 seconds; the label moves once a minute at "soon" and every 15 seconds at

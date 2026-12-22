@@ -48,7 +48,7 @@ wss='[{"id":"WS1","title":"w1"},{"id":"WS2","title":"w2"}]'
 entry() { jq -nc --arg w "$1" --arg t "$2" --arg s "$3" --argjson l "$4" --arg h "${5:-h1}" \
     '{hat: $h, workspace: $w, tab: $t, step: $s, left: $l, ttl: 3600}'; }
 docq() { printf '%s\n' "$@" | jq -sc '{queue: .}'; }
-plan() { rows_plan "$1" "${2:-"{}"}" "${3:-$wss}" "${4:-$base}" "${5:-false}"; }
+plan() { rows_plan "$1" "${2:-"{}"}" "${3:-$wss}" "${4:-$base}" "${5:-false}" "${6:-1000}"; }
 short() { jq -r '[.op, .id, .color, .label, .value, .blink] | map(. // "-" | tostring) | join(" ")'; }
 
 out=$(plan "$(docq "$(entry w1 one calm 3000)" "$(entry w2 two heads-up 900)")")
@@ -78,7 +78,23 @@ expect "plan: a new id for a painted workspace is followed" "$(is "$out" '{"op":
 out=$(plan '{"queue":[]}' "$st" '[{"id":"NEW","title":"w1"}]' | jq -r '.op + " " + .id')
 expect "plan: and cleared there when the step dropped" "$(is "$out" "move NEW"$'\n'"clear NEW")"
 out=$(plan '{"queue":[]}' "$st" '[{"id":"WS2","title":"w2"}]' | jq -r '.op + " " + .id')
-expect "plan: a workspace that has gone is forgotten" "$(is "$out" "forget WS1")"
+expect "plan: a workspace not shown is noted, not forgotten" "$(is "$out" "miss WS1")"
+gone=$(jq -c '.WS1.missing = 1000' <<<"$st")
+out=$(plan '{"queue":[]}' "$gone" '[{"id":"WS2","title":"w2"}]' "$base" false 5000)
+expect "plan: and left on record" "$(is "$out" "")"
+out=$(plan '{"queue":[]}' "$gone" '[{"id":"WS2","title":"w2"}]' "$base" false 90000 | jq -r '.op + " " + .id')
+expect "plan: until it has been gone a day" "$(is "$out" "forget WS1")"
+out=$(plan "$(jq -c '{queue: [], give_up: .queue}' <<<"$(docq "$(entry w1 one now 60)")")" | short)
+expect "plan: a session given up on is still shown" "$(is "$out" "paint WS1 $R GO · 1:00 · one 0.01 true")"
+front() { jq -nc --argjson e "$(entry w1 one "$1" "$2")" --arg s "$3" --argjson g "$4" --argjson t "${5:-3600}" \
+    '{queue: [], current: ($e + {status: $s, let_go: $g, ttl: $t})}'; }
+out=$(plan "$(front soon 250 waiting false)" "$st" | short)
+expect "plan: a red row stays red while its session is in front" "$(is "$out" "label WS1 - GO · 4:00 · one 0.06 -")"
+for c in "working false" "waiting true" "waiting false 300"; do
+    # shellcheck disable=SC2086
+    out=$(plan "$(front now 60 $c)")
+    expect "plan: in front but $c: nothing" "$(is "$out" "")"
+done
 out=$(plan "$(docq "$(entry w1 one now 60)")" '{}' '[{"id":"WS1","title":"w1"},{"id":"WS3","title":"w1"}]')
 expect "plan: a title cmux shows twice is left alone" "$(is "$out" "")"
 two=$(jq -c '.groups.k = {name: "K", hat: "h2", sessions: {w1: {}}}' <<<"$base")
@@ -142,6 +158,10 @@ expect "round: now blinks three times, then stays red" "$(is "$(changes)" \
         echo "workspace-action set-color $R --workspace WS1"; echo "workspace-action set-color $A --workspace WS1"; done
         echo "workspace-action set-color $R --workspace WS1")")"
 expect "round: only its own row changed" "$(is "$(row WS1) $(row WS2)" "$R|GO · T · one |")"
+# At the default visit, 180 seconds, the queue has given it up by now.
+rm "$q/visit-seconds"; snap 100; round
+expect "round: still red with less than one visit left" "$(is "$(row WS1)" "$R|GO · T · one")"
+echo 30 > "$q/visit-seconds"
 snap 3000; round
 expect "round: a request made in time clears the row" "$(is "$(changes)" \
     "workspace-action clear-color --workspace WS1"$'\n'"clear-progress --workspace WS1")"
@@ -165,6 +185,10 @@ snap 290; round; echo '#2E7D32' > "$cm/WS1.color"; snap 3000; round
 expect "round: a colour set meanwhile stays" "$(is "$(row WS1)" "#2E7D32|Building it")"
 snap 290; round; echo '#1565C0' > "$cm/WS1.color"; snap 100; round; snap 3000; round
 expect "round: also when the step rose after it was set" "$(is "$(row WS1)" "#1565C0|Building it")"
+rm -f "$cm"/WS1.*
+
+snap 290; round; echo '0.70 Deploying' > "$cm/WS1.progress"; snap 230; round; snap 3000; round
+expect "round: progress set meanwhile comes back" "$(is "$(cat "$cm/WS1.progress")" "0.70 Deploying")"
 rm -f "$cm"/WS1.*
 
 fail_on="workspace-action set-color"; snap 290; round; fail_on=""
