@@ -1804,10 +1804,12 @@ armed_call() {
     cat "$ARMED_DIR/$1"
 }
 
-# armed_apart <command>...: run it without the descriptors. Anything that may
-# outlive the next armed call (a refresh in the background, the shared ssh it
-# opens) would otherwise hold them open, and cmux would wait on them for ever.
-armed_apart() { "$@" 4>&- 5>&- 6>&- 9>&-; }
+# armed_shut: let go of the descriptors in a subshell, before it starts
+# anything that may outlive the next armed call (a refresh in the background,
+# the shared ssh it opens): held open there, cmux would wait on them until it
+# ended. It has to be an exec in a subshell of its own. Redirections on a
+# function call leave copies bash saved open in every subshell it starts.
+armed_shut() { [[ -z "$ARMED_DIR" ]] || exec 4>&- 5>&- 6>&- 9>&-; }
 
 # armed_stop: end the calls not used. They are killed before their params are
 # closed: a call whose params just end would run with none.
@@ -11621,11 +11623,11 @@ next_go() {
                    | [.key, .value[0], .value[1], $d] | @tsv)' "$snap" > "$keys" 2>/dev/null \
            && [[ "$(head -n 1 "$keys")" == fresh ]]; then
             if (( now - $(lock_mtime "$snap") > QUEUE_REFRESH_AFTER )); then
-                ( armed_apart queue_refresh </dev/null >/dev/null 2>&1 & ) || true
+                ( armed_shut; queue_refresh </dev/null >/dev/null 2>&1 & ) || true
             fi
         elif (( reads++ < 2 )); then
             [[ "$refresh" == 1 ]] || echo "Reading the hats first: the queue is too old to go by." >&2
-            armed_apart queue_refresh block
+            if [[ -n "$ARMED_DIR" ]]; then ( armed_shut; queue_refresh block ); else queue_refresh block; fi
             refresh=0
             continue
         else

@@ -311,6 +311,22 @@ jq -c '.fetched -= 400' "$q/snapshot.json" > "$work/s" && mv "$work/s" "$q/snaps
 before=$(date +%s); armed 'go\n' >/dev/null; took=$(( $(date +%s) - before ))
 expect "armed, stale snapshot: ends by itself" "$(is "$(( took < 18 ))" "1")"
 
+# A copy old enough to refresh in the background, and a slow server: the move
+# does not wait for the read. The read starts with the word, so a move that
+# waits takes at least as long as the server.
+fresh warm; reset
+jq -c '.fetched -= 70' "$q/snapshot.json" > "$work/s" && mv "$work/s" "$q/snapshot.json"
+touch -t "$(date -r "$(( $(date +%s) - 70 ))" +%Y%m%d%H%M.%S 2>/dev/null || date -d '-70 seconds' +%Y%m%d%H%M.%S)" "$q/snapshot.json"
+printf '#!/bin/sh\necho x >> "%s/ssh-ran"\nsleep 9\nexit 255\n' "$work" > "$stub/ssh"; chmod +x "$stub/ssh"
+before=$(date +%s); armed 'go\n' >/dev/null; took=$(( $(date +%s) - before ))
+expect "armed, a background read under way: the move does not wait for it" "$(is "$(( took < 7 ))" "1")"
+expect "armed, a background read under way: still by calls made ahead" \
+    "$(is "$(said)" "armed remote.tmux.pane_surfaces 1;armed surface.focus 1;armed system.tree 1;")"
+for _ in 1 2 3 4 5 6 7 8 9 10; do [[ -s "$work/ssh-ran" ]] && break; sleep 0.3; done
+expect "armed, a background read under way: there was one" "$(is "$([[ -s "$work/ssh-ran" ]] && echo yes)" "yes")"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do [[ -d "$q/.lock" ]] || break; sleep 1; done
+rm -f "$stub/ssh"
+
 # Never told to go: nothing happens, and the waiting calls are ended before
 # their params are, or cmux would get a focus call with none.
 fresh warm; reset
