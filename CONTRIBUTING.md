@@ -116,11 +116,22 @@ shellcheck --severity=error bin/hatter
 
 CI runs the same checks on macOS (bash 3.2) and Linux.
 
+## The version
+
+`HATTER_VERSION` in `bin/hatter` is `0.X.Y`. Every pull request that changes
+`bin/hatter` raises it:
+
+- a feature raises X and sets Y back to 0: `0.64.2` to `0.65.0`
+- a fix or a very small change raises Y: `0.64.2` to `0.64.3`
+
+Count from the version on `main` when you merge, not when you branched: if
+another pull request got there first, rebase and raise it again.
+
 ## Reporting bugs
 
-Use the bug template. Include the commit you are running, your OS and
-terminal, and the command you ran. **Redact your hostnames and
-usernames**: the config maps your infrastructure.
+Use the bug template. Include the version you are running
+(`hatter --version`), your OS and terminal, and the command you ran. **Redact
+your hostnames and usernames**: the config maps your infrastructure.
 
 Security problems go through [SECURITY.md](SECURITY.md), not public issues.
 
