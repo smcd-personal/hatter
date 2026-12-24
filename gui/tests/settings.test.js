@@ -10,16 +10,16 @@ const { makeDocument } = require("./fakedom");
 const src = fs.readFileSync(path.join(__dirname, "../ui/settings.js"), "utf8");
 const DEFAULTS = { refresh_seconds: 5, theme: "system", sort: "activity", expand: "auto",
                    filters: [], close_to_tray: true,
-                   keys: { next: "Ctrl+Alt+Cmd+N", back: "Ctrl+Alt+Cmd+B" } };
+                   keys: { next: "Alt+Cmd+N", back: "Alt+Cmd+B" } };
 
 // set_settings answers with what `reply` returns for the object sent: the
 // settings back, or a thrown refusal.
-async function load(reply = s => s, problem = null, held = DEFAULTS) {
+async function load(reply = s => s, problem = null, held = DEFAULTS, userAgent = "") {
   const calls = [];
   const events = {};
   const document = makeDocument();
   const ctx = {
-    window: { __TAURI__: {
+    window: { navigator: { userAgent }, __TAURI__: {
       core: { invoke(cmd, args) {
         calls.push([cmd, args]);
         if (cmd === "get_settings") return Promise.resolve({ settings: held, problem });
@@ -99,18 +99,25 @@ test("the keys are shown, sent whole, and put back when refused", async () => {
   let refuse = false;
   const t = await load(s => { if (refuse) throw new Error("could not use Ctrl+F1 for next"); return s; });
   const key = a => t.inputs().find(i => i.name === "key-" + a);
-  assert.strictEqual(key("next").value, "Ctrl+Alt+Cmd+N");
-  assert.strictEqual(key("back").value, "Ctrl+Alt+Cmd+B");
+  assert.strictEqual(key("next").value, "Alt+Cmd+N");
+  assert.strictEqual(key("back").value, "Alt+Cmd+B");
   key("back").value = "  ";
   key("back").listeners.change();
   await t.settle();
-  assert.deepStrictEqual(t.sent()[0].keys, { next: "Ctrl+Alt+Cmd+N", back: "" }, "empty is off, trimmed");
+  assert.deepStrictEqual(t.sent()[0].keys, { next: "Alt+Cmd+N", back: "" }, "empty is off, trimmed");
   refuse = true;
   key("next").value = "Ctrl+F1";
   key("next").listeners.change();
   await t.settle();
-  assert.strictEqual(key("next").value, "Ctrl+Alt+Cmd+N", "the key in force is shown again");
+  assert.strictEqual(key("next").value, "Alt+Cmd+N", "the key in force is shown again");
   assert.match(t.msg.textContent, /^Not saved: could not use Ctrl\+F1/);
+});
+
+test("the example key is the system's own default", async () => {
+  for (const [agent, example] of [["Macintosh; Intel Mac OS X", "Alt+Cmd+N"], ["Windows NT 10.0", "Ctrl+Alt+Shift+N"]]) {
+    const t = await load(s => s, null, DEFAULTS, agent);
+    assert.ok(t.form.textContent.includes("Write a key like " + example + ";"), agent);
+  }
 });
 
 test("a settings file that could not be used is reported", async () => {
