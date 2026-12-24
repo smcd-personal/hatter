@@ -414,21 +414,21 @@ setup list
 printf 'dev-a\ndev-b\ndev-l\n%s\ndev-x\n' "$Q" > "$d/server"
 hatter_in list || true
 expect "list: a running session missing from cmux is marked" \
-    "$(yes_if grep -q "dev-b .*- running, not in cmux" "$d/out")"
+    "$(yes_if grep -q "! dev-b (1) running, not in cmux" "$d/out")"
 expect "list: a running session shown loose is marked" \
-    "$(yes_if grep -q "dev-l .*- running, in no cmux group" "$d/out")"
+    "$(yes_if grep -q "! dev-l (1) running, in no cmux group" "$d/out")"
 expect "list: a session cmux shows in a group is not marked" \
-    "$(yes_if grep -qx "    dev-a  (1 tabs)" "$d/out")"
+    "$(yes_if grep -qE "● dev-a \(1\)(   |$)" "$d/out")"
 expect "list: a running session with a backslash in its name is marked as running" \
-    "$(yes_if grep -qxF "    $Q  (1 tabs)  - running, not in cmux" "$d/out")"
+    "$(yes_if grep -qF "! $Q (1) running, not in cmux" "$d/out")"
 expect "list: a recorded session not running is marked" \
-    "$(yes_if grep -q "dev-c .*- not running" "$d/out")"
+    "$(yes_if grep -q "✕ dev-c (1) not running" "$d/out")"
 expect "list: a running session no group records is listed" \
-    "$(yes_if bash -c 'sed -n "/running, in no group/{n;p;}" "$1" | grep -x "    dev-x" >/dev/null' _ "$d/out")"
+    "$(yes_if grep -q "^    (no group) .*! dev-x running, in no group" "$d/out")"
 touch "$d/down"
 hatter_in list || true
 expect "list: an unreachable server says so, lists its sessions, and marks none" \
-    "$(yes_if bash -c 'grep -q "live state unknown: server not reached: connection refused" "$1" && grep -qx "    dev-c  (1 tabs)" "$1" \
+    "$(yes_if bash -c 'grep -q "live state unknown: server not reached: connection refused" "$1" && grep -qE "\? dev-c \(1\)(   |$)" "$1" \
                        && ! grep -q "not running\|not in cmux" "$1"' _ "$d/out")"
 rm "$d/down"
 STUB_TMUX_ERR=1 hatter_in list || true
@@ -437,7 +437,7 @@ expect "list: a tmux that cannot be read is unknown, not empty" \
 
 STUB_GROUPS_FAIL=1 hatter_in list || true
 expect "list: groups cmux could not read are unknown, so nothing is called loose" \
-    "$(yes_if all_of lacks "in no cmux group" -- says "dev-b  (1 tabs)  - running, not in cmux")"
+    "$(yes_if all_of lacks "in no cmux group" -- says "! dev-b (1) running, not in cmux")"
 
 # Two hats on one server: a running session no group records is listed once,
 # under the hat its prefix names.
@@ -447,9 +447,9 @@ jq '.hats.ops = {"ssh": "dev@example.com", "remote_dir": "$HOME"}' \
 printf 'dev-a\nops-y\n' > "$d/server"
 hatter_in list || true
 expect "list: a shared server's unrecorded session is listed once" \
-    "$(yes_if [ "$(grep -cx "    ops-y" "$d/out")" = 1 ])"
+    "$(yes_if [ "$(grep -c "ops-y" "$d/out")" = 1 ])"
 expect "list: ...under the hat its prefix names" \
-    "$(yes_if bash -c 'sed -n "/^window \"ops\"/,/^$/p" "$1" | grep -qx "    ops-y"' _ "$d/out")"
+    "$(yes_if bash -c 'sed -n "/^[^ ]* ops /,\$p" "$1" | grep -q "ops-y running, in no group"' _ "$d/out")"
 
 # --- rm: the deliberate way to forget ----------------------------------------
 setup rm
