@@ -84,6 +84,8 @@ git -C ~/dev/hatter config core.hooksPath .githooks
 
 ## Before pushing
 
+- `HATTER_VERSION` is raised if `bin/hatter` changed: see "The version" in
+  [CONTRIBUTING.md](CONTRIBUTING.md).
 - The code rules are in [CONTRIBUTING.md](CONTRIBUTING.md): bash 3.2,
   `set -e` hazards, bash special variables, explicit client targets.
 - `bash -n bin/hatter` and `shellcheck --severity=error bin/hatter` pass.

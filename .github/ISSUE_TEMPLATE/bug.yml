@@ -22,10 +22,10 @@ body:
     validations:
       required: true
   - type: input
-    id: commit
+    id: version
     attributes:
-      label: hatter commit
-      description: "`git -C <your clone> rev-parse --short HEAD`"
+      label: hatter version
+      description: "`hatter --version`. If that is an unknown option, your hatter predates versions."
   - type: input
     id: client
     attributes:

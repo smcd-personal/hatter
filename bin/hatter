@@ -16,6 +16,10 @@
 
 set -euo pipefail
 
+# Every pull request that changes hatter raises this. Which part to raise:
+# CONTRIBUTING.md, "The version".
+HATTER_VERSION=0.64.0
+
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/hatter"
 CONFIG="$CONFIG_DIR/config.json"
 
@@ -19660,10 +19664,11 @@ edit_header() {
     # Plain mode has no rules (#297), only the title.
     w=$(term_cols); [[ $w -le 58 ]] || w=58
     if [[ "${PLAIN:-}" == 1 ]]; then
-        printf 'hatter rack\n'
+        printf 'hatter rack %s\n' "$HATTER_VERSION"
     else
-        printf '%s────%s hatter rack %s%s%s\n' \
-            "$C_RULE" "$C_R" "$C_RULE" "$(edit_rule $((w - 17)))" "$C_R"
+        printf '%s────%s hatter rack %s %s%s%s\n' \
+            "$C_RULE" "$C_R" "$HATTER_VERSION" \
+            "$C_RULE" "$(edit_rule $((w - 18 - ${#HATTER_VERSION})))" "$C_R"
     fi
     printf '  %s\n' "$(edit_trunc_left "${1:-all hats}" $((w - 2)))"
     # A banner is a warning: its leading "!" takes the colour, the words bold.
@@ -20687,6 +20692,9 @@ cmd_rack() {
 }
 
 usage_main() {
+    # First, not last: `hatter --help | grep -q ...` closes the pipe at its
+    # match, and anything written after the text would die of SIGPIPE (#440).
+    printf 'hatter %s\n' "$HATTER_VERSION"
     cat <<'USAGE'
 hatter - cmux windows, groups and workspaces backed by remote tmux
 
@@ -20732,6 +20740,7 @@ Commands:
   backup [message]       sync, then commit and push the config to git
   shortcuts              Write Termux home-screen widget shortcuts (Android)
   update [--check]       Pull main and install it over this hatter
+  version                Print hatter's version (also --version, -V)
 
 Run `hatter` with no arguments to open the rack, or without cmux, to attach.
 Run `hatter <command>` or `hatter help <command>` for a command's options.
@@ -21726,6 +21735,14 @@ On Windows without bash, the WezTerm plugin (plugin/init.lua) does the same
 - see docs/install-wezterm.md.
 USAGE
     ;;
+    version) cat <<'USAGE'
+hatter version
+
+Print the version of this hatter. `hatter --version` and `hatter -V` do the
+same, and the rack and `hatter --help` show it too. In 0.X.Y, X goes up with a
+new feature and Y with a fix or a very small change.
+USAGE
+    ;;
     update) cat <<'USAGE'
 hatter update [--check]
 
@@ -22379,6 +22396,14 @@ shift || true
 # A ProxyCommand: ssh's own connection is on stdin and stdout, so it runs before
 # anything that might read config, take the lock or print (#196).
 if [[ "$cmd" == access-proxy ]]; then cmd_access_proxy "$@"; exit $?; fi
+
+# Like update below, this must answer on a machine where nothing else works:
+# it is the first thing a bug report asks for (#440).
+case "$cmd" in
+    version|--version|-V)
+        case "${1:-}" in -h|--help) usage_cmd version; exit 0 ;; esac
+        printf 'hatter %s\n' "$HATTER_VERSION"; exit 0 ;;
+esac
 
 # Needs no config, no lock and no cmux, and must work even when the config
 # would not load: it is how a broken hatter gets fixed (#425).
