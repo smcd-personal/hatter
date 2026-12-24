@@ -10,9 +10,17 @@ history](#health-and-history)). The plan is in
 
 ![The app showing two example hats, one open](gui.png)
 
+## Install
+
+On macOS, `hatter app install` puts the app in /Applications, and `hatter
+update` keeps it current. CI builds it from main whenever `gui/` changes
+(`.github/workflows/gui-release.yml`) and publishes it, ad-hoc signed, to the
+repo's [gui-latest release](https://github.com/smcd-personal/hatter/releases/tag/gui-latest).
+`hatter help app` has the details.
+
 ## Build and run
 
-You need Rust (`rustup`) and the Tauri CLI (`cargo install tauri-cli --locked`).
+To build it yourself, you need Rust (`rustup`) and the Tauri CLI (`cargo install tauri-cli --locked`).
 
 ```sh
 cd gui/src-tauri

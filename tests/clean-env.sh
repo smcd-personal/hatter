@@ -18,3 +18,8 @@ unset CODEX_HOME CLAUDE_CONFIG_DIR XDG_CONFIG_HOME XDG_STATE_HOME \
       XDG_DATA_HOME XDG_CACHE_HOME HATTER_CF_DIR HATTER_CMUX_SETTINGS \
       ZDOTDIR BASH_ENV ENV TMUX TMUX_PANE
 export HATTER_FRONT_APP=none HATTER_AX_APP=none
+# `hatter update` installs the desktop app on macOS (#442). No test may fetch
+# the real release or write the real /Applications: a test that wants the app
+# step sets both of these to its own.
+unset HATTER_APP_DIR
+export HATTER_APP_URL=file:///nonexistent/hatter-test-app

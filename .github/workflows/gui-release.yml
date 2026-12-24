@@ -1,0 +1,60 @@
+# Builds the desktop app (docs/gui.md) from main and publishes it to the
+# rolling gui-latest release, where `hatter app install` fetches it (#442).
+# The zip goes up before the commit file, so the commit a client reads never
+# names a newer build than the zip it then downloads.
+name: GUI release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'gui/**'
+      - '.github/workflows/gui-release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: gui-release
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: gui/src-tauri
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: gui/src-tauri
+      - name: Tauri CLI
+        run: command -v cargo-tauri >/dev/null || cargo install tauri-cli --locked --version '^2'
+      # One app for Apple silicon and Intel.
+      - name: Build
+        run: cargo tauri build --bundles app --target universal-apple-darwin
+      # Ad-hoc signed: no developer identity, but a whole, valid signature,
+      # which Apple silicon needs to run it.
+      - name: Sign and zip
+        run: |
+          cd target/universal-apple-darwin/release/bundle/macos
+          codesign --force --deep --sign - hatter.app
+          codesign --verify --deep --strict hatter.app
+          ditto -c -k --keepParent hatter.app "$GITHUB_WORKSPACE/hatter-macos.zip"
+          echo "$GITHUB_SHA" > "$GITHUB_WORKSPACE/hatter-macos.commit"
+      - name: Publish
+        working-directory: .
+        run: |
+          gh release view gui-latest >/dev/null 2>&1 \
+            || gh release create gui-latest --latest=false --target "$GITHUB_SHA" \
+                 --title "hatter desktop app (latest main)" \
+                 --notes "The desktop app built from main. Install it with: hatter app install"
+          gh release upload gui-latest hatter-macos.zip --clobber
+          gh release upload gui-latest hatter-macos.commit --clobber
