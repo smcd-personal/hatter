@@ -90,6 +90,15 @@ grep -q "does not name a commit" <<<"$out" || fail "bad commit: $out"
 [[ "$(built)" == "build $B" ]] || fail "failures changed the app"
 no_leftovers failures
 
+# --- an interrupted swap: the old app aside, none in place -----------------
+# The next run puts it back before anything else, so a failed download still
+# leaves an app installed.
+mv "$apps/hatter.app" "$apps/.hatter.app.old"
+if out=$(hatter app install); then fail "interrupted: exited 0:
+$out"; fi
+[[ "$(built)" == "build $B" ]] || fail "interrupted: app not restored: '$(built)'"
+no_leftovers interrupted
+
 # --- a deleted app is installed again though the record matches ------------
 publish "$B"
 rm -rf "$work/Applications/hatter.app"

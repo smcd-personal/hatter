@@ -21,6 +21,8 @@ concurrency:
 
 jobs:
   macos:
+    # workflow_dispatch can name any branch; only main publishes.
+    if: github.ref == 'refs/heads/main'
     runs-on: macos-latest
     defaults:
       run:
