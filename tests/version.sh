@@ -32,7 +32,17 @@ done
 out=$(HOME="$work/empty" bash "$root/bin/hatter" version --help)
 grep -q '^hatter version$' <<<"$out" || fail "version --help: $out"
 out=$(HOME="$work/empty" bash "$root/bin/hatter" --help)
-grep -qxF "Version: $v" <<<"$out" || fail "--help does not show the version"
+# The line before the summary: a first run says it seeded a config above both.
+grep -B1 '^hatter - ' <<<"$out" | head -1 | grep -qx "hatter $v" \
+    || fail "--help does not start with the version"
+# Nothing is written after the text, so a reader that stops at a match in it
+# does not kill hatter with SIGPIPE.
+sed -n '/^usage_main() {$/,/^}$/p' "$root/bin/hatter" | tail -2 | head -1 | grep -qx USAGE \
+    || fail "usage_main writes something after the help text"
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    HOME="$work/empty" bash "$root/bin/hatter" --help | grep -q '^  update' \
+        || fail "--help into grep -q failed"
+done
 grep -q '^  version ' <<<"$out" || fail "command list does not name version"
 
 # The rack's title, drawn by its own function, in both styles. Everything

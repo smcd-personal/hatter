@@ -20692,6 +20692,9 @@ cmd_rack() {
 }
 
 usage_main() {
+    # First, not last: `hatter --help | grep -q ...` closes the pipe at its
+    # match, and anything written after the text would die of SIGPIPE (#440).
+    printf 'hatter %s\n' "$HATTER_VERSION"
     cat <<'USAGE'
 hatter - cmux windows, groups and workspaces backed by remote tmux
 
@@ -20746,7 +20749,6 @@ Colour and symbols: NO_COLOR and HATTER_PLAIN (see: hatter help plain).
 
 Config: ~/.config/hatter/config.json
 USAGE
-    printf 'Version: %s\n' "$HATTER_VERSION"
 }
 
 usage_cmd() {
