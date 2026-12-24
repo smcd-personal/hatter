@@ -369,16 +369,23 @@ inside the main window. A change applies at once in every window.
 | At start | Open if there is only one hat, All open, All closed | Open if there is only one hat |
 | Filters on at start | Any of the Show only filters | None |
 | On close | Keep hatter in the menu bar (tray on Windows) | On |
-| Keys: Go to the next session | A key, or empty for off | Ctrl+Option+Cmd+N on macOS, Ctrl+Alt+Shift+N on Windows |
-| Keys: Go back | A key, or empty for off | Ctrl+Option+Cmd+B on macOS, Ctrl+Alt+Shift+B on Windows |
+| Keys: Go to the next session | A key, or empty for off | Option+Cmd+N on macOS, Ctrl+Alt+Shift+N on Windows |
+| Keys: Go back | A key, or empty for off | Option+Cmd+B on macOS, Ctrl+Alt+Shift+B on Windows |
 
 The keys work whichever app is in front: each runs `hatter next` or
 `hatter back` (`hatter help next` says what they do), and what it said
 shows in the menu bar icon's tooltip. The app itself never comes forward. A
 key is written as modifiers and a key joined by `+`, such as
-`Ctrl+Alt+Cmd+N` or `Shift+F9`; `Cmd` is the Command key and `Alt` the
+`Alt+Cmd+N` or `Shift+F9`; `Cmd` is the Command key and `Alt` the
 Option key. A key another app already holds is refused, and the keys before
 stay in force.
+
+The macOS defaults take two keys cmux binds itself: Option+Cmd+N is its New
+browser workspace and Option+Cmd+B its Toggle right sidebar. While hatter
+holds them, cmux does not get them; that is accepted. cmux's keys are its own
+shortcuts, not system-wide ones, so hatter can't tell that one is taken and
+does not refuse it. Check a key against cmux's list before choosing it:
+https://cmux.com/docs/keyboard-shortcuts
 
 Next is started before it is asked for: while a key is set for it, the app
 keeps one `hatter next --armed` waiting, which has already connected to cmux,
