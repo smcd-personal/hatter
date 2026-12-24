@@ -364,7 +364,7 @@ rm -f "$q/visit-seconds"
 
 out=$(cmd_next --list --here s2)
 expect "next --list: one line per session" "$(is "$(grep -c '^  [0-9]\. ' <<<"$out")" "2")"
-grep -q '^  1\. CALM  h1 / G / w1 / one  waiting, ' <<<"$out" && r=y || r=n
+grep -q '^  1\. CALM  h1 / G / w1 / one  *waiting, ' <<<"$out" && r=y || r=n
 expect "next --list: step, where and status" "$r"
 
 # The deadline passes and the session goes cold: the refresh records the loss.

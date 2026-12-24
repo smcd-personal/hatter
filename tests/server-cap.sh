@@ -116,11 +116,11 @@ caps soon; expect "nor does a word" "$(yes_if [ "$out" = "12 30 120" ])"
 cli list
 expect "list: done within the cap" "$(yes_if quick)"
 expect "list: the hat that hung is not reached, with why" \
-    "$(yes_if has "$out" "(live state unknown: server not reached: no answer in 2s)")"
+    "$(yes_if has "$out" "live state unknown: server not reached: no answer in 2s")"
 expect "list: ...and nothing is said about its sessions" "$(yes_if lacks "$(grep hang- <<<"$out")" running)"
 expect "list: ...and it says how to leave the hat out" \
     "$(yes_if has "$out" "hatter hat disable hang --keep-running")"
-expect "list: the other hat is read as usual" "$(yes_if grep -q 'up-b .* - not running' <<<"$out")"
+expect "list: the other hat is read as usual" "$(yes_if grep -q 'up-b ([0-9]*) not running' <<<"$out")"
 expect "list: ...and not called unreached" "$(yes_if lacks "$out" "disable up")"
 
 # --- the rest that ask every hat -----------------------------------------------
@@ -171,7 +171,7 @@ expect "...and the config is as it was" "$(yes_if cmp -s "$work/before.json" "$c
 rm -f "$work/hang"
 cli list
 expect "list: with every hat answering, none is unknown and nothing is suggested" \
-    "$(yes_if eval 'lacks "$out" unknown && lacks "$out" "hat disable" && grep -q "hang-a .* - not running" <<<"$out"')"
+    "$(yes_if eval 'lacks "$out" unknown && lacks "$out" "hat disable" && grep -q "hang-a ([0-9]*) not running" <<<"$out"')"
 cli snoozed
 expect "snoozed: with every hat answering, none is left out" "$(yes_if lacks "$out" "could not ask")"
 

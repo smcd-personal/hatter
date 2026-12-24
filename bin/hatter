@@ -18,7 +18,7 @@ set -euo pipefail
 
 # Every pull request that changes hatter raises this. Which part to raise:
 # CONTRIBUTING.md, "The version".
-HATTER_VERSION=0.65.0
+HATTER_VERSION=0.66.0
 
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/hatter"
 CONFIG="$CONFIG_DIR/config.json"
@@ -68,7 +68,13 @@ export HATTER_FOCUS_OWNER HATTER_FOCUS_FILE
 
 # ---------------------------------------------------------------- utilities
 
-die()  { echo "error: $*" >&2; exit 1; }
+# The lead of each message stands out at a terminal: bold, or for a warning its
+# mark in yellow. Each asks about the stream it writes to, at the time.
+die()  {
+    if [[ -t 2 && -z "${NO_COLOR:-}" ]]; then printf '\033[1merror:\033[0m %s\n' "$*" >&2
+    else echo "error: $*" >&2; fi
+    exit 1
+}
 # The unit separator, between fields that may be empty or hold any name: tab
 # is whitespace to read, which merges empty fields and trims names.
 US=$'\x1f'
@@ -77,8 +83,14 @@ US=$'\x1f'
 # tmux passes through, and the output goes through tmux_fields before parsing.
 HT=$'\t'
 tmux_fields() { tr '\t' '\037'; }
-info() { echo "==> $*"; }
-warn() { echo "  !! $*" >&2; }
+info() {
+    if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then printf '\033[1m==>\033[0m %s\n' "$*"
+    else echo "==> $*"; fi
+}
+warn() {
+    if [[ -t 2 && -z "${NO_COLOR:-}" ]]; then printf '  \033[33m!!\033[0m %s\n' "$*" >&2
+    else echo "  !! $*" >&2; fi
+}
 
 # hatter opens a lot of short ssh connections - a sync touches every hat, and
 # the autosave timer repeats that on a schedule. Multiplexing them over one
@@ -7242,8 +7254,14 @@ hat_status_row() {
     win=$(find_hat_window "$hat")
     [[ -n "$win" ]] && win="${win:0:8}" || win="-"
 
-    printf '%-10s  %-24s  %-8s  %-5s  %-8s  %-4s  %s\n' \
-        "$hat" "$dest" "$reach" "${tmuxv:--}" "${resurrect:--}" "${sessions:--}" "$win"
+    local mark
+    if [[ "$reach" == up ]]; then mark=$(glyph_mark "$C_GR" "$G_UP"; printf x)
+    else mark=$(glyph_mark "$C_RD" "$G_DOWN"; printf x); fi
+    mark="${mark%x}"
+    cell_width "$mark$reach"
+    printf '%-*s  %-*s  %s%s%*s  %-5s  %-9s  %-4s  %s\n' "${HS_HAT:-10}" "$hat" "${HS_DEST:-24}" "$dest" \
+        "$mark" "$reach" "$((CELL_W < 10 ? 10 - CELL_W : 0))" '' \
+        "${tmuxv:--}" "${resurrect:--}" "${sessions:--}" "$win"
 }
 
 cmd_tab() {
@@ -7536,14 +7554,19 @@ cmd_snoozed() {
             [[ -n "$wid" ]] || continue
             found=$((found + 1))
             if [[ "$until" =~ ^[0-9]+$ ]]; then
-                printf '  %-10s %-34s wakes %s (%s)\n' "${asked[$i]}" "${from:-?}:${name:-$idx}" \
-                    "$(local_stamp "$until")" "$(in_words $((until - t)))"
+                printf '%s\037%s\037%s\037%s\n' "${asked[$i]}" "${from:-?}:${name:-$idx}" \
+                    "$(in_words $((until - t)))" "$(local_stamp "$until")"
             else
-                printf '  %-10s %-34s %s\n' "${asked[$i]}" "?:${name:-(no name)} ($wid)" \
-                    "no record of where it came from: hatter unsnooze --hat ${asked[$i]} $wid [--to <workspace>]"
+                printf '%s\037%s\037%s\037%s\n' "${asked[$i]}" "?:${name:-(no name)} ($wid)" "unknown" \
+                    "no record of where it came from"
+                printf '  hatter unsnooze --hat %s %s [--to <workspace>]\n' "${asked[$i]}" "$wid" >> "$tmp/lost"
             fi
-        done < "$tmp/$i"
+        done < "$tmp/$i" >> "$tmp/rows"
     done
+    colour_setup
+    [[ "$found" -eq 0 ]] || { printf 'HAT\037TAB\037WAKES\037AT\n'; cat "$tmp/rows"; } | table --head
+    # Outside the table, which cuts its last column: a command is whole or useless.
+    [[ ! -s "$tmp/lost" ]] || { echo "To bring back a tab with no record:"; cat "$tmp/lost"; }
     rm -rf "$tmp"
     [[ "$found" -gt 0 ]] || echo "Nothing is snoozed."
     return 0
@@ -7691,10 +7714,12 @@ cmd_hibernated() {
             [[ "$sid" =~ ^[0-9a-f-]+$ ]] || continue
             found=$((found + 1))
             [[ "$since" =~ ^[0-9]+$ ]] || since=$t
-            printf '  %-10s %-34s %-9s %s\n' "${asked[$i]}" "${s:-?}:${name:-$idx}" \
+            printf '%s\037%s\037%s\037%s\n' "${asked[$i]}" "${s:-?}:${name:-$idx}" \
                 "$(find_age "$since") ago" "$sid"
-        done < "$tmp/$i"
+        done < "$tmp/$i" >> "$tmp/rows"
     done
+    colour_setup
+    [[ "$found" -eq 0 ]] || { printf 'HAT\037TAB\037SINCE\037SESSION\n'; cat "$tmp/rows"; } | table --head
     rm -rf "$tmp"
     [[ "$found" -gt 0 ]] || echo "Nothing is hibernated."
     return 0
@@ -11591,16 +11616,28 @@ cmd_next() {
         printf '%s\n' "$doc"
         return 0
     fi
-    jq -r "$PS_JQ_LIB$QUEUE_SHOW_JQ"'
+    colour_setup
+    local line
+    # The sessions go through table where the text has "@@queue".
+    while IFS= read -r line; do
+        if [[ "$line" != @@queue ]]; then printf '%s\n' "$line"; continue; fi
+        jq -r "$PS_JQ_LIB$QUEUE_SHOW_JQ"'
+            (.queue | length) as $n
+            | .queue[] | ["\(if $n > 9 and .position < 10 then " " else "" end)\(.position). \(.step | ascii_upcase)", where, "\(.status), \(left) left",
+                "go within \(.slack | if . < 0 then "0s" else dur end)",
+                "loses \(if .loss == "context" then "context" else "\((.recache_tokens // .ctx) | tok) of cache" end)",
+                "(\(.why))"] | map(tostring | gsub("[\u0000-\u001f\u007f]"; " ")) | join("\u001f")' <<<"$doc" | table --fit 1
+    done < <(jq -r "$PS_JQ_LIB$QUEUE_SHOW_JQ"'
         (if (.queue | length) == 0 or .stale or .fetched == null then empty_why
          else "\(.queue | length) to attend to, most urgent first (a visit counts \(.visit | dur); read \(.age | dur) ago):" end),
-        (.queue[] | "  \(.position). \(.step | ascii_upcase)  \(where)  \(.status), \(left) left, go within \(.slack | if . < 0 then "0s" else dur end), loses \(if .loss == "context" then "context" else "\((.recache_tokens // .ctx) | tok) of cache" end)  (\(.why))"),
+        "@@queue",
         (if .overload then "Not every deadline can be met. Give up:", (.give_up[] | "  \(where)  \(left) left  (\(.why))") else empty end),
         (if (.lost | length) > 0 then "Lost:", (.lost[] | "  \(where): \(.why)") else empty end),
         (if (.short | length) > 0 then "On a 5 minute cache, not queued:", (.short[] | "  \(where)  \(left) left") else empty end),
         (if (.let_go // [] | length) > 0 then "Let go, until their next request:", (.let_go[] | "  \(where)  \(left) left") else empty end),
         (if .current != null and .current.let_go then "This session: let go, until its next request"
-         elif .current != null and .current.step != null then "This session: \(.current.step), \(.current | left) left" else empty end)' <<<"$doc"
+         elif .current != null and .current.step != null then "This session: \(.current.step), \(.current | left) left" else empty end)' <<<"$doc")
+    return 0
 }
 
 # ---------------------------------------------------------------- next, back
@@ -12898,6 +12935,18 @@ cmd_hat() {
     local sub="${1:-list}"; shift || true
     case "$sub" in
         list|"")
+            # A table at a terminal; tab-separated in a pipe, for scripts.
+            if [[ -t 1 ]]; then
+                colour_setup
+                cfg '["HAT", "DESTINATION", "DIRECTORY", "DEFAULT GROUP", "NOTES"],
+                     (.hats | to_entries[]
+                      | [.key, .value.ssh, .value.remote_dir, .value.default_group,
+                         ([(if .value.disabled then "disabled" else empty end),
+                           (if .value.mosh then "mosh" else empty end),
+                           (if .value.launch.kind then "launches \(.value.launch.kind)" else empty end)] | join(", "))])
+                     | map(. // "" | tostring) | join("\u001f")' | table --head
+                return 0
+            fi
             cfg '.hats | to_entries[]
                  | "\(.key)\t-> \(.value.ssh)  [\(.value.remote_dir)]"
                    + (if .value.disabled then "  DISABLED" else "" end)
@@ -12957,8 +13006,13 @@ cmd_hat() {
             fi
             ;;
         status)
-            printf '%-10s  %-24s  %-8s  %-5s  %-8s  %-4s  %s\n' \
-                HAT DESTINATION STATUS TMUX RESURRECT SESS WINDOW
+            # Printed a row at a time, as each server answers, so the widths
+            # come from the config, not from the rows.
+            colour_setup
+            HS_HAT=$(cfg '[.hats | keys[] | length] + [3] | max')
+            HS_DEST=$(cfg '[.hats[] | .ssh // "" | length] + [11] | max')
+            printf '%s%-*s  %-*s  %-10s  %-5s  %-9s  %-4s  %s%s\n' "$C_B" "$HS_HAT" HAT \
+                "$HS_DEST" DESTINATION STATUS TMUX RESURRECT SESS WINDOW "$C_R"
             # Each row finds its hat's window, which reads every window: one
             # snapshot for the table rather than one pass of cmux per hat.
             local hat
@@ -12966,7 +13020,7 @@ cmd_hat() {
             while IFS= read -r hat; do
                 [[ -z "$hat" ]] && continue
                 if hat_disabled "$hat"; then
-                    printf '%-10s  %-24s  %s\n' "$hat" "$(hat_ssh "$hat")" "disabled"
+                    printf '%-*s  %-*s  %s\n' "$HS_HAT" "$hat" "$HS_DEST" "$(hat_ssh "$hat")" "disabled"
                     continue
                 fi
                 hat_status_row "$hat"
@@ -13037,6 +13091,16 @@ cmd_group() {
     local sub="${1:-list}"; shift || true
     case "$sub" in
         list|"")
+            # A table at a terminal; tab-separated in a pipe, for scripts.
+            if [[ -t 1 ]]; then
+                colour_setup
+                cfg '["GROUP", "HAT", "WORKSPACES"],
+                     (.groups | to_entries[]
+                      | [(if .value.managed then "\(.value.name // .key) (hatter\u0027s own)" else .key end),
+                         .value.hat, (.value.sessions // {} | keys_unsorted | join(", "))])
+                     | map(. // "" | tostring) | join("\u001f")' | table --head
+                return 0
+            fi
             cfg '.groups | to_entries[]
                  | if .value.managed
                    then "\(.value.name // .key)\t[hat: \(.value.hat), hatter'"'"'s own; key \(.key)]  \(.value.sessions | keys_unsorted | join(", "))"
@@ -14656,13 +14720,121 @@ check_max_sessions() {
     max_sessions_advice "$host" "$limit" "$n"
 }
 
+# ------------------------------------------------------------ tables and rows
+
+# cell_width <text>: into CELL_W, the columns it takes, its colours left out.
+cell_width() {
+    local v="$1" out=""
+    while [[ "$v" == *$'\033['* ]]; do
+        out+="${v%%$'\033['*}"; v="${v#*$'\033['}"; v="${v#*m}"
+    done
+    out+="$v"
+    CELL_W=${#out}
+}
+
+# table [--head] [--fit <column>]: rows on stdin, fields joined by $US, printed in columns as
+# wide as what they hold, two spaces apart and indented two. --head: the first
+# row is a header, in bold. The last column is cut to the terminal, and to
+# nothing narrower than 12; in a pipe or a file nothing is cut. --fit, for rows
+# wider than that: when the last column has no room it is left out, and that
+# column (from 0) is cut, to no less than 16, until the rest fits. It is cut at
+# the front: it is a path, and its end is what tells two apart. Call
+# colour_setup first.
+table() {
+    local head=0 fit="" drop=-1 width=0 line k n=0 r=0 used pad c
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --head) head=1; shift ;;
+            --fit)  fit="$2"; shift 2 ;;
+        esac
+    done
+    [[ ! -t 1 ]] || width=$(term_cols)
+    local -a rows=() w=() cells
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        rows+=("$line")
+        IFS="$US" read -r -a cells <<<"$line"
+        for ((k = 0; k < ${#cells[@]}; k++)); do
+            cell_width "${cells[$k]}"
+            [[ $k -lt $n ]] || { w[$k]=0; n=$((k + 1)); }
+            [[ $CELL_W -le ${w[$k]} ]] || w[$k]=$CELL_W
+        done
+    done
+    if [[ -n "$fit" && $width -gt 0 && $n -gt 1 ]]; then
+        used=0      # every column but the last, each with its two spaces before
+        for ((k = 0; k < n - 1; k++)); do used=$((used + w[k] + 2)); done
+        if [[ $((used + 14)) -gt $width ]]; then
+            drop=$((n - 1))
+            k=$((w[fit] - (used > width ? used - width : 0)))
+            [[ $k -ge 16 ]] || k=16
+            [[ $k -ge ${w[$fit]} ]] || w[$fit]=$k
+        fi
+    fi
+    for line in ${rows[@]+"${rows[@]}"}; do
+        IFS="$US" read -r -a cells <<<"$line"
+        used=2; line="  "; pad=0
+        for ((k = 0; k < ${#cells[@]}; k++)); do
+            [[ $k -ne $drop ]] || continue
+            c="${cells[$k]}"
+            [[ "$k" != "$fit" || $drop -lt 0 || ${#c} -le ${w[$k]} ]] || c="…${c:$((${#c} - w[k] + 1))}"
+            cell_width "$c"
+            if [[ $k -eq $((n - 1)) && $width -gt 0 && "$c" != *$'\033'* ]]; then
+                used=$((width - used)); [[ $used -ge 12 ]] || used=12
+                c=$(edit_trunc "$c" "$used")
+            fi
+            [[ -z "$c" ]] || { line+="$(printf '%*s' "$pad" '')$c"; pad=0; }
+            pad=$((pad + w[k] - CELL_W + 2)); used=$((used + w[k] + 2))
+        done
+        if [[ $head -eq 1 && $r -eq 0 ]]; then line="$C_B$line$C_R"; fi
+        printf '%s\n' "$line"
+        r=$((r + 1))
+    done
+    return 0
+}
+
+# A row of list: a label, then items side by side, wrapped under the first.
+#   row_start <label> <label width>; row_item <text>...; row_end
+# ROW_WIDTH is the terminal's width, or 0 for no wrapping (a pipe, a file), so
+# that grep finds a group and all its workspaces on one line.
+ROW_WIDTH=0 ROW_LEAD=0 ROW_COL=0 ROW_N=0
+row_start() {
+    local pad=$(( $2 - ${#1} ))
+    [[ $pad -ge 0 ]] || pad=0
+    # Padded by hand: printf counts bytes, not characters.
+    printf '    %s%*s' "$1" "$pad" ''
+    ROW_LEAD=$(( 4 + $2 )) ROW_COL=$(( 4 + (${#1} > $2 ? ${#1} : $2) )) ROW_N=0
+}
+row_item() {
+    local sep="   "
+    [[ "$PLAIN" != 1 ]] || sep="; "
+    [[ $ROW_N -gt 0 ]] || sep="  "
+    cell_width "$1"
+    if [[ $ROW_WIDTH -gt 0 && $ROW_N -gt 0 && $((ROW_COL + ${#sep} + CELL_W)) -gt $ROW_WIDTH ]]; then
+        [[ "$PLAIN" != 1 ]] || printf ';'
+        printf '\n%*s' "$((ROW_LEAD + 2))" ''
+        ROW_COL=$((ROW_LEAD + 2)) sep=""
+    fi
+    printf '%s%s' "$sep" "$1"
+    ROW_COL=$((ROW_COL + ${#sep} + CELL_W)) ROW_N=$((ROW_N + 1))
+}
+row_end() { printf '\n'; }
+
+# hatter list [--windows]: the tree, one line a hat and one a group (#448).
 cmd_list() {
-    echo "config: $CONFIG"
-    echo
+    local windows=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --windows) windows=1; shift ;;
+            *) die "unknown argument: $1  (try: hatter help list)" ;;
+        esac
+    done
+    colour_setup
+    ROW_WIDTH=0
+    [[ ! -t 1 ]] || ROW_WIDTH=$(term_cols)
     # Live state, so that neither a recorded session cmux has stopped showing
     # nor a running one no group records can hide: every server at once, and
     # one look at cmux, which list only reads.
-    local hats=() hat group i n tmp
+    local hats=() hat i n tmp
     while IFS= read -r hat; do
         [[ -n "$hat" ]] && hats+=("$hat")
     done < <(hat_names)
@@ -14678,7 +14850,14 @@ cmd_list() {
     local cmux_up=0
     if cmux_alive; then cmux_up=1; cmux_snapshot; fi
 
-    local reached live win shown grouped dg sess desc mark un why slow=""
+    # Hat names share a column, and so do group names, up to a width that
+    # leaves the workspaces most of the line.
+    local hw gw
+    hw=$(cfg '[.hats | to_entries[] | select(.value.disabled | not) | .key | length] | max // 0')
+    gw=$(cfg '.hats as $h | [.groups | to_entries[] | select($h[.value.hat // ""] // {} | .disabled | not)
+              | .value.name // .key | length] | [max // 0, 24] | min')
+
+    local reached live win shown grouped dg dir sess group last tabs pins un why mark note slow=""
     for ((i = 0; i < n; i++)); do
         hat="${hats[$i]}"
         reached=0 live="" win="" shown="?" grouped="" why=""
@@ -14686,8 +14865,7 @@ cmd_list() {
             reached=1; live=$(cat "$tmp/$i")
         else
             why=$(head -n 1 "$tmp/$i.err" 2>/dev/null) || why=""
-            case "$why" in *"no answer in "*|*"timed out"*) slow+="    hatter hat disable $hat --keep-running"$'\n' ;; esac
-            why="  (live state unknown: ${why:-server not reached})"
+            case "$why" in *"no answer in "*|*"timed out"*) slow+="  hatter hat disable $hat --keep-running"$'\n' ;; esac
         fi
         if [[ "$cmux_up" == 1 ]]; then
             win=$(find_hat_window "$hat")
@@ -14696,59 +14874,92 @@ cmd_list() {
                 shown=$(window_titles "$win"); grouped=$(window_titles "$win" grouped)
             fi
         fi
-        dg=$(hat_default_group "$hat")
-        printf 'window "%s"  ->  %s  [%s]%s%s\n' "$hat" "$(hat_ssh "$hat")" "$(hat_dir "$hat")" \
-            "${dg:+  (default group: $dg)}" "$why"
-        while IFS= read -r group; do
-            [[ -z "$group" ]] && continue
-            if group_managed "$group"; then
-                printf '  group %s  (hatter'"'"'s own: workspaces in no group)\n' "$(group_display "$group")"
-            else
-                printf '  group %s\n' "$group"
+        dir=$(hat_dir "$hat")
+        [[ "$dir" != '$HOME' ]] || dir=""
+        # A default group is worth saying only where there is a choice.
+        dg=$(cfg --arg l "$hat" 'if [.groups[] | select(.hat == $l)] | length > 1
+                                 then .hats[$l].default_group // empty else empty end')
+        [[ "$i" -eq 0 ]] || echo
+        list_hat_line "$hat" "$hw" "$(hat_ssh "$hat")${dir:+  $dir}${dg:+  (default group: $dg)}"
+        [[ "$reached" == 1 ]] || printf '    %slive state unknown: %s\n' \
+            "$(glyph_mark "$C_RD" "$G_DOWN")" "${why:-server not reached}"
+
+        last=""
+        while IFS="$US" read -r group sess tabs pins; do
+            [[ -n "$group" ]] || continue
+            if [[ "$group" != "$last" ]]; then
+                [[ -z "$last" ]] || row_end
+                row_start "$group" "$gw"; last="$group"
             fi
-            while IFS=$'\x1f' read -r sess desc; do
-                [[ -z "$sess" ]] && continue
-                mark=""
-                if [[ "$reached" == 1 ]]; then
-                    mark=$(session_place "$sess" "$live" "$shown" "$grouped")
-                    if [[ "$mark" == running ]]; then mark=""; else mark="  - $mark"; fi
-                fi
-                printf '    %s  (%s)%s\n' "$sess" "$desc" "$mark"
-            done < <(cfg --arg g "$group" '.groups[$g].sessions | to_entries[]
-                | ([.value.windows[]? | select(.pinned) | .name] | join(", ")) as $p
-                | [.key, "\(.value.windows | length) tabs\(if $p == "" then "" else "; pinned: \($p)" end)"]
+            [[ -n "$sess" ]] || { row_item "(empty)"; continue; }
+            # Plain mode has no mark for running or unknown. Help says that a
+            # workspace with nothing after it is running.
+            mark="" note=""
+            if [[ "$reached" == 1 ]]; then
+                note=$(session_place "$sess" "$live" "$shown" "$grouped")
+                case "$note" in
+                    running)       mark=$(glyph_mark "$C_GR" "$G_UP"; printf x); note="" ;;
+                    "not running") mark=$(glyph_mark "$C_RD" "$G_DOWN"; printf x) ;;
+                    *)             mark="${C_YL}!${C_R} x" ;;
+                esac
+            else
+                mark=$(glyph_mark "" "${G_UNPROBED%% *}"; printf x)
+            fi
+            # The x is there so that an empty mark and a mark with its space both
+            # come out of $( ) as they went in.
+            row_item "${mark%x}$sess ($tabs${pins:+; pinned: $pins})${note:+ $note}"
+        done < <(cfg --arg l "$hat" '[.groups | to_entries[] | select(.value.hat == $l)]
+                | sort_by(if .value.managed then 0 else 1 end) | .[]
+                | (.value.name // .key) as $g
+                | (.value.sessions // {} | to_entries) as $s
+                | if ($s | length) == 0 then [$g, "", "", ""] else $s[]
+                  | [$g, .key, (.value.windows | length),
+                     ([.value.windows[]? | select(.pinned) | .name] | join(", "))] end
                 | map(. // "" | tostring) | join("\u001f")')
-        done < <(groups_of_hat "$hat")
+        [[ -z "$last" ]] || row_end
         if [[ "$reached" == 1 ]]; then
             un=$(hat_unrecorded "$hat" "$live")
             if [[ -n "$un" ]]; then
-                echo "  running, in no group (not recorded)"
-                sed 's/^/    /' <<<"$un"
+                row_start "(no group)" "$gw"
+                while IFS= read -r sess; do
+                    row_item "${C_YL}!${C_R} $sess running, in no group"
+                done <<<"$un"
+                row_end
             fi
         fi
-        echo
     done
     rm -rf "$tmp"
-    # Nothing remembers a failure, so say how to stop paying for it.
-    [[ -z "$slow" ]] || printf 'Every command that asks all hats waits for one that does not answer. To leave it out until hatter hat enable:\n%s\n' "$slow"
-
-    local orphans
-    orphans=$(cfg '.groups | to_entries[] | select((.value.hat // "") == "") | .key')
-    [[ -n "$orphans" ]] && { echo "groups with no hat:"; sed 's/^/  /' <<<"$orphans"; echo; }
+    [[ "$n" -gt 0 ]] || echo "No hats in use. Add one with: hatter hat add <hat> --ssh user@host"
 
     local off
-    off=$(cfg '.hats as $h | [.groups[] | select($h[.hat // ""].disabled)] as $g
-        | $h | to_entries[] | select(.value.disabled) | .key as $l
-        | "\($l)  (\([$g[] | select(.hat == $l)] | length) groups, \([$g[] | select(.hat == $l) | .sessions | keys_unsorted[]?] | length) workspaces kept; hatter hat enable \($l))"')
-    [[ -n "$off" ]] && { echo "disabled hats:"; sed 's/^/  /' <<<"$off"; echo; }
+    off=$(cfg '[.hats | to_entries[] | select(.value.disabled) | .key] | join(", ")')
+    [[ -z "$off" ]] || printf '\n%sDisabled:%s %s\n' "$C_B" "$C_R" "$off"
 
-    echo "live cmux windows:"
-    local w
-    for w in $(window_ids); do
-        printf '  %s\n' "$w"
-        groups_in_window "$w" | sed 's/^/    /'
-    done
-    cmux_snapshot_drop
+    # Nothing remembers a failure, so say how to stop paying for it.
+    [[ -z "$slow" ]] || printf 'Every command that asks all hats waits for one that does not answer. To leave it out until hatter hat enable:\n%s' "$slow"
+
+    local orphans
+    orphans=$(cfg '[.groups | to_entries[] | select((.value.hat // "") == "") | .key] | join(", ")')
+    [[ -z "$orphans" ]] || echo "Groups with no hat: $orphans"
+
+    if [[ "$windows" == 1 ]]; then
+        local w g
+        printf '\n%sLive cmux windows%s\n' "$C_B" "$C_R"
+        for w in $(window_ids); do
+            g=$(groups_in_window "$w" | awk '{ printf "%s%s", (NR > 1 ? ", " : ""), $0 }')
+            printf '%s%s%s\n' "$w" "$US" "${g:-(no groups)}"
+        done | table
+    fi
+    [[ "$cmux_up" == 0 ]] || cmux_snapshot_drop
+    return 0
+}
+
+# list_hat_line <hat> <name width> <rest>: a hat's own line, its glyph in its
+# colour and its name in bold.
+list_hat_line() {
+    local icon
+    icon=$(hat_icon "$1")
+    printf '%s%s%s%s%*s  %s\n' "$icon${icon:+ }" "$C_B" "$1" "$C_R" "$(($2 - ${#1}))" '' "$3"
 }
 
 # ---------------------------------------------------------------- autosave
@@ -20879,11 +21090,21 @@ cmd_rack() {
     edit_cleanup
 }
 
+# help_text: the help on stdin, its headings in bold at a terminal.
+help_text() {
+    if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+        local b=$'\033[1m' r=$'\033[0m'
+        sed -E "s/^( ?[A-Zh][A-Za-z, ]*:)\$/$b\1$r/"
+    else
+        cat
+    fi
+}
+
 usage_main() {
     # First, not last: `hatter --help | grep -q ...` closes the pipe at its
     # match, and anything written after the text would die of SIGPIPE (#440).
     printf 'hatter %s\n' "$HATTER_VERSION"
-    cat <<'USAGE'
+    help_text <<'USAGE'
 hatter - cmux windows, groups and workspaces backed by remote tmux
 
   hat        a login (user@host): one ssh connection, one tmux server, one window
@@ -20893,8 +21114,23 @@ hatter - cmux windows, groups and workspaces backed by remote tmux
   credential a Claude login, held on this Mac by cswap and pushed to a hat
 
 Commands:
+ Workspaces and tabs:
   new <session>          Create or reattach a workspace  ("new" is optional)
   tab <session> [name]   Add a tab to a workspace
+  attach [hat|session]   Open a workspace in this terminal, over plain ssh
+  rename <old> <new>     Rename a session on its server, in cmux and in config
+  rm <session>           End a workspace and forget it (--keep-running: forget only)
+  repair <session>       Bring back a workspace cmux shows blank, in its place
+  resize <hat|session>   Size tabs to the cmux window now
+ Finding your way:
+  list                   Show the whole hat / group / workspace tree
+  ps [<hat>|--all]       Every tab on a hat: agent status, model, context, idle, age
+  find <terms>...        Find the Claude session working on something, and go to it
+  next [--list]          Go to the Claude session to attend to next (--list: the queue)
+  back                   Go back to where you were before the last next
+  rack                   The hat rack: browse and edit every level
+  state --json           Every hat, group, workspace and tab with its status, as JSON
+ Snooze and hibernate:
   snooze <session> <tab> <when>  Hide a tab until a time, then put it back
   unsnooze <session> <tab>       Bring a snoozed tab back now
   snoozed [hat]          List snoozed tabs and when they wake
@@ -20902,30 +21138,21 @@ Commands:
   hibernated [hat]       List hibernated Claude sessions
   wake <session> <tab>           Bring a hibernated session back
   tz [zone]              Your timezone, for times like "tomorrow 9am"
-  attach [hat|session]   Open a workspace in this terminal, over plain ssh
-  find <terms>...        Find the Claude session working on something, and go to it
-  ps [<hat>|--all]       Every tab on a hat: agent status, model, context, idle, age
-  state --json           Every hat, group, workspace and tab with its status, as JSON
-  next [--list]          Go to the Claude session to attend to next (--list: the queue)
-  back                   Go back to where you were before the last next
-  history [--json]       What the watcher and autosave did, and cmux events, newest first
-  panel [list|reattach|dismiss]  Events waiting in the desktop app, and their choices
-  login [hat]            Log in to Cloudflare Access for hats whose ssh goes through it
-  key add <key> <hat>... Authorise another machine's ssh key on hats
-  rename <old> <new>     Rename a session on its server, in cmux and in config
-  rm <session>           End a workspace and forget it (--keep-running: forget only)
-  repair <session>       Bring back a workspace cmux shows blank, in its place
-  resize <hat|session>   Size tabs to the cmux window now
+ Hats, groups and logins:
   hat <subcommand>       Manage hats (shell servers)
   group <subcommand>     Manage groups (projects)
-  rack                   The hat rack: browse and edit every level
+  provision <hat>        Set up tmux persistence and boot recovery on a server
   creds <subcommand>     Push a Claude login from this Mac to a hat
-  autosave <subcommand>  Rolling config snapshots, and the timer that takes them
-  list                   Show the whole hat / group / workspace tree
+  login [hat]            Log in to Cloudflare Access for hats whose ssh goes through it
+  key add <key> <hat>... Authorise another machine's ssh key on hats
+ Layout and backups:
   sync                   Record the live layout into the config
   restore [hat|group]    Rebuild the layout from the config
-  provision <hat>        Set up tmux persistence and boot recovery on a server
   backup [message]       sync, then commit and push the config to git
+  autosave <subcommand>  Rolling config snapshots, and the timer that takes them
+  history [--json]       What the watcher and autosave did, and cmux events, newest first
+  panel [list|reattach|dismiss]  Events waiting in the desktop app, and their choices
+ hatter itself:
   shortcuts              Write Termux home-screen widget shortcuts (Android)
   update [--check]       Pull main and install it over this hatter
   app install            Install the desktop app in /Applications (macOS)
@@ -21762,6 +21989,9 @@ place, and a blocked one goes ahead of the others. The step (calm,
 heads-up, soon, now) comes from that slack. When not every deadline can be
 met, it names the sessions to give up so the rest can be reached.
 
+In a terminal too narrow for a line, the reason is left out and the start of
+the session's place is cut. A wider one, a pipe or --json has them.
+
 The queue is kept current in the background: the autosave timer reads the
 hats every minute (off with "prefs": {"next_queue": "off"}), and --list
 starts a read when its copy is getting old. It never waits on a server, so
@@ -22220,23 +22450,30 @@ works.
 USAGE
     ;;
     list) cat <<'USAGE'
-hatter list
+hatter list [--windows]
 
-Show the whole tree from the config - every hat, its groups, and each group's
-workspaces with tab counts - followed by the cmux windows that are actually
-open. Takes no options.
+Show the whole tree from the config: a line for each hat, then a line for each
+of its groups, with the group's workspaces side by side and each one's tab
+count in brackets. A hat's directory is shown when it is not $HOME, and its
+default group when it has more than one group. Disabled hats are named on one
+row at the end (hatter hat enable <hat> brings one back).
 
-Each server is asked which sessions are running, so nothing can hide:
+  --windows  also list the cmux windows that are open, by id, and their groups
 
-  not running                recorded, but its tmux session is gone
-  running, not in cmux       recorded and running, but no workspace shows it
-  running, in no cmux group  recorded and running, shown loose in cmux
-  running, in no group       running on the server, but no group records it
+Each server is asked which sessions are running, so nothing can hide. A
+workspace with nothing after its tab count is running (●), unless its hat's
+state is unknown (?). Any other says what it is:
+
+  ✕ not running                recorded, but its tmux session is gone
+  ! running, not in cmux       recorded and running, but no workspace shows it
+  ! running, in no cmux group  recorded and running, shown loose in cmux
+  ! running, in no group       running on the server, but no group records it
 
 A hat whose server cannot be reached, or does not answer in time (the time is
 in `hatter --help`), says so, and its sessions go unmarked. One that stays
 down slows every command that asks all hats: `hatter hat disable <hat>
 --keep-running` leaves it out until you enable it again.
+Lines wrap to the terminal; in a pipe or a file each group stays on one line.
 For a per-hat summary, use `hatter hat status`.
 USAGE
     ;;

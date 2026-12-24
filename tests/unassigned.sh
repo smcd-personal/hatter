@@ -230,8 +230,8 @@ expect "group add refuses the name Unassigned" "$(yes_if refused "$rc")"
 expect "...and none of them changed the config" \
     "$(yes_if same_cfg "$d/before.json" "$d/home/.config/hatter/config.json")"
 hatter_in list || true
-expect "list shows it as Unassigned, first, as hatter's own" \
-    "$(yes_if bash -c 'grep "^  group" "$1" | head -1 | grep -q "^  group Unassigned  (hatter.s own"' _ "$d/out")"
+expect "list shows it as Unassigned, first" \
+    "$(yes_if bash -c 'grep "^    [^ ]" "$1" | head -1 | grep -q "^    Unassigned "' _ "$d/out")"
 setup forget "$(jq '.groups["Unassigned@dev"] = {"hat": "dev", "name": "Unassigned", "managed": true,
                       "sessions": {"dev-x": {"windows": []}}}' <<<"$ONE_HAT")" "$ONE_TREE"
 hatter_in rm dev-x --keep-running || true

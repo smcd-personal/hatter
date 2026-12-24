@@ -90,8 +90,7 @@ cat > "$HOME/.config/hatter/config.json" <<'JSON'
   "Zeta":{"hat":"dev","sessions":{"dev-z2":{"windows":[]},"dev-z1":{"windows":[]}}},
   "Alpha":{"hat":"dev","sessions":{"dev-a":{"windows":[]}}}}}
 JSON
-got=$(PATH="$nocmux" /bin/bash "$hatter" list | awk '$1 == "group" { printf "%s ", $2; next }
-                                                $1 ~ /^dev-/   { printf "%s ", $1 }')
+got=$(PATH="$nocmux" /bin/bash "$hatter" list | awk '/^    / { for (i = 1; i <= NF; i++) if ($i ~ /^(Zeta|Alpha|dev-.*)$/) printf "%s ", $i }')
 check "list shows groups and workspaces in the saved order" "Zeta dev-z2 dev-z1 Alpha dev-a " "$got"
 
 # `hatter tab <hat>` refuses, listing the hat's workspaces - through the
