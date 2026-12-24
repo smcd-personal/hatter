@@ -56,6 +56,8 @@ case "$cmd" in
             jq '.bumped = true' "$c" > "$c.new" && mv "$c.new" "$c"
         fi
         while IFS= read -r s; do [[ -n "$s" ]] && printf 'S\t%s\t%s\n' "$s" "$id"; done < "$srv"
+        # $STUB_DIR/hang: the server stops answering part way through.
+        [[ ! -e "$STUB_DIR/hang" ]] || exec sleep 20
         while IFS= read -r s; do [[ -n "$s" ]] && printf 'W\t%s\t@1\tw-%s\t/srv\t\n' "$s" "$s"; done < "$srv" ;;
     *) echo "stub ssh: unexpected: $cmd" >&2; exit 1 ;;
 esac
@@ -267,6 +269,15 @@ add_empty_groups
 touch "$d/down"
 hatter_in sync || true
 expect "sync: with the server unreachable, an empty group is kept" "$(yes_if group_in E)"
+# One that hangs part way through its answer (#445) is not reached either: the
+# sessions it did name are not taken for all that run.
+setup cut-short
+printf 'dev-a\ndev-b\ndev-l\n%s\n' "$Q" > "$d/server"
+cp "$d/home/.config/hatter/config.json" "$d/before.json"
+touch "$d/hang"
+HATTER_SERVER_TIMEOUT=2 hatter_in sync || true
+expect "sync: a server that hangs part way through changes nothing, and is said to be unreachable" \
+    "$(yes_if all_of unchanged -- says "unreachable (no answer in 2s), leaving its config untouched")"
 
 # --- sync: a server only part way back drops nothing ---------------------------
 # Only dev-a runs: five of the seven recorded sessions would go at once.

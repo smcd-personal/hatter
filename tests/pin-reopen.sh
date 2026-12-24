@@ -141,8 +141,8 @@ echo "ok: tab pin and unpin clear the mark"
 
 # --- restore --missing: a pin closed twice is not a gap -----------------------
 gaps() {
-    run "ssh_probe() { :; }; remote_sessions() { echo dev-atlas; }
-         remote_sh() { printf 'dev-atlas\tzsh\n'; }; find_hat_window() { :; }
+    run "remote_tmux_state() { printf 'S\tdev-atlas\t9.1\nW\tdev-atlas\t@1\tzsh\t/srv\t\t\t\n'; }
+         find_hat_window() { :; }
          hat_missing dev"
 }
 setup   # notes: pinned, reopened, and not open

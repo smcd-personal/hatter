@@ -317,7 +317,7 @@ expect "armed, stale snapshot: ends by itself" "$(is "$(( took < 18 ))" "1")"
 fresh warm; reset
 jq -c '.fetched -= 70' "$q/snapshot.json" > "$work/s" && mv "$work/s" "$q/snapshot.json"
 touch -t "$(date -r "$(( $(date +%s) - 70 ))" +%Y%m%d%H%M.%S 2>/dev/null || date -d '-70 seconds' +%Y%m%d%H%M.%S)" "$q/snapshot.json"
-printf '#!/bin/sh\necho x >> "%s/ssh-ran"\nsleep 9\nexit 255\n' "$work" > "$stub/ssh"; chmod +x "$stub/ssh"
+printf '#!/bin/sh\n[ "$1" = -G ] && exit 0\necho x >> "%s/ssh-ran"\nsleep 9\nexit 255\n' "$work" > "$stub/ssh"; chmod +x "$stub/ssh"
 before=$(date +%s); armed 'go\n' >/dev/null; took=$(( $(date +%s) - before ))
 expect "armed, a background read under way: the move does not wait for it" "$(is "$(( took < 7 ))" "1")"
 expect "armed, a background read under way: still by calls made ahead" \
