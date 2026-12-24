@@ -19,7 +19,8 @@ cat > "$work/cfg/hatter/config.json" <<'J'
 {"version":3,
  "hats":{"alpha":{"ssh":"u@alpha.example.com","remote_dir":"/srv/app","default_group":"Atlas"},
          "beta":{"ssh":"u@beta.example.com","remote_dir":"$HOME","default_group":"Solo"},
-         "gone":{"ssh":"u@gone.example.com","remote_dir":"$HOME","disabled":true}},
+         "gone":{"ssh":"u@gone.example.com","remote_dir":"$HOME","disabled":true},
+         "off":{"ssh":"u@off.example.com","remote_dir":"$HOME","disabled":true}},
  "groups":{"Atlas":{"hat":"alpha","sessions":{
              "one":{"windows":[{"name":"x"},{"name":"logs","pinned":true}]},
              "two words":{"windows":[{"name":"x"}]},"stopped":{"windows":[{"name":"x"}]},
@@ -74,10 +75,10 @@ $1"; }
 hasnt() { ! grep -qF -- "$2" <<<"$1" || fail "$3: '$2' in
 $1"; }
 
-# --- list, in a pipe: a line a hat, a line a group ------------------------------
+# --- list, in a pipe: a line a hat, a line a group, a blank between hats ------------------------------
 piped hat list >/dev/null   # the first run may seed or migrate
 out=$(piped list)
-[[ $(wc -l <<<"$out") -eq 8 ]] || fail "list piped: want 8 lines, got
+[[ $(wc -l <<<"$out") -eq 10 ]] || fail "list piped: want 10 lines, got
 $out"
 hasnt "$out" $'\033' "list piped"
 has "$out" "● one (2; pinned: logs)   ● two words (1)   ✕ stopped (1) not running   ● four (1)   ● five (1)" "list piped"
@@ -87,7 +88,10 @@ has "$out" "! stray running, in no group" "list piped"
 has "$out" "live state unknown: server not reached: connection refused" "list: a hat that is down"
 has "$out" "? lone (1)" "list: a workspace of a hat that is down"
 hasnt "$out" "default group: Solo" "list: a hat with one group"
-has "$out" "disabled, with 1 group and 1 workspace kept" "list: a disabled hat"
+[[ "$(tail -n 2 <<<"$out")" == $'\nDisabled: gone, off' ]] || fail "list: disabled hats in one row at the end, got
+$out"
+grep -B1 'beta  *u@' <<<"$out" | head -1 | grep -qx '' || fail "list: no blank line between hats"
+[[ "$(head -n 1 <<<"$out")" == *alpha* ]] || fail "list: something before the first hat"
 hasnt "$out" "cmux windows" "list"
 has "$(piped list --windows)" "Live cmux windows" "list --windows"
 if piped list --nope >/dev/null; then fail "list --nope was taken"; fi

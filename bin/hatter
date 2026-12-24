@@ -18,7 +18,7 @@ set -euo pipefail
 
 # Every pull request that changes hatter raises this. Which part to raise:
 # CONTRIBUTING.md, "The version".
-HATTER_VERSION=0.65.0
+HATTER_VERSION=0.66.0
 
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/hatter"
 CONFIG="$CONFIG_DIR/config.json"
@@ -14853,7 +14853,7 @@ cmd_list() {
     # Hat names share a column, and so do group names, up to a width that
     # leaves the workspaces most of the line.
     local hw gw
-    hw=$(cfg '[.hats | keys[] | length] | max // 0')
+    hw=$(cfg '[.hats | to_entries[] | select(.value.disabled | not) | .key | length] | max // 0')
     gw=$(cfg '.hats as $h | [.groups | to_entries[] | select($h[.value.hat // ""] // {} | .disabled | not)
               | .value.name // .key | length] | [max // 0, 24] | min')
 
@@ -14879,6 +14879,7 @@ cmd_list() {
         # A default group is worth saying only where there is a choice.
         dg=$(cfg --arg l "$hat" 'if [.groups[] | select(.hat == $l)] | length > 1
                                  then .hats[$l].default_group // empty else empty end')
+        [[ "$i" -eq 0 ]] || echo
         list_hat_line "$hat" "$hw" "$(hat_ssh "$hat")${dir:+  $dir}${dg:+  (default group: $dg)}"
         [[ "$reached" == 1 ]] || printf '    %slive state unknown: %s\n' \
             "$(glyph_mark "$C_RD" "$G_DOWN")" "${why:-server not reached}"
@@ -14930,15 +14931,10 @@ cmd_list() {
     rm -rf "$tmp"
     [[ "$n" -gt 0 ]] || echo "No hats in use. Add one with: hatter hat add <hat> --ssh user@host"
 
-    local ng nw
-    while IFS="$US" read -r hat ng nw; do
-        [[ -n "$hat" ]] || continue
-        list_hat_line "$hat" "$hw" "disabled, with $ng and $nw kept  (hatter hat enable $hat)"
-    done < <(cfg 'def n($w): "\(.) \($w)\(if . == 1 then "" else "s" end)";
-        . as $c | .hats | to_entries[] | select(.value.disabled) | .key as $l
-        | [$c.groups[] | select(.hat == $l)] as $g
-        | [$l, ($g | length | n("group")), ([$g[] | .sessions // {} | keys_unsorted[]] | length | n("workspace"))]
-        | join("\u001f")')
+    local off
+    off=$(cfg '[.hats | to_entries[] | select(.value.disabled) | .key] | join(", ")')
+    [[ -z "$off" ]] || printf '\n%sDisabled:%s %s\n' "$C_B" "$C_R" "$off"
+
     # Nothing remembers a failure, so say how to stop paying for it.
     [[ -z "$slow" ]] || printf 'Every command that asks all hats waits for one that does not answer. To leave it out until hatter hat enable:\n%s' "$slow"
 
@@ -22459,7 +22455,8 @@ hatter list [--windows]
 Show the whole tree from the config: a line for each hat, then a line for each
 of its groups, with the group's workspaces side by side and each one's tab
 count in brackets. A hat's directory is shown when it is not $HOME, and its
-default group when it has more than one group. Disabled hats come last.
+default group when it has more than one group. Disabled hats are named on one
+row at the end (hatter hat enable <hat> brings one back).
 
   --windows  also list the cmux windows that are open, by id, and their groups
 
