@@ -18,7 +18,7 @@ set -euo pipefail
 
 # Every pull request that changes hatter raises this. Which part to raise:
 # CONTRIBUTING.md, "The version".
-HATTER_VERSION=0.64.1
+HATTER_VERSION=0.65.0
 
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/hatter"
 CONFIG="$CONFIG_DIR/config.json"
@@ -11928,10 +11928,11 @@ update_self() {
 }
 
 cmd_update() {
-    local check=0
+    local check=0 app=1
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --check) check=1; shift ;;
+            --no-app) app=0; shift ;;
             *) die "unknown argument: $1  (try: hatter help update)" ;;
         esac
     done
@@ -12004,21 +12005,137 @@ cmd_update() {
     fi
     if (( differs == 0 )); then
         info "hatter is already current: $short_new"
+    else
+        install -m 755 "$src/bin/hatter" "$self" || die "could not install over $self"
+
+        # The man page, if one was installed next to this hatter.
+        local man
+        man="$(dirname "$self")/../share/man/man1/hatter.1"
+        if [[ -f "$man" ]] && command -v python3 >/dev/null 2>&1; then
+            "$src/tools/manpage.py" -o "$man" >/dev/null 2>&1 || warn "could not rewrite the man page at $man"
+        fi
+
+        if [[ "$old" == "$new" ]]; then
+            info "Installed $short_new over $self (it differed from main)"
+        else
+            info "Updated hatter: $short_old -> $short_new ($behind commit(s))"
+        fi
+    fi
+
+    # The desktop app (#442), even when bin/hatter was already current: the
+    # app is built and published on its own. The copy just installed does it,
+    # so the newest install logic runs. A failed app install is a warning; the
+    # update itself worked.
+    if (( app )) && app_supported; then
+        bash "$self" app install || warn "hatter.app was not updated (try: hatter app install)"
+    fi
+    return 0
+}
+
+# ------------------------------------------------------------------------ app
+# hatter app install [--force]: download the desktop app (docs/gui.md) that CI
+# builds from main and publishes to the rolling gui-latest release, and put it
+# in /Applications (#442). The commit it was built from is recorded outside the
+# bundle, since changing the bundle would break its signature, and a matching
+# commit skips the download. curl sets no quarantine flag, so Gatekeeper lets
+# the ad-hoc signed app open.
+HATTER_APP_URL_DEFAULT="$HATTER_REPO_URL_DEFAULT/releases/download/gui-latest"
+HATTER_APP_ZIP=hatter-macos.zip
+HATTER_APP_COMMIT=hatter-macos.commit
+
+# app_supported: the app is macOS-only. HATTER_APP_DIR names an install
+# directory, and setting it also lets the tests run on Linux.
+app_supported() {
+    [[ -n "${HATTER_APP_DIR:-}" || "$(uname -s 2>/dev/null)" == Darwin ]]
+}
+
+# app_dir: /Applications, or ~/Applications when that is not writable.
+app_dir() {
+    if [[ -n "${HATTER_APP_DIR:-}" ]]; then echo "$HATTER_APP_DIR"
+    elif [[ -w /Applications ]]; then echo /Applications
+    else echo "$HOME/Applications"; fi
+}
+
+app_marker() { echo "${XDG_STATE_HOME:-$HOME/.local/state}/hatter/app-commit"; }
+
+cmd_app() {
+    local sub="${1:-}"
+    [[ $# -eq 0 ]] || shift
+    case "$sub" in
+        install) app_install "$@" ;;
+        ""|-h|--help) usage_cmd app ;;
+        *) die "unknown app command: $sub  (try: hatter help app)" ;;
+    esac
+}
+
+app_install() {
+    local force=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --force) force=1; shift ;;
+            -h|--help) usage_cmd app; return 0 ;;
+            *) die "unknown argument: $1  (try: hatter help app)" ;;
+        esac
+    done
+    app_supported || die "the desktop app is macOS-only"
+    need curl
+
+    local url dir marker want have=""
+    url="${HATTER_APP_URL:-$HATTER_APP_URL_DEFAULT}"
+    dir=$(app_dir)
+    marker=$(app_marker)
+    # A run stopped between moving the old app aside and moving the new one
+    # in leaves .hatter.app.old as the only copy: put it back first.
+    if [[ ! -e "$dir/hatter.app" && -e "$dir/.hatter.app.old" ]]; then
+        mv "$dir/.hatter.app.old" "$dir/hatter.app" || die "cannot restore $dir/hatter.app"
+    fi
+    want=$(curl -fsSL --max-time 60 "$url/$HATTER_APP_COMMIT" 2>/dev/null | head -n 1) \
+        || die "could not fetch $url/$HATTER_APP_COMMIT"
+    [[ "$want" =~ ^[0-9a-f]{7,40}$ ]] || die "$url/$HATTER_APP_COMMIT does not name a commit"
+    [[ -f "$marker" ]] && have=$(head -n 1 "$marker")
+    if (( ! force )) && [[ "$have" == "$want" && -d "$dir/hatter.app" ]]; then
+        info "hatter.app is current: ${want:0:7} ($dir/hatter.app)"
         return 0
     fi
-    install -m 755 "$src/bin/hatter" "$self" || die "could not install over $self"
 
-    # The man page, if one was installed next to this hatter.
-    local man
-    man="$(dirname "$self")/../share/man/man1/hatter.1"
-    if [[ -f "$man" ]] && command -v python3 >/dev/null 2>&1; then
-        "$src/tools/manpage.py" -o "$man" >/dev/null 2>&1 || warn "could not rewrite the man page at $man"
+    mkdir -p "$dir" || die "cannot make $dir"
+    # Staged next to the target, so the final move is a rename on one disk.
+    # Every path removed below starts from $dir and a fixed name.
+    local stage="$dir/.hatter.app.stage" zip="$dir/.hatter.app.zip"
+    rm -rf "$dir/.hatter.app.stage" "$dir/.hatter.app.zip" "$dir/.hatter.app.old"
+    if ! curl -fsSL --max-time 600 -o "$zip" "$url/$HATTER_APP_ZIP"; then
+        rm -f "$dir/.hatter.app.zip"
+        die "could not download $url/$HATTER_APP_ZIP"
+    fi
+    mkdir -p "$stage"
+    local ok=0
+    if command -v ditto >/dev/null 2>&1; then
+        ditto -x -k "$zip" "$stage" 2>/dev/null && ok=1
+    elif command -v unzip >/dev/null 2>&1; then
+        unzip -q "$zip" -d "$stage" 2>/dev/null && ok=1
+    fi
+    rm -f "$dir/.hatter.app.zip"
+    if (( ! ok )) || [[ ! -d "$stage/hatter.app/Contents/MacOS" ]]; then
+        rm -rf "$dir/.hatter.app.stage"
+        die "$url/$HATTER_APP_ZIP is not a hatter.app zip; $dir/hatter.app is unchanged"
     fi
 
-    if [[ "$old" == "$new" ]]; then
-        info "Installed $short_new over $self (it differed from main)"
-    else
-        info "Updated hatter: $short_old -> $short_new ($behind commit(s))"
+    if [[ -e "$dir/hatter.app" ]]; then
+        mv "$dir/hatter.app" "$dir/.hatter.app.old" || {
+            rm -rf "$dir/.hatter.app.stage"; die "cannot move the old $dir/hatter.app aside"; }
+    fi
+    if ! mv "$stage/hatter.app" "$dir/hatter.app"; then
+        [[ -e "$dir/.hatter.app.old" ]] && mv "$dir/.hatter.app.old" "$dir/hatter.app"
+        rm -rf "$dir/.hatter.app.stage"
+        die "cannot install $dir/hatter.app"
+    fi
+    rm -rf "$dir/.hatter.app.stage" "$dir/.hatter.app.old"
+    mkdir -p "$(dirname "$marker")" && echo "$want" > "$marker"
+
+    if [[ -z "$have" || "$have" == "$want" ]]; then info "Installed hatter.app ${want:0:7} in $dir"
+    else info "Updated hatter.app: ${have:0:7} -> ${want:0:7} ($dir)"; fi
+    if pgrep -f "$dir/hatter.app/Contents/MacOS/" >/dev/null 2>&1; then
+        info "hatter.app is running: quit it and open it again to use the new one"
     fi
     return 0
 }
@@ -20811,6 +20928,7 @@ Commands:
   backup [message]       sync, then commit and push the config to git
   shortcuts              Write Termux home-screen widget shortcuts (Android)
   update [--check]       Pull main and install it over this hatter
+  app install            Install the desktop app in /Applications (macOS)
   version                Print hatter's version (also --version, -V)
 
 Run `hatter` with no arguments to open the rack, or without cmux, to attach.
@@ -21819,11 +21937,12 @@ new feature and Y with a fix or a very small change.
 USAGE
     ;;
     update) cat <<'USAGE'
-hatter update [--check]
+hatter update [--check] [--no-app]
 
 Bring this hatter up to date with main. It pulls main into a source checkout,
 then installs the checkout's bin/hatter over the hatter you ran, and says the
-old and new commit, or that it is already current.
+old and new commit, or that it is already current. On macOS it then runs
+`hatter app install`, so the desktop app comes up to date too.
 
 The checkout is $HATTER_SRC if set, otherwise
 ~/.local/share/hatter/src (under $XDG_DATA_HOME), cloned from the public repo
@@ -21837,8 +21956,28 @@ rather than rewriting the old one, so hatters already running keep working.
 A man page installed next to it (../share/man/man1/hatter.1) is rewritten.
 
   --check     Say whether an update is available, and change nothing
+  --no-app    Leave the desktop app alone
 
 Needs git. No cmux, and it does not touch the config.
+USAGE
+    ;;
+    app) cat <<'USAGE'
+hatter app install [--force]
+
+Install the desktop app (hatter.app) on macOS. CI builds it from main and
+publishes it to the repo's gui-latest release; this downloads it and puts it
+in /Applications, or ~/Applications when /Applications is not writable. The
+commit it was built from is kept in ~/.local/state/hatter/app-commit (under
+$XDG_STATE_HOME), and when that already matches, nothing is downloaded.
+`hatter update` runs this on its own.
+
+A download that fails, or is not a hatter.app, leaves the installed app as it
+was. If the app is running, quit it and open it again to use the new one.
+
+  --force     Download and install even when the commit matches
+
+$HATTER_APP_DIR sets the directory, and $HATTER_APP_URL where the release
+lives. Needs curl. No cmux, and it does not touch the config.
 USAGE
     ;;
     shortcuts) cat <<'USAGE'
@@ -22489,6 +22628,9 @@ if [[ "$cmd" == update ]]; then
     for a in "$@"; do case "$a" in -h|--help) usage_cmd update; exit 0 ;; esac; done
     cmd_update "$@"; exit $?
 fi
+
+# Same: the desktop app installs with no config and no cmux (#442).
+if [[ "$cmd" == app ]]; then cmd_app "$@"; exit $?; fi
 
 need jq
 seed_config

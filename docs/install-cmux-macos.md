@@ -66,6 +66,12 @@ install -m 755 ~/src/hatter/bin/hatter ~/.local/bin/hatter
 
 The second line is optional: it is what makes `man hatter` work.
 
+To add the desktop app to /Applications (see [gui.md](gui.md)):
+
+```sh
+~/.local/bin/hatter app install
+```
+
 Make sure `~/.local/bin` is on your PATH:
 
 ```sh
@@ -75,6 +81,7 @@ hatter --help
 ```
 
 To update later, run `hatter update` (`hatter update --check` only looks).
+It brings the desktop app up to date too, unless you pass `--no-app`.
 `hatter help update` says what it checks and where its checkout lives.
 
 ## 5a. First run: no config yet

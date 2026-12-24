@@ -173,6 +173,36 @@ out=$(HATTER_SRC="$work/nowhere" hatter update) && fail "bad HATTER_SRC: exited 
 grep -q "not a git checkout" <<<"$out" || fail "bad HATTER_SRC: $out"
 [[ ! -e "$work/nowhere" ]] || fail "bad HATTER_SRC: made the directory"
 
+# --- the desktop app step (#442): runs with or without a new hatter ---------
+# A release with one app in it; --no-app leaves the app directory alone, and
+# a plain update installs the app even though bin/hatter is already current.
+mkdir -p "$work/release"
+python3 - "$work/release/hatter-macos.zip" <<'PY2'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w") as z:
+    z.writestr("hatter.app/Contents/MacOS/hatter-gui", "app\n")
+PY2
+echo 1234567abcdef > "$work/release/hatter-macos.commit"
+app_update() {
+    # The clone is parked off main by now; the worktree holds main.
+    HATTER_SRC="$work/wt" HATTER_APP_DIR="$work/apps" HATTER_APP_URL="file://$work/release" \
+        hatter update "$@"
+}
+out=$(app_update --no-app) || fail "no-app: exited non-zero:
+$out"
+[[ ! -e "$work/apps" ]] || fail "no-app: touched the app directory"
+grep -q "hatter.app" <<<"$out" && fail "no-app: mentions the app: $out"
+out=$(app_update) || fail "app: exited non-zero:
+$out"
+grep -q "already current" <<<"$out" || fail "app: $out"
+grep -q "Installed hatter.app 1234567" <<<"$out" || fail "app: not installed: $out"
+[[ -f "$work/apps/hatter.app/Contents/MacOS/hatter-gui" ]] || fail "app: no app"
+# A failed app step warns, and the update still succeeds.
+rm "$work/release/hatter-macos.commit"
+out=$(app_update) || fail "app fails: exited non-zero:
+$out"
+grep -q "hatter.app was not updated" <<<"$out" || fail "app fails: no warning: $out"
+
 # --- the help is there and the command list names it ------------------------
 hatter help update | grep -q "hatter update \[--check\]" || fail "no help for update"
 hatter update --help | grep -q "\-\-check" || fail "update --help"
