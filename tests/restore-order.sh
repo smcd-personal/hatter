@@ -73,6 +73,7 @@ sed '/^# -* main$/,$d' "$hatter" > "$work/hatter-lib.sh"
 # The server side and the window are not what is under test.
 STUBS='
 ssh() { return 0; }
+server_ssh() { return 0; }
 ensure_remote_session() { :; }
 ensure_hat_window() { printf W1; }
 mirror_hat() { :; }

@@ -11,11 +11,12 @@ hatter state --json --hat dev    # one hat
 
 The command exits 0 whether or not each hat's server answers. A server that is
 down shows up as `reachable: false`. A server that takes the connection and
-then hangs is given 30 seconds, and then counts as down. To change that, set
-`HATTER_SERVER_TIMEOUT` to a whole number of seconds; anything else, 0
-included, means 30. The cap uses `perl`, which macOS and most Linux systems
-have. Without `perl` there is no cap. Every server is asked at once, so the
-whole run takes about as long as the slowest server.
+then hangs is given a set time, and then counts as down. `hatter --help` says
+how long, and how to change it with `HATTER_SERVER_TIMEOUT`; anything but a
+whole number, 0 included, leaves it as it was. The cap uses `perl`, which
+macOS and most Linux systems have. Without `perl` there is no cap. Every
+server is asked at once, so the whole run takes about as long as the slowest
+server.
 
 This page is the only description of the schema. `hatter ps --json` uses the
 same [agent fields](#agent).

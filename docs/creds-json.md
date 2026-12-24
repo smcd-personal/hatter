@@ -79,8 +79,8 @@ that, ask `creds status --json`.
 ```
 
 Every enabled hat is asked at once over ssh. A hat that takes the connection
-and then hangs is given `HATTER_SERVER_TIMEOUT` seconds (30 unless set, and
-never more than 60 here), so the whole run takes about as long as the slowest
+and then hangs is cut off after the time `hatter --help` gives (never more
+than 60 seconds here, whatever `HATTER_SERVER_TIMEOUT` says), so the whole run takes about as long as the slowest
 hat. Naming a disabled hat is an error.
 
 | Field | Type | Meaning |
