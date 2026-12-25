@@ -18,7 +18,7 @@ set -euo pipefail
 
 # Every pull request that changes hatter raises this. Which part to raise:
 # CONTRIBUTING.md, "The version".
-HATTER_VERSION=0.66.0
+HATTER_VERSION=0.66.1
 
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/hatter"
 CONFIG="$CONFIG_DIR/config.json"
@@ -9155,24 +9155,62 @@ PANES="${XDG_STATE_HOME:-$HOME/.local/state}/hatter/panes"
 
 clean() { tr '\t\n\r\037' '    '; }
 
-# The last value of a field on lines of one type, e.g. the title Claude gave
-# the conversation. Such lines are rewritten as it goes, so the last one wins.
-last_of() {
-    grep -F "\"type\":\"$2\"" "$1" 2>/dev/null | tail -n 1 \
-        | jq -j --arg k "$3" '.[$k] // empty' 2>/dev/null | clean
+size_of() { wc -c < "$1" 2>/dev/null | tr -d ' '; }
+
+# facts <transcript>: prints "<title>\037<last prompt>". Both are rewritten as
+# the conversation goes, so the last line of each type wins, and it is usually
+# near the end. A transcript can be hundreds of megabytes, and a server short
+# of memory has to fetch it from disk again (#450), so read the last 256 KB,
+# then 4 MB, and the whole file only when a line is still missing. The title
+# someone gave (custom-title) beats Claude's own (ai-title), so finding only
+# the latter is no reason to stop. All types are looked for in one read.
+facts() {
+    local size n out=""
+    size=$(size_of "$1")
+    for n in 262144 4194304 all; do
+        if [ "$n" != all ] && [ "$n" -ge "${size:-0}" ]; then n=all; fi
+        # The first line of a tail is cut short, so it is dropped.
+        out=$(if [ "$n" = all ]; then
+                  grep -F -e '"type":"custom-title"' -e '"type":"ai-title"' -e '"type":"last-prompt"' "$1"
+              else
+                  tail -c "$n" "$1" | tail -n +2 \
+                      | grep -F -e '"type":"custom-title"' -e '"type":"ai-title"' -e '"type":"last-prompt"'
+              fi 2>/dev/null | LC_ALL=C awk '
+                index($0, "\"type\":\"custom-title\"") { c = $0 }
+                index($0, "\"type\":\"ai-title\"")     { a = $0 }
+                index($0, "\"type\":\"last-prompt\"")  { p = $0 }
+                END { print c; print a; print p }' \
+            | jq -nrR '
+                def flat: tostring | gsub("[\t\n\r\u001f]"; " ");
+                [inputs | (try fromjson catch null) // null] as [$c, $a, $p]
+                | ($c.customTitle? // "") as $ct
+                | (if $p != null and $c != null and ($ct != "" or $a != null) then "done" else "more" end)
+                  + "\u001f" + ((if $ct != "" then $ct else $a.aiTitle? // "" end) | flat)
+                  + "\u001f" + ($p.lastPrompt? // "" | flat)' 2>/dev/null)
+        [ "$n" != all ] || break
+        case "$out" in done$'\037'*) break ;; esac
+    done
+    printf '%s' "${out#*$'\037'}"
 }
 
-# The last 10k characters of what was said, from the transcript's last 3 MB.
-# A cut line at the start of that is skipped by fromjson?.
+# The last 10k characters of what was said, from the transcript's last 3 MB,
+# or from its last 300 KB when they hold that much. A cut line at the start of
+# that is skipped by fromjson?.
 convo() {
-    tail -c 3000000 "$1" 2>/dev/null | jq -rR '
-        fromjson? | select(.type == "user" or .type == "assistant")
-        | select((.isMeta // false) | not) | select((.isSidechain // false) | not)
-        | .message.content
-        | if type == "string" then .
-          elif type == "array" then [.[]? | select(.type == "text") | .text] | join(" ")
-          else empty end
-        | select(length > 0)' 2>/dev/null | clean | tail -c 10000
+    local n text=""
+    for n in 300000 3000000; do
+        text=$(tail -c "$n" "$1" 2>/dev/null | jq -rR '
+            fromjson? | select(.type == "user" or .type == "assistant")
+            | select((.isMeta // false) | not) | select((.isSidechain // false) | not)
+            | .message.content
+            | if type == "string" then .
+              elif type == "array" then [.[]? | select(.type == "text") | .text] | join(" ")
+              else empty end
+            | select(length > 0)' 2>/dev/null | clean | tail -c 10000)
+        [ "$(printf '%s' "$text" | wc -c)" -lt 10000 ] || break
+        [ "$(size_of "$1")" -gt "$n" ] 2>/dev/null || break
+    done
+    printf '%s' "$text"
 }
 
 mtime_of() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0; }
@@ -9213,9 +9251,8 @@ score() {
 # One session: <state> <session> <window> <window_id> <sid> <cwd> <name> <file> [<snoozed>]
 emit() {
     local title prompt text r
-    title=$(last_of "$8" custom-title customTitle)
-    [ -n "$title" ] || title=$(last_of "$8" ai-title aiTitle)
-    prompt=$(last_of "$8" last-prompt lastPrompt)
+    r=$(facts "$8")
+    title=${r%%$'\037'*} prompt=${r#*$'\037'}
     text=$(convo "$8")
     r=$(score "$title $prompt $7" "$text" "$([ "$1" = closed ] && echo 1 || echo 0)")
     [ -n "$r" ] || return 0
@@ -9225,6 +9262,28 @@ emit() {
         "${title:-$prompt}" "${r#*	}" "${9:-}"
 }
 
+# Sessions are read a few at a time: one by one, each waits for the disk in
+# turn, and all at once would swamp a server that is already busy. run_jobs
+# <jobs> runs emit for each line, whose \037-separated fields are emit's
+# arguments. Each worker has a pipe of its own, so their lines never mix.
+WORKERS=4
+worker() {   # worker <jobs> <k>: every WORKERS-th job, from the k-th
+    local a b c d e f g h i
+    while IFS=$'\037' read -r a b c d e f g h i; do
+        [ -n "$a" ] && emit "$a" "$b" "$c" "$d" "$e" "$f" "$g" "$h" "$i" </dev/null
+    done <<EOF
+$(printf '%s\n' "$1" | awk -v n="$WORKERS" -v k="$2" 'NR % n == k')
+EOF
+}
+run_jobs() {
+    [ -n "$1" ] || return 0
+    cat <(worker "$1" 0) <(worker "$1" 1) <(worker "$1" 2) <(worker "$1" 3)
+}
+job() {      # job <emit's arguments>: add one to $jobs
+    local IFS=$'\037'
+    jobs="$jobs$*"$'\n'
+}
+
 transcript() {
     local t
     for t in "$proj"/*/"$1".jsonl; do [ -f "$t" ] && { printf '%s' "$t"; return 0; }; done
@@ -9232,7 +9291,7 @@ transcript() {
 }
 
 # Running sessions: registry entries whose tmux window is still there.
-live_ids=""
+live_ids="" jobs=""
 windows=$(tmux list-windows -a -F '#{session_name}	#{window_index}	#{window_id}	#{pid}.#{start_time}' 2>/dev/null) || windows=""
 if [ -n "$windows" ] && [ -d "$PANES" ]; then
     for p in "$PANES"/*.json; do
@@ -9269,9 +9328,10 @@ EOF
                 case "$z" in ''|*[!0-9]*) z="?" ;; esac
             fi
         fi
-        emit live "$s" "$w" "$wid" "$sid" "$cwd" "$name" "$t" "$z"
+        job live "$s" "$w" "$wid" "$sid" "$cwd" "$name" "$t" "$z"
     done
 fi
+run_jobs "$jobs"
 
 [ "$all" = 1 ] || exit 0
 
@@ -9284,6 +9344,7 @@ for term in "$@"; do
     list=$(printf '%s\n' "$list" | tr '\n' '\0' | xargs -0 grep -l -i -F -e "$term" -- 2>/dev/null)
 done
 [ -n "$list" ] || exit 0
+jobs=""
 while IFS= read -r t; do
     sid=$(basename "$t" .jsonl)
     case "$live_ids" in *" $sid "*) continue ;; esac
@@ -9296,10 +9357,11 @@ $(jq -j '[.session // "", (.window // "" | tostring), .name // "", .cwd // ""] |
 EOH
     fi
     [ -n "$cwd" ] || cwd=$(grep -m 1 -F '"cwd":' "$t" 2>/dev/null | jq -r '.cwd // empty' 2>/dev/null)
-    emit closed "$hs" "$hw" "" "$sid" "$cwd" "$hn" "$t"
+    job closed "$hs" "$hw" "" "$sid" "$cwd" "$hn" "$t" ""
 done <<EOF
 $list
 EOF
+run_jobs "$jobs"
 exit 0
 HATFIND
 
@@ -9594,11 +9656,28 @@ cmd_find() {
         # Asked first whether it is there, so that a server that is not does
         # not get the time a long search may take.
         { server_answers "${dests[$i]}" \
-              && printf '%s\n' "$FIND_SH" | server_ssh -i "$FIND_CAP" "${dests[$i]}" "$args"
+              && printf '%s\n' "$FIND_SH" | server_ssh -i "$FIND_CAP" "${dests[$i]}" "$args" \
+              || true
+          : > "$tmp/$i.done"
         } > "$tmp/$i" 2>"$tmp/$i.err" &
         pids+=($!)
     done
+    # Nothing is listed until every server has answered, so after 3 seconds
+    # say which are still being waited for (#450). The sleep holds none of our
+    # output open: it outlives this job when the search ends first.
+    local slow_pid
+    {
+        sleep 3 </dev/null >/dev/null 2>&1
+        local slow=""
+        for ((i = 0; i < ${#dests[@]}; i++)); do
+            [[ -e "$tmp/$i.done" ]] || slow+="${slow:+, }$(printf '%s' "${hats_of[$i]# }" | sed 's/ /, /g')"
+        done
+        [[ -z "$slow" ]] || printf '  still waiting for %s...\n' "$slow" >&2
+    } &
+    slow_pid=$!
     wait_all ${pids[@]+"${pids[@]}"}
+    kill "$slow_pid" 2>/dev/null || true
+    wait_all "$slow_pid"
 
     # Each match, prefixed with the hat it belongs to and its destination's index.
     local line score state mtime session window wid sid cwd name title snip snz owner h
@@ -22089,6 +22168,9 @@ single match is then listed and asked about like several.
 
 Running sessions are the ones in a hat's pane registry (see provision) whose
 tmux window is still open.
+
+The list appears once every server has answered. When that takes more than 3
+seconds, a line names the ones still being waited for; --hat leaves them out.
 
 A snoozed tab (see snooze) is listed under the workspace and tab it came from,
 marked "snoozed" with when it wakes, and with its title struck through when
