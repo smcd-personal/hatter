@@ -138,7 +138,7 @@ EOF
 hat() {
     env -u HATTER_FOCUS_OWNER -u HATTER_FOCUS_FILE \
         PATH="$work/bin:$PATH" XDG_CONFIG_HOME="$work/cfg" TMPDIR="$work" \
-        STUB_DIR="$work/st" STUB_MIRROR=dev-new "$hatter" "$@" </dev/null
+        STUB_DIR="$work/st" STUB_MIRROR="${STUB_MIRROR:-dev-new}" "$hatter" "$@" </dev/null
 }
 
 where() { printf '%s %s %s %s' "$(cat "$work/st/focus")" "$(cat "$work/st/sel-W1")" \
@@ -263,13 +263,27 @@ n=$(grep -c -- 'identify\|focus-window\|focus-pane\|select-workspace' "$work/st/
 [[ "$n" -eq 0 ]] || { fail "group add (exists): $n focus calls, want 0"; show; }
 [[ "$(where)" == "W1 U1 P1 T1" ]] || { fail "group add (exists): focus left at '$(where)'"; show; }
 
-# A new group has no members, so cmux makes it in the focused window: the run
-# still focuses the hat's window for that, and still puts focus back.
+# A new group gets a workspace of its own name, and the run stays on it (#452).
 reset
-hat group add Ops --hat dev >/dev/null 2>&1 || { fail "group add (new): exited non-zero"; show; }
+STUB_MIRROR=Ops hat group add Ops --hat dev >/dev/null 2>&1 || { fail "group add (new): exited non-zero"; show; }
 grep -qx 'Ops' "$work/st/groups" 2>/dev/null || { fail "group add (new): the group was not made in W2"; show; }
 [[ "$(ncalls 'focus-window --window W2')" -ge 1 ]] || { fail "group add (new): never focused W2"; show; }
-[[ "$(where)" == "W1 U1 P1 T1" ]] || { fail "group add (new): focus left at '$(where)'"; show; }
+[[ "$(cat "$work/st/focus") $(cat "$work/st/sel-W2")" == "W2 S-new" ]] \
+    || { fail "group add (new): want W2 S-new, got '$(where)'"; show; }
+
+# On a host cmux already mirrors, the mirror moves no focus, so going there
+# has to focus the window itself.
+reset
+STUB_ATTACHED=1 STUB_MIRROR=Ops hat group add Ops --hat dev >/dev/null 2>&1 \
+    || { fail "group add (new, mirrored host): exited non-zero"; show; }
+[[ "$(cat "$work/st/focus") $(cat "$work/st/sel-W2")" == "W2 S-new" ]] \
+    || { fail "group add (new, mirrored host): want W2 S-new, got '$(where)'"; show; }
+
+# The workspace cannot be made: a failure, and focus goes back.
+reset
+rc=0; STUB_FAIL=ssh-tmux STUB_MIRROR=Ops hat group add Ops --hat dev >/dev/null 2>&1 || rc=$?
+[[ "$rc" -ne 0 ]] || fail "group add (mirror fails): exited 0"
+[[ "$(where)" == "W1 U1 P1 T1" ]] || { fail "group add (mirror fails): focus left at '$(where)'"; show; }
 
 # --- nested: the inner hatter records, the outer one restores, once ------------
 # The outer hatter is a bash that holds the record the way bin/hatter does, runs

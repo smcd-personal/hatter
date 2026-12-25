@@ -303,6 +303,9 @@ control character; a window id is `@` and digits; an order or agent is one of
 its words. Each goes in as one argument, with no shell. Anything else is
 refused, and hatter is not run. A test checks this table against the list.
 
+`group.new` also makes a workspace in the group and goes to it in cmux:
+`hatter help group` has the details.
+
 | Action | Command | Asks first |
 |---|---|---|
 | `workspace.new` | `hatter new <name> --group <group> --hat <hat>` | |
