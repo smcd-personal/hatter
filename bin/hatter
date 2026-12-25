@@ -18,7 +18,7 @@ set -euo pipefail
 
 # Every pull request that changes hatter raises this. Which part to raise:
 # CONTRIBUTING.md, "The version".
-HATTER_VERSION=0.66.1
+HATTER_VERSION=0.67.0
 
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/hatter"
 CONFIG="$CONFIG_DIR/config.json"
@@ -1125,6 +1125,25 @@ hat_short_names() {
 # hat_short_name <hat> <session>: hat_short_names for one name.
 hat_short_name() { printf '%s\n' "$2" | hat_short_names "$1"; }
 
+# group_workspace_name <hat> <group>: the session to make in a new group: the
+# group's name, or "<hat>-<name>" when a real group on that server already has
+# a session of that name, which stays where it is. Fails when both are taken.
+# One that runs but is in no group, or only in Unassigned, is not taken: it is
+# what a forgotten group of this name leaves behind.
+group_workspace_name() {
+    local hat="$1" name cand
+    name=$(tmux_session_name "$2")
+    for cand in "$name" "$hat-$name"; do
+        [[ -z "$(cfg --arg l "$hat" --arg s "$cand" '
+            .hats as $hats | $hats[$l].ssh as $h
+            | first(.groups[] | select(.managed != true and .sessions[$s]? != null
+                                       and $hats[.hat // ""].ssh == $h)) | "taken"')" ]] || continue
+        printf '%s' "$cand"
+        return 0
+    done
+    return 1
+}
+
 # --------------------------------------------------------------- config writes
 
 register_hat() {
@@ -1497,7 +1516,7 @@ ensure_remote_session() {
 
     if [[ "$n" -eq 0 ]]; then
         info "Creating tmux session '$session' on $host"
-        remote_sh "$host" "tmux new-session -d -s $(sq "$session") -c $(sq_dir "$dir")"
+        remote_sh "$host" "tmux new-session -d -s $(sq "$session") -c $(sq_dir "$dir")" || return 1
         return 0
     fi
 
@@ -1515,7 +1534,7 @@ ensure_remote_session() {
         else
             cmd="tmux new-window -d -t $(sq "=$session") $nameopt -c $(sq_dir "$cwd")"
         fi
-        remote_sh "$host" "$(pinned_create "$cmd" "$pinned")" >/dev/null
+        remote_sh "$host" "$(pinned_create "$cmd" "$pinned")" >/dev/null || return 1
     done < <(jq -r '.[] | [(.name // ""), (.cwd // ""), (.pinned // false | tostring)] | join("\u001f")' <<<"$windows")
 }
 
@@ -1620,7 +1639,82 @@ $(cmux_probe_err_quoted)
 
 # Refs like workspace:3 are window-scoped and collide across windows, so every
 # id this script stores or passes around is a UUID.
-cmux_json() { have_cmux || return 1; cmux --id-format both "$@" --json; }
+# A list of workspaces comes back with group headers' titles hidden where they
+# could pass for a session's (headers_hide).
+cmux_json() {
+    have_cmux || return 1
+    local out
+    case "$1 ${2:-}" in
+        "tree --all")     out=$(cmux --id-format both "$@" --json) || return $?
+                          headers_hide "$out" ;;
+        "workspace list") out=$(cmux --id-format both "$@" --json) || return $?
+                          [[ "${3:-}" == --window ]] || { printf '%s\n' "$out"; return 0; }
+                          headers_hide "$out" "$4" ;;
+        *)                cmux --id-format both "$@" --json ;;
+    esac
+}
+
+# headers_hide <json> [window]: cmux's tree, or one window's workspace list,
+# with "" for the title of each group header that has a recorded session's name.
+#
+# cmux keeps a workspace of its own as each group's header, titled with the
+# group's name, and hatter knows a session's workspace by its title. So with a
+# workspace named like its group, the header would be taken for the session: as
+# the workspace to go to, or as proof that a session cmux lost is still shown
+# (#452). A header a person's workspace was promoted to (#355) is not generated,
+# and keeps its title.
+#
+# A config with no session named like a group stops at the first line. Else a
+# window is asked for its groups only when it shows such a name on a workspace
+# not met before: HEADERS_FILE keeps the answers, since the watcher and `hatter
+# next` read the tree all the time. That holds because ids are never reused, a
+# header cmux made never becomes a session's workspace, and cmux makes a new
+# workspace for each header. A workspace in no group is asked about each time:
+# after a restart it may be a header whose group is not back yet. If the groups
+# cannot be read, the titles stay.
+HEADERS_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/hatter/headers"
+headers_hide() {
+    local json="$1" names hits known w id asked="" got
+    names=$(cfg -c '[.groups[]?.sessions // {} | keys_unsorted[]] as $s
+        | [.groups // {} | to_entries[] | (.value.name // .key) | select(. as $n | $s | index([$n]))]
+        | unique' 2>/dev/null) || names=""
+    if [[ -z "$names" || "$names" == "[]" ]]; then printf '%s\n' "$json"; return 0; fi
+    hits=$(jq -r --argjson n "$names" --arg w "${2:-}" '
+        (if $w != "" then {id: $w, workspaces} else .windows[]? end) | .id as $win
+        | .workspaces[]? | select(.title as $t | $n | index([$t])) | "\($win) \(.id)"' <<<"$json" 2>/dev/null) || hits=""
+    if [[ -z "$hits" ]]; then printf '%s\n' "$json"; return 0; fi
+    known=$(cat "$HEADERS_FILE" 2>/dev/null) || known=""
+    while IFS=' ' read -r w id; do
+        case $'\n'"$known"$'\n' in *$'\n'"header $id"$'\n'*|*$'\n'"member $id"$'\n'*) continue ;; esac
+        case "$asked" in *"|$w|"*) continue ;; esac
+        asked+="|$w|"
+        got=$(cmux --id-format both workspace-group list --window "$w" --json 2>/dev/null </dev/null \
+            | jq -r --arg hits "$hits" '($hits | split("\n") | map(split(" ")[1])) as $h
+                | .groups[]? | .anchor_workspace_id as $a
+                | (select(.anchor_workspace_is_generated == true) | "header \($a)"),
+                  (.member_workspace_ids[]? | select(. != $a and (. as $i | $h | index([$i]))) | "member \(.)")' 2>/dev/null) || got=""
+        [[ -n "$got" ]] || continue
+        known+=$'\n'"$got"
+        headers_keep "$known"
+    done <<<"$hits"
+    jq -c --argjson n "$names" --arg known "$known" '
+        ($known | split("\n")) as $k
+        | def hide: .workspaces |= map(if (.title as $t | $n | index([$t])) and ("header \(.id)" as $i | $k | index([$i]))
+                                       then .title = "" else . end);
+        if has("windows") then .windows |= map(if .workspaces then hide else . end) else hide end' <<<"$json"
+}
+
+# headers_keep <lines>: write HEADERS_FILE, the newest 1000 lines. Two hatters
+# at once can lose one's answer, which is then asked for again. Never fails.
+headers_keep() {
+    local tmp
+    mkdir -p "${HEADERS_FILE%/*}" 2>/dev/null || return 0
+    tmp=$(mktemp "$HEADERS_FILE.XXXXXX" 2>/dev/null) || return 0
+    if awk 'NF && !seen[$0]++' <<<"$1" | tail -n 1000 > "$tmp" 2>/dev/null; then
+        mv -f "$tmp" "$HEADERS_FILE" 2>/dev/null || rm -f "$tmp"
+    else rm -f "$tmp"; fi
+    return 0
+}
 
 # ------------------------------------------ cmux keeps the order the user set
 #
@@ -7097,7 +7191,7 @@ REMOTE_EOF
 # -------------------------------------------------------------- subcommands
 
 cmd_new() {
-    local session="${1:-}" group="" hat="" ssh_dest="" dir=""
+    local session="${1:-}" group="" hat="" ssh_dest="" dir="" exact=0
     shift || true
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -7108,6 +7202,9 @@ cmd_new() {
             # Land on the new workspace, rather than going back to where this
             # was run from.
             --focus|--go) HATTER_FOCUS_KEEP=1; shift ;;
+            # Internal: the name is the session's, already chosen. Without it
+            # "atlas" could mean a dev-atlas another group has.
+            --exact) exact=1; shift ;;
             *) die "unknown flag: $1" ;;
         esac
     done
@@ -7152,7 +7249,7 @@ cmd_new() {
 
     # Now that the hat is known, a bare name can take its prefix - unless it
     # names a session the hat already has, which is then reattached.
-    session=$(hat_session_name "$hat" "$session")
+    [[ "$exact" == 1 ]] || session=$(hat_session_name "$hat" "$session")
 
     # Work out the group. A session Unassigned holds is one nobody placed;
     # creating or attaching it on purpose places it, so with no --group it
@@ -7186,7 +7283,9 @@ cmd_new() {
     host=$(hat_ssh "$hat"); d=$(hat_dir "$hat")
     [[ -n "$host" ]] || die "hat '$hat' has no ssh destination"
 
-    ensure_remote_session "$host" "$session" "$d"
+    # Said here, not left to set -e: the rack runs this where that is off, and
+    # a session that was never made would be recorded.
+    ensure_remote_session "$host" "$session" "$d" || die "could not make tmux session '$session' on $host"
     seen_now "$host" "$session"
     local had_un=0
     group_exists "$(unassigned_key "$hat")" && had_un=1
@@ -7213,6 +7312,8 @@ cmd_new() {
     # Without --focus the run ends back where it started, so selecting the new
     # workspace would only flash it.
     if [[ "$HATTER_FOCUS_KEEP" == 1 ]]; then
+        # The window too: mirroring into a host already mirrored moves no focus.
+        cmux_change focus-window --window "$win" >/dev/null 2>&1 || true
         cmux_change workspace select --workspace "$wref" >/dev/null 2>&1 || \
             cmux_change select-workspace --workspace "$wref" --window "$win" >/dev/null
     fi
@@ -11819,7 +11920,8 @@ next_go() {
         if [[ -n "$ARMED_DIR" ]] && armed_call tree '{"all_windows":true}' > "$dir/tree"; then
             # The maps are asked for as they are needed, two at most: the
             # workspace in front, and the one gone to.
-            tree=$(cat "$dir/tree")
+            tree=$(headers_hide "$(cat "$dir/tree")")
+            printf '%s\n' "$tree" > "$dir/tree"
         elif have_cmux; then
             # Armed, but cmux has gone or restarted since, or this is a second
             # round: plain calls from here on.
@@ -13209,6 +13311,28 @@ cmd_group() {
             gref=$(ensure_cmux_group "$name" "$win")
             apply_group_style "$name" "$gref"
             info "Group '$name' ready in window $win ($gref)"
+
+            # A group with nothing in it gets a workspace of its own name, one
+            # tab with a shell, and the run ends there (#452).
+            # So does one whose only workspace is that one and cmux does not
+            # show it: an earlier run got no further than recording it.
+            local first tname
+            tname=$(tmux_session_name "$name")
+            first=$(cfg --arg g "$name" '.groups[$g].sessions // {} | keys_unsorted[]')
+            if [[ -n "$first" ]]; then
+                [[ "$first" == "$tname" || "$first" == "$hat-$tname" ]] || return 0
+                [[ -z "$(workspace_ref_by_title "$first" "$win")" ]] || return 0
+            elif [[ "$tname" == -* ]]; then
+                warn "a workspace name cannot start with '-', so '$name' was left empty"
+                return 0
+            elif ! first=$(group_workspace_name "$hat" "$name"); then
+                warn "other groups already have workspaces named '$tname' and '$hat-$tname', so '$name' was left empty"
+                return 0
+            fi
+            cmd_new "$first" --hat "$hat" --group "$name" --exact --focus
+            # The rack runs this in a subshell, where HATTER_FOCUS_KEEP is lost:
+            # with the record gone, nothing takes focus back later either.
+            [[ -z "$HATTER_FOCUS_FILE" ]] || rm -f "$HATTER_FOCUS_FILE"
             ;;
         rename|mv)
             local old_name="${1:-}" new_name="${2:-}"
@@ -20921,9 +21045,9 @@ edit_groups() {
                 if group_name_reserved "$EDIT_REPLY"; then
                     warn "'$UNASSIGNED' is hatter's own group - pick another name"
                 elif [[ -n "$EDIT_REPLY" ]]; then
-                    register_group "$EDIT_REPLY" "$hat"
-                    local w; w=$(ensure_hat_window "$hat")
-                    ensure_cmux_group "$EDIT_REPLY" "$w" >/dev/null
+                    # A subshell: it dies on a server that does not answer.
+                    ( cmd_group add "$EDIT_REPLY" --hat "$hat" ) || true
+                    edit_fetch_hat "$hat"
                 fi
                 edit_pause ;;
             r|R)
@@ -22474,9 +22598,17 @@ hatter kept its own, is folded into its hat's Unassigned on the next run.
 
 Subcommands:
   list                          Groups, their hats, and their sessions
-  add <name> --hat <hat>        Create a group (also creates the hat's window)
+  add <name> --hat <hat>        Create a group (also creates the hat's window),
+                                with a workspace in it, and go there
   rename <old> <new>            Rename it in cmux and in the config together
   rm <name>                     Forget a group (cmux group left alone)
+
+A group `add` leaves with no workspaces gets one of the group's own name, with
+one tab: a shell in the hat's directory. cmux ends up on it. If another group
+on that server has a workspace of that name, that one stays where it is and the
+new one is called <hat>-<name>. Adding a group that already has workspaces
+makes nothing and leaves cmux where it was. If making it failed part-way,
+adding the group again finishes it.
 
 An empty group deleted in cmux needs no `group rm`: the next sync forgets it
 (see: hatter help sync).

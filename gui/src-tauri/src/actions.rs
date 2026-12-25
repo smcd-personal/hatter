@@ -43,7 +43,7 @@ pub const ACTIONS: &[Action] = &[
     a("tab.unsnooze", "unsnooze --hat {hat} {window}", None, 60),
     a("tab.hibernate", "hibernate {session} {tab} --hat {hat}", None, 120),
     a("tab.wake", "wake {session} {tab} --hat {hat}", None, 120),
-    a("group.new", "group add {group} --hat {hat}", None, 60),
+    a("group.new", "group add {group} --hat {hat}", None, 120),
     a("group.rename", "group rename {group} {name}", None, 60),
     a("hat.restore", "restore {hat} --order {order}", None, 600),
     a("hat.login", "login {hat}", None, 300),
