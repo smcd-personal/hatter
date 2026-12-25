@@ -26,6 +26,7 @@ sed '/^# -* main$/,$d' "$hatter" > "$lib"
 cat > "$work/bin/ssh" <<'STUB'
 #!/usr/bin/env bash
 [ "$1" = -G ] && exit 0
+[ -e "$STUB_DIR/down" ] && exit 255
 cmd="${*: -1}"
 [[ "$cmd" == "sh -c "* ]] && { eval "set -- $cmd"; cmd="$3"; }
 srv="$STUB_DIR/server"
@@ -69,7 +70,7 @@ case "$1 ${2:-}" in
         edit "$d/groups.json" --arg g "$(arg --group "$@")" --arg w "$(arg --workspace "$@")" \
             '.groups |= map(.member_workspace_ids -= [$w] | if .id == $g then .member_workspace_ids += [$w] else . end)' ;;
     "identify "*) echo '{"focused": {"window_id": "W1", "workspace_id": "x"}}' ;;
-    "ssh-tmux "*) while IFS= read -r s; do mirror "$s"; done < "$d/server" ;;
+    "ssh-tmux "*) [ -e "$d/nomirror" ] && exit 1; while IFS= read -r s; do mirror "$s"; done < "$d/server" ;;
     "workspace select"|"select-workspace "*) arg --workspace "$@" > "$d/selected" ;;
     "rpc remote.tmux.state") echo '{"attached": false}' ;;
     "rpc "*) echo '{"panes": []}' ;;
@@ -119,6 +120,28 @@ add Atlas
 is "again, now in use: succeeds" "$rc" 0
 is "again: no other session" "$(grep -c new-session "$d/log")" 1
 
+setup half "{$OPS}" "notes"
+touch "$d/nomirror"; add Atlas; rm "$d/nomirror"
+is "mirror fails: a failure, with the session recorded" "$([[ $rc != 0 ]] && echo failed)|$(recorded Atlas)" "failed|Atlas"
+add Atlas
+is "run again: finishes the job" "$rc|$(members Atlas)|$(cat "$d/selected")" "0|head-Atlas ws-Atlas|ws-Atlas"
+is "run again: with the same session" "$(grep -c new-session "$d/log")" 1
+
+# As the rack runs it, where set -e is off.
+setup down "{$OPS}" "notes"
+touch "$d/down"
+run_env bash -c 'source "$1"; ( cmd_group add Atlas --hat dev ) || true' _ "$lib" > "$d/out" 2>&1 || true
+is "server down, from the rack: nothing recorded" "$(recorded Atlas)" ""
+is "server down, from the rack: says why" "$(grep -c "could not make tmux session 'Atlas'" "$d/out")" 1
+
+setup dash "{$OPS}" "notes"
+add -x
+is "a name starting with a dash: left empty, no session" "$rc|$(recorded -x)|$(cat "$d/log")" "0||"
+
+setup dots "{$OPS}" "notes"
+add "v1.2"
+is "a name tmux cannot hold: made with the name it can" "$rc|$(recorded v1.2)|$(members v1.2)" "0|v1_2|head-v1.2 ws-v1_2"
+
 setup used "{$OPS}" "notes"
 add Ops
 is "group in use: nothing made" "$(recorded Ops)|$(cat "$d/log")" "notes|"
@@ -153,12 +176,28 @@ is "shown: found by title, not the header" "$(lib_run workspace_ref_by_title Atl
 is "shown: found in any window" "$(lib_run workspace_ref_by_title Atlas)" ws-Atlas
 is "shown: the tree has the title once" "$(titles)" ",Atlas,notes"
 
+asks() { grep -c 'workspace-group list' "$d/calls" || true; }
+is "four reads: groups asked for once" "$(asks)" 1
+rm -rf "$d/state"; : > "$d/calls"
 jq '.windows[0].workspaces |= map(select(.id != "ws-Atlas"))' "$d/tree.json" > "$d/t" && mv "$d/t" "$d/tree.json"
 is "only the header: not found" "$(lib_run workspace_ref_by_title Atlas W1)" ""
 is "only the header: the tree does not show it" "$(titles)" ",notes"
 
-jq '.groups[0].anchor_workspace_is_generated = false' "$d/groups.json" > "$d/t" && mv "$d/t" "$d/groups.json"
+is "only the header: groups asked for once" "$(asks)" 1
+
+# The header closes and cmux makes the session's workspace the header.
+setup promoted "$TWIN" "Atlas notes"
+jq '.windows[0].workspaces |= map(select(.id != "head-Atlas"))' "$d/tree.json" > "$d/t" && mv "$d/t" "$d/tree.json"
+jq '.groups[0] |= (.anchor_workspace_is_generated = false | .anchor_workspace_id = "ws-Atlas"
+    | .member_workspace_ids -= ["head-Atlas"])' "$d/groups.json" > "$d/t" && mv "$d/t" "$d/groups.json"
 is "a promoted header keeps its title" "$(titles)" "Atlas,notes"
+
+# A workspace in no group is not remembered: it may be a header early.
+setup early "$TWIN" "Atlas notes"
+cp "$d/groups.json" "$d/later"; echo '{"groups": []}' > "$d/groups.json"
+is "groups not back yet: titles stay" "$(titles)" "Atlas,Atlas,notes"
+mv "$d/later" "$d/groups.json"
+is "groups back: the header is hidden" "$(titles)" ",Atlas,notes"
 
 setup plain "{$OPS}" "notes"
 is "no session named like a group: titles as they are" "$(titles)" "Ops,notes"

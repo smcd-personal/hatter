@@ -1516,7 +1516,7 @@ ensure_remote_session() {
 
     if [[ "$n" -eq 0 ]]; then
         info "Creating tmux session '$session' on $host"
-        remote_sh "$host" "tmux new-session -d -s $(sq "$session") -c $(sq_dir "$dir")"
+        remote_sh "$host" "tmux new-session -d -s $(sq "$session") -c $(sq_dir "$dir")" || return 1
         return 0
     fi
 
@@ -1534,7 +1534,7 @@ ensure_remote_session() {
         else
             cmd="tmux new-window -d -t $(sq "=$session") $nameopt -c $(sq_dir "$cwd")"
         fi
-        remote_sh "$host" "$(pinned_create "$cmd" "$pinned")" >/dev/null
+        remote_sh "$host" "$(pinned_create "$cmd" "$pinned")" >/dev/null || return 1
     done < <(jq -r '.[] | [(.name // ""), (.cwd // ""), (.pinned // false | tostring)] | join("\u001f")' <<<"$windows")
 }
 
@@ -1664,30 +1664,56 @@ cmux_json() {
 # (#452). A header a person's workspace was promoted to (#355) is not generated,
 # and keeps its title.
 #
-# Only a window that holds such a name is asked for its groups, so a config
-# with no session named like a group costs no cmux call. If the groups cannot
-# be read, the titles stay.
+# A config with no session named like a group stops at the first line. Else a
+# window is asked for its groups only when it shows such a name on a workspace
+# not met before: HEADERS_FILE keeps the answers, since the watcher and `hatter
+# next` read the tree all the time. That holds because ids are never reused, a
+# header cmux made never becomes a session's workspace, and cmux makes a new
+# workspace for each header. A workspace in no group is asked about each time:
+# after a restart it may be a header whose group is not back yet. If the groups
+# cannot be read, the titles stay.
+HEADERS_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/hatter/headers"
 headers_hide() {
-    local json="$1" names wins w ids="" got
+    local json="$1" names hits known w id asked="" got
     names=$(cfg -c '[.groups[]?.sessions // {} | keys_unsorted[]] as $s
         | [.groups // {} | to_entries[] | (.value.name // .key) | select(. as $n | $s | index([$n]))]
         | unique' 2>/dev/null) || names=""
     if [[ -z "$names" || "$names" == "[]" ]]; then printf '%s\n' "$json"; return 0; fi
-    wins=$(jq -r --argjson n "$names" --arg w "${2:-}" '
-        def hit: any(.workspaces[]?; .title as $t | $n | index([$t]));
-        if $w != "" then select(hit) | $w else .windows[]? | select(hit) | .id end' <<<"$json" 2>/dev/null) || wins=""
-    for w in $wins; do
+    hits=$(jq -r --argjson n "$names" --arg w "${2:-}" '
+        (if $w != "" then {id: $w, workspaces} else .windows[]? end) | .id as $win
+        | .workspaces[]? | select(.title as $t | $n | index([$t])) | "\($win) \(.id)"' <<<"$json" 2>/dev/null) || hits=""
+    if [[ -z "$hits" ]]; then printf '%s\n' "$json"; return 0; fi
+    known=$(cat "$HEADERS_FILE" 2>/dev/null) || known=""
+    while IFS=' ' read -r w id; do
+        case $'\n'"$known"$'\n' in *$'\n'"header $id"$'\n'*|*$'\n'"member $id"$'\n'*) continue ;; esac
+        case "$asked" in *"|$w|"*) continue ;; esac
+        asked+="|$w|"
         got=$(cmux --id-format both workspace-group list --window "$w" --json 2>/dev/null </dev/null \
-            | jq -r '.groups[]? | select(.anchor_workspace_is_generated == true)
-                     | .anchor_workspace_id // empty' 2>/dev/null) || got=""
-        ids+="$got"$'\n'
-    done
-    if [[ -z "${ids//$'\n'/}" ]]; then printf '%s\n' "$json"; return 0; fi
-    jq -c --argjson n "$names" --arg ids "$ids" '
-        ($ids | split("\n")) as $h
-        | def hide: .workspaces |= map(if (.id as $i | $h | index([$i])) and (.title as $t | $n | index([$t]))
+            | jq -r --arg hits "$hits" '($hits | split("\n") | map(split(" ")[1])) as $h
+                | .groups[]? | .anchor_workspace_id as $a
+                | (select(.anchor_workspace_is_generated == true) | "header \($a)"),
+                  (.member_workspace_ids[]? | select(. != $a and (. as $i | $h | index([$i]))) | "member \(.)")' 2>/dev/null) || got=""
+        [[ -n "$got" ]] || continue
+        known+=$'\n'"$got"
+        headers_keep "$known"
+    done <<<"$hits"
+    jq -c --argjson n "$names" --arg known "$known" '
+        ($known | split("\n")) as $k
+        | def hide: .workspaces |= map(if (.title as $t | $n | index([$t])) and ("header \(.id)" as $i | $k | index([$i]))
                                        then .title = "" else . end);
         if has("windows") then .windows |= map(if .workspaces then hide else . end) else hide end' <<<"$json"
+}
+
+# headers_keep <lines>: write HEADERS_FILE, the newest 1000 lines. Two hatters
+# at once can lose one's answer, which is then asked for again. Never fails.
+headers_keep() {
+    local tmp
+    mkdir -p "${HEADERS_FILE%/*}" 2>/dev/null || return 0
+    tmp=$(mktemp "$HEADERS_FILE.XXXXXX" 2>/dev/null) || return 0
+    if awk 'NF && !seen[$0]++' <<<"$1" | tail -n 1000 > "$tmp" 2>/dev/null; then
+        mv -f "$tmp" "$HEADERS_FILE" 2>/dev/null || rm -f "$tmp"
+    else rm -f "$tmp"; fi
+    return 0
 }
 
 # ------------------------------------------ cmux keeps the order the user set
@@ -7257,7 +7283,9 @@ cmd_new() {
     host=$(hat_ssh "$hat"); d=$(hat_dir "$hat")
     [[ -n "$host" ]] || die "hat '$hat' has no ssh destination"
 
-    ensure_remote_session "$host" "$session" "$d"
+    # Said here, not left to set -e: the rack runs this where that is off, and
+    # a session that was never made would be recorded.
+    ensure_remote_session "$host" "$session" "$d" || die "could not make tmux session '$session' on $host"
     seen_now "$host" "$session"
     local had_un=0
     group_exists "$(unassigned_key "$hat")" && had_un=1
@@ -13286,10 +13314,19 @@ cmd_group() {
 
             # A group with nothing in it gets a workspace of its own name, one
             # tab with a shell, and the run ends there (#452).
-            [[ "$(cfg --arg g "$name" '.groups[$g].sessions // {} | length')" == 0 ]] || return 0
-            local first
-            if ! first=$(group_workspace_name "$hat" "$name"); then
-                warn "other groups already have workspaces named '$(tmux_session_name "$name")' and '$hat-$(tmux_session_name "$name")', so '$name' was left empty"
+            # So does one whose only workspace is that one and cmux does not
+            # show it: an earlier run got no further than recording it.
+            local first tname
+            tname=$(tmux_session_name "$name")
+            first=$(cfg --arg g "$name" '.groups[$g].sessions // {} | keys_unsorted[]')
+            if [[ -n "$first" ]]; then
+                [[ "$first" == "$tname" || "$first" == "$hat-$tname" ]] || return 0
+                [[ -z "$(workspace_ref_by_title "$first" "$win")" ]] || return 0
+            elif [[ "$tname" == -* ]]; then
+                warn "a workspace name cannot start with '-', so '$name' was left empty"
+                return 0
+            elif ! first=$(group_workspace_name "$hat" "$name"); then
+                warn "other groups already have workspaces named '$tname' and '$hat-$tname', so '$name' was left empty"
                 return 0
             fi
             cmd_new "$first" --hat "$hat" --group "$name" --exact --focus
@@ -22570,7 +22607,8 @@ A group `add` leaves with no workspaces gets one of the group's own name, with
 one tab: a shell in the hat's directory. cmux ends up on it. If another group
 on that server has a workspace of that name, that one stays where it is and the
 new one is called <hat>-<name>. Adding a group that already has workspaces
-makes nothing and leaves cmux where it was.
+makes nothing and leaves cmux where it was. If making it failed part-way,
+adding the group again finishes it.
 
 An empty group deleted in cmux needs no `group rm`: the next sync forgets it
 (see: hatter help sync).
