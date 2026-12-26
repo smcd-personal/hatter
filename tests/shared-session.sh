@@ -118,6 +118,26 @@ conf <<<"$CONF"
 layout "$RESTART" '.windows |= map(select(.id != "WO")) | (.windows[] | select(.id == "WS") | .workspaces) += [{"id":"om","title":"mail","host":"'$O'"}]'
 is "another server's workspace in it" "$(win_of solo)" WS
 
+# Both a group and a session name in common: the pane map still says whose the
+# window is, also when the shared session is all its owner has.
+layout '{"windows":[
+ {"id":"WO","workspaces":[{"id":"ho","title":""},{"id":"on","title":"notes","host":"'$O'"}],"groups":[{"id":"g1","name":"Dev","members":["ho","on"]}]},
+ {"id":"WS","workspaces":[{"id":"hs","title":""}],"groups":[{"id":"g2","name":"Dev","members":["hs"]}]}]}'
+both=$(cat "$work/layout.json")
+conf <<<"$(jq '.groups.Solo.name = "Dev" | .groups.Other = {"hat":"other","name":"Dev","sessions":{"notes":{}}}' <<<"$CONF")"
+is "group and session in common: its own window" "$(win_of solo)" WS
+is "group and session in common: the owner" "$(win_of other)" WO
+layout "$both" '.windows |= map(select(.id == "WO"))'
+is "group and session in common: no window of its own" "$(win_of solo)" ""
+conf <<<"$(jq '.groups.Ops.name = "Dev" | .groups.Other = {"hat":"other","name":"Dev","sessions":{"notes":{}}}' <<<"$CONF")"
+is "the same, with a sibling" "$(win_of alpha)" ""
+
+# A window with only header workspaces left stays the hat's, beside a stray
+# workspace of a hat with no window. No session name in common.
+conf <<<"$(jq 'del(.groups.Solo) | .groups.Ops.sessions = {"ops":{}}' <<<"$CONF")"
+layout '{"windows":[{"id":"WA","workspaces":[{"id":"h1","title":"Ops"},{"id":"h2","title":"Web"},{"id":"om","title":"mail"}],"groups":[]}]}'
+is "headers only, and a stray" "$(win_of alpha)" WA
+
 # No name in common: the same layouts, by title alone, and no pane map asked for.
 conf <<<"$(jq '.groups.Solo.sessions = {"todo":{}} | .groups.Ops.sessions = {"ops":{}}' <<<"$CONF")"
 layout "$RESTART" '(.windows[] | select(.id == "WS") | .workspaces) += [{"id":"t","title":"todo"}]'
@@ -138,6 +158,21 @@ is "another server's was not moved" "$(where on)" WO
 layout "$RESTART" '(.windows[] | select(.id == "WS") | .workspaces) += [{"id":"new","title":"notes"}]'
 is "in its window, not mapped yet: taken" "$(run "workspace_ref_by_title notes WS $S")" new
 is "a name on one server needs no map" "$(run "workspace_ref_by_title mail '' $O"; grep -c rpc "$work/calls" || true)" om0
+
+# --- what is missing ---------------------------------------------------------
+missing() { run "remote_tmux_state() { printf 'S\\tnotes\\n'; }; hat_missing solo" | tr '\037' '|'; }
+layout "$RESTART" '(.windows[] | select(.id == "WS") | .workspaces) += [{"id":"o2","title":"notes","host":"'$O'"}]'
+is "another server's does not stand in for it" "$(missing)" "notes|not mirrored"
+layout "$RESTART" '(.windows[] | select(.id == "WS") | .workspaces) += [{"id":"sn","title":"notes","host":"'$S'"}]'
+is "its own is there" "$(missing)" ""
+
+# --- a local workspace made remote -------------------------------------------
+adopt() { run "hatter_lock() { :; }; hatter_unlock() { :; }; focus_now() { :; }; focus_restore() { :; }; watch_rec() { :; }
+     cmd_new() { :; }; adopt_plan() { :; }; watch_adopt_run loc WS solo notes Solo" >/dev/null 2>&1; sed -n 's/.*reorder-workspace --workspace \([^ ]*\).*/\1/p' "$work/calls"; }
+layout "$RESTART" '(.windows[] | select(.id == "WS") | .workspaces) += [{"id":"loc","title":"notes"},{"id":"o2","title":"notes","host":"'$O'"},{"id":"sn","title":"notes","host":"'$S'"}]'
+is "adopted: its own is placed" "$(adopt)" sn
+layout "$RESTART" '(.windows[] | select(.id == "WS") | .workspaces) += [{"id":"loc","title":"notes"},{"id":"o2","title":"notes","host":"'$O'"}]'
+is "adopted, not shown yet: another server's is not touched" "$(adopt)" ""
 
 # --- loose workspaces --------------------------------------------------------
 layout "$RESTART" '(.windows[] | select(.id == "WS") | .workspaces) += [{"id":"sn","title":"notes","host":"'$S'"},{"id":"o2","title":"notes","host":"'$O'"}]'

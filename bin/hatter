@@ -2287,7 +2287,7 @@ workspace_ref_by_title() {
 # least as many of its groups, is that hat's: a group name in common does not
 # claim it.
 find_hat_window() {
-    local hat="$1" host w t hats shared="" tree=""
+    local hat="$1" host w t r hats shared="" tree=""
     host=$(cfg --arg l "$hat" '.hats[$l].ssh // empty')
     # The hat itself, and every enabled hat on its destination, sorted.
     if [[ -n "$host" ]]; then
@@ -2325,7 +2325,7 @@ find_hat_window() {
         [[ -z "$host" ]] || cfg --arg h "$host" '. as $c | .groups | to_entries[]
             | .value.hat as $x | ($c.hats[$x // ""] // {}) as $ht
             | select(($ht.disabled | not) and ($ht.ssh // "") != "" and $ht.ssh != $h)
-            | (.value.sessions // {} | keys_unsorted[] | ["rwant", $x, .]),
+            | ["rhost", $x, $ht.ssh], (.value.sessions // {} | keys_unsorted[] | ["rwant", $x, .]),
               (select(.value.managed | not) | ["rmine", $x, (.value.name // .key)])
             | join("\t")'
         while IFS= read -r t; do
@@ -2347,6 +2347,12 @@ find_hat_window() {
             while IFS=$'\t' read -r w _; do
                 [[ -z "$w" ]] || printf 'own\t%s\t%s\n' "$w" "$t"
             done <<<"$(mirrored_ws "$host" "$t" "$tree")"
+            while IFS= read -r r; do
+                [[ -n "$r" ]] || continue
+                while IFS=$'\t' read -r w _; do
+                    [[ -z "$w" ]] || printf 'rown\t%s\t%s\t%s\n' "$w" "$t" "$r"
+                done <<<"$(mirrored_ws "$r" "$t" "$tree")"
+            done <<<"$(session_rivals "$host" "$t")"
         done <<<"$shared"
     } | AWK_HAT="$hat" awk -F '\t' '
         BEGIN { me = ENVIRON["AWK_HAT"] "" }
@@ -2360,12 +2366,16 @@ find_hat_window() {
         $1 == "mine"  { mine[$2, $3] = 1; next }
         $1 == "shared" { shared[$2] = 1; next }
         $1 == "rwant" { rwant[$2, $3] = 1; rivals[$2] = 1; next }
+        $1 == "rhost" { rhost[$2] = $3; next }
+        $1 == "rown"  { for (r in rivals) if (rhost[r] == $4 && (r, $3) in rwant) rs[r, $2]++
+                        next }
         $1 == "rmine" { rmine[$2, $3] = 1; next }
         $1 == "own"   { session($2, $3); next }
         $1 == "win"   { order[++n] = $2; next }
         $1 == "title" { if (!($3 in shared)) {
                             session($2, $3)
                             for (r in rivals) if ((r, $3) in rwant) rs[r, $2]++ }
+                        for (r in rivals) if ((r, $3) in rmine && !((r, $2, $3) in rn)) { rn[r, $2, $3] = 1; rg[r, $2]++ }
                         for (i = 1; i <= nh; i++) { h = hats[i]
                             # Between siblings only: a header workspace cmux
                             # kept for one of the hat'\''s groups, as after a
@@ -2373,9 +2383,9 @@ find_hat_window() {
                             # window with, so a hat with no sibling ignores it.
                             if (nh > 1 && (h, $3) in mine) named[h, $2, $3] = 1 }
                         next }
-        $1 == "group" { for (r in rivals) if ((r, $3) in rmine) rg[r, $2]++
+        $1 == "group" { for (r in rivals) if ((r, $3) in rmine && !((r, $2, $3) in rn)) { rn[r, $2, $3] = 1; rg[r, $2]++ }
                         for (i = 1; i <= nh; i++) { h = hats[i]
-                            if ((h, $3) in mine) { score[h, $2] += 1; named[h, $2, $3] = 2; gnames[h, $2, $3] = 1 } }
+                            if ((h, $3) in mine) { score[h, $2] += 1; named[h, $2, $3] = 2 } }
                         next }
         END { # Each of a hat'\''s groups counts once per window, as a group or
               # as a header; a header alone adds the point its group would.
@@ -2391,7 +2401,7 @@ find_hat_window() {
                   for (i = 1; i <= n; i++) if (rs[r, order[i]] + 0 > ms) { ms = rs[r, order[i]]; w = order[i] }
                   if (w == "") continue
                   for (j = 1; j <= nh; j++) { h = hats[j]
-                      g = 0; for (k in gnames) { split(k, p, SUBSEP); if (p[1] == h && p[2] == w) g++ }
+                      g = 0; for (k in named) { split(k, p, SUBSEP); if (p[1] == h && p[2] == w) g++ }
                       if (!((h, w) in sess) && rg[r, w] + 0 >= g) { score[h, w] = 0; groups[h, w] = 0 } }
               }
               # A hat with no sibling: the window it scores highest in.
@@ -14614,7 +14624,10 @@ hat_missing() {
                     || printf '%s\037pinned tab %s closed\n' "$session" "$pin"
             done < <(cfg --arg g "$group" --arg s "$session" \
                         '.groups[$g].sessions[$s].windows[]? | select(.pinned and (.reopened | not)) | .name')
-            if [[ -n "$win" ]] && ! grep -qxF "$session" <<<"$titles"; then
+            # A name another server has too may be that server's workspace (#454).
+            if [[ -n "$win" ]] && { ! grep -qxF "$session" <<<"$titles" \
+                || { [[ -n "$(session_rivals "$host" "$session" </dev/null)" ]] \
+                     && [[ -z "$(workspace_ref_by_title "$session" "$win" "$host" </dev/null)" ]]; }; }; then
                 printf '%s\037not mirrored\n' "$session"
             fi
         done < <(cfg --arg g "$group" '.groups[$g].sessions | keys_unsorted[]?')
@@ -15846,10 +15859,17 @@ watch_adopt_run() {
         focus_restore
         return 0
     fi
-    # By title, but not the local one: it can carry the same name.
+    # By title, but not the local one: it can carry the same name. Nor another
+    # server's session of that name (#454).
+    local rivals
+    rivals=$(session_rivals "$(hat_ssh "$hat")" "$name" </dev/null) || rivals=""
     new=$(cmux_json workspace list --window "$win" 2>/dev/null </dev/null \
         | jq -r --arg t "$name" --arg id "$(upper "$id")" \
-            'first(.workspaces[]? | select(.title == $t and ((.id | ascii_upcase) != $id)) | .id) // empty' 2>/dev/null || true)
+            '.workspaces[]? | select(.title == $t and ((.id | ascii_upcase) != $id)) | .id' 2>/dev/null || true)
+    if [[ -n "$new" && -n "$rivals" ]]; then
+        new=$(workspace_pick "$(hat_ssh "$hat")" "$name" "$rivals" <<<"$new")
+    fi
+    new="${new%%$'\n'*}"
     # Only within the group it was in: anywhere else, a move could take the
     # new one out of the group `hatter new` put it in.
     if [[ -n "$new" && -n "$gkey" ]]; then
