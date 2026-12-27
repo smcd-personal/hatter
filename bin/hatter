@@ -18,7 +18,7 @@ set -euo pipefail
 
 # Every pull request that changes hatter raises this. Which part to raise:
 # CONTRIBUTING.md, "The version".
-HATTER_VERSION=0.67.0
+HATTER_VERSION=0.67.1
 
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/hatter"
 CONFIG="$CONFIG_DIR/config.json"
@@ -1013,7 +1013,7 @@ restore_dup_home() {
         [[ -n "$w" ]] || continue
         # Looked up in this window: another window can hold a workspace of the
         # same name (a mirror, or a session of another server).
-        ref=$(workspace_ref_by_title "$session" "$w")
+        ref=$(workspace_ref_by_title "$session" "$w" "$host")
         [[ -n "$ref" ]] || continue
         disp=$(group_display "$c")
         gj=$(window_groups_json "$w" 2>/dev/null) || continue
@@ -2183,19 +2183,84 @@ window_titles() {
         | .groups[]?.member_workspace_ids[]? | $t[.] // empty' <<<"$gs" 2>/dev/null || echo "?"
 }
 
-workspace_ref_by_title() {
-    # workspace_ref_by_title <title> [window]  - window omitted means any window
-    local title="$1" win="${2:-}" w id
-    if [[ -n "$win" ]]; then
-        cmux_json workspace list --window "$win" 2>/dev/null \
-            | jq -r --arg t "$title" '.workspaces[]? | select(.title == $t) | .id' | head -1
-        return 0
+# --- one session name on two servers (#454). Names are unique per tmux server
+# only, so two hats can each have a "notes", and a title alone does not say whose
+# workspace it is. What does is cmux's pane map, which is asked for one server's
+# session. It costs a call each, so only for a name that needs it.
+
+# session_rivals <host> <session>: the other servers with an enabled hat that
+# records a session of this name. Empty for nearly every session.
+session_rivals() {
+    cfg --arg h "$1" --arg s "$2" '. as $c
+        | [.groups[]? | select(.sessions[$s]? != null) | $c.hats[.hat // ""] // {}
+           | select((.disabled | not) and (.ssh // "") != "" and .ssh != $h) | .ssh] | unique[]'
+}
+
+# cmux's whole tree, from the snapshot when one is held
+cmux_tree() {
+    if [[ "$CMUX_SNAP" == 1 ]]; then printf '%s\n' "$CMUX_SNAP_TREE"; return 0; fi
+    cmux_json tree --all 2>/dev/null || echo '{}'
+}
+
+# mirrored_ws <host> <session> <tree>: "<window>\t<workspace>" for each
+# workspace holding a tab cmux mirrors from that server's session
+mirrored_ws() {
+    local map
+    map=$(cmux_pane_map "$1" "$2" </dev/null 2>/dev/null \
+          | jq -c 'select(.mirrored == true) | [.panes[]?.surface_id // empty | ascii_upcase]' 2>/dev/null) || map=""
+    [[ -n "$map" && "$map" != "[]" ]] || return 0
+    jq -r --argjson m "$map" '.windows[]? | .id as $w | .workspaces[]?
+        | select(any(.panes[]?.surfaces[]?.id // empty; ascii_upcase as $i | $m | index([$i])))
+        | [$w, .id] | @tsv' <<<"$3" 2>/dev/null || true
+}
+
+# workspace_pick <host> <session> <rivals> [sure], workspace ids on stdin:
+# prints the one mirrored from <host>. When cmux maps none of them there, the
+# first that is not a rival's (a mirror still landing, or a blank one), or with
+# "sure" none.
+workspace_pick() {
+    local host="$1" session="$2" rivals="$3" sure="${4:-}" ids tree own r theirs=""
+    ids=$(cat)
+    [[ -n "$ids" ]] || return 0
+    tree=$(cmux_tree)
+    own=$(mirrored_ws "$host" "$session" "$tree" | cut -f 2)
+    r=$(grep -xF -- "$own" <<<"$ids" | grep . | head -1) || r=""
+    if [[ -z "$r" && -z "$sure" ]]; then
+        while IFS= read -r r; do
+            [[ -z "$r" ]] || theirs+=$(mirrored_ws "$r" "$session" "$tree" | cut -f 2)$'\n'
+        done <<<"$rivals"
+        while IFS= read -r r; do
+            grep -qxF -- "$r" <<<"$theirs" || break
+            r=""
+        done <<<"$ids"
     fi
-    for w in $(window_ids); do
+    printf '%s' "$r"
+}
+
+# workspace_foreign <host> <session> <workspace>: it is another server's
+# session of the same name
+workspace_foreign() {
+    local rivals
+    rivals=$(session_rivals "$1" "$2") || return 1
+    [[ -n "$rivals" ]] || return 1
+    [[ -z "$(workspace_pick "$1" "$2" "$rivals" <<<"$3")" ]]
+}
+
+workspace_ref_by_title() {
+    # workspace_ref_by_title <title> [window] [host]
+    # No window: any window. With a host, never another server's workspace of
+    # that name; in any window, where a caller may move what it gets, only one
+    # known to be the host's.
+    local title="$1" win="${2:-}" host="${3:-}" w id rivals="" ids=""
+    [[ -z "$host" ]] || rivals=$(session_rivals "$host" "$title") || rivals=""
+    for w in ${win:-$(window_ids)}; do
         id=$(cmux_json workspace list --window "$w" 2>/dev/null \
-             | jq -r --arg t "$title" '.workspaces[]? | select(.title == $t) | .id' | head -1)
-        [[ -n "$id" ]] && { printf '%s' "$id"; return 0; }
+             | jq -r --arg t "$title" '.workspaces[]? | select(.title == $t) | .id') || id=""
+        [[ -n "$id" ]] || continue
+        if [[ -z "$rivals" ]]; then printf '%s' "${id%%$'\n'*}"; return 0; fi
+        ids+="${ids:+$'\n'}$id"
     done
+    [[ -z "$ids" ]] || workspace_pick "$host" "$title" "$rivals" "$([[ -n "$win" ]] || echo sure)" <<<"$ids"
     return 0
 }
 
@@ -2214,8 +2279,15 @@ workspace_ref_by_title() {
 # hatter made in that hat's window), then the highest score, then the first by
 # name; a hat never takes a window a sibling owns. With no window of its own,
 # a hat gets none, and ensure_hat_window opens one.
+#
+# Hats on other servers matter in two ways (#454). A session name recorded on
+# two servers is evidence only where cmux's pane map says the workspace is
+# mirrored from this hat's server ("own"); by title it counts for nobody. And a
+# window where a hat of another server has the most of its sessions, and at
+# least as many of its groups, is that hat's: a group name in common does not
+# claim it.
 find_hat_window() {
-    local hat="$1" host w t hats
+    local hat="$1" host w t r hats shared="" tree=""
     host=$(cfg --arg l "$hat" '.hats[$l].ssh // empty')
     # The hat itself, and every enabled hat on its destination, sorted.
     if [[ -n "$host" ]]; then
@@ -2225,6 +2297,14 @@ find_hat_window() {
     else
         hats="$hat"
     fi
+
+    # Session names a hat here shares with a hat on another server.
+    [[ -z "$host" ]] || shared=$(cfg --arg h "$host" '. as $c
+        | [.groups[]? | ($c.hats[.hat // ""] // {}) as $ht
+           | select(($ht.disabled | not) and ($ht.ssh // "") != "")
+           | {on: $ht.ssh, s: (.sessions // {} | keys_unsorted[])}]
+        | group_by(.s)[] | select((map(.on) | unique | length) > 1 and any(.[]; .on == $h)) | .[0].s') || shared=""
+    [[ -z "$shared" ]] || tree=$(cmux_tree)
 
     # One awk scores every window: hundreds of greps, one per title per window,
     # were most of the time a sync spent finding its windows. Ties go to the
@@ -2242,6 +2322,15 @@ find_hat_window() {
                 | select(.value.hat == $l and (.value.managed | not)) | (.value.name // .key)' \
                 | while IFS= read -r w; do printf 'mine\t%s\t%s\n' "$t" "$w"; done
         done <<<"$hats"
+        [[ -z "$host" ]] || cfg --arg h "$host" '. as $c | .groups | to_entries[]
+            | .value.hat as $x | ($c.hats[$x // ""] // {}) as $ht
+            | select(($ht.disabled | not) and ($ht.ssh // "") != "" and $ht.ssh != $h)
+            | ["rhost", $x, $ht.ssh], (.value.sessions // {} | keys_unsorted[] | ["rwant", $x, .]),
+              (select(.value.managed | not) | ["rmine", $x, (.value.name // .key)])
+            | join("\t")'
+        while IFS= read -r t; do
+            [[ -z "$t" ]] || printf 'shared\t%s\n' "$t"
+        done <<<"$shared"
         for w in $(window_ids); do
             printf 'win\t%s\n' "$w"
             while IFS= read -r t; do
@@ -2253,22 +2342,49 @@ find_hat_window() {
                 [[ -z "$t" ]] || printf 'group\t%s\t%s\n' "$w" "$t"
             done <<<"$(groups_in_window "$w")"
         done
+        while IFS= read -r t; do
+            [[ -n "$t" ]] || continue
+            while IFS=$'\t' read -r w _; do
+                [[ -z "$w" ]] || printf 'own\t%s\t%s\n' "$w" "$t"
+            done <<<"$(mirrored_ws "$host" "$t" "$tree")"
+            while IFS= read -r r; do
+                [[ -n "$r" ]] || continue
+                while IFS=$'\t' read -r w _; do
+                    [[ -z "$w" ]] || printf 'rown\t%s\t%s\t%s\n' "$w" "$t" "$r"
+                done <<<"$(mirrored_ws "$r" "$t" "$tree")"
+            done <<<"$(session_rivals "$host" "$t")"
+        done <<<"$shared"
     } | AWK_HAT="$hat" awk -F '\t' '
         BEGIN { me = ENVIRON["AWK_HAT"] "" }
+        function session(w, t,   i, h) {
+            for (i = 1; i <= nh; i++) { h = hats[i]
+                if (index(t, h "-") == 1) { score[h, w] += 5; sess[h, w] = 1 }
+                if ((h, t) in want) { score[h, w] += 10; sess[h, w] = 1 } }
+        }
         $1 == "hat"   { hats[++nh] = $2; next }
         $1 == "want"  { want[$2, $3] = 1; next }
         $1 == "mine"  { mine[$2, $3] = 1; next }
+        $1 == "shared" { shared[$2] = 1; next }
+        $1 == "rwant" { rwant[$2, $3] = 1; rivals[$2] = 1; next }
+        $1 == "rhost" { rhost[$2] = $3; next }
+        $1 == "rown"  { for (r in rivals) if (rhost[r] == $4 && (r, $3) in rwant) rs[r, $2]++
+                        next }
+        $1 == "rmine" { rmine[$2, $3] = 1; next }
+        $1 == "own"   { session($2, $3); next }
         $1 == "win"   { order[++n] = $2; next }
-        $1 == "title" { for (i = 1; i <= nh; i++) { h = hats[i]
-                            if (index($3, h "-") == 1) score[h, $2] += 5
-                            if ((h, $3) in want) score[h, $2] += 10
+        $1 == "title" { if (!($3 in shared)) {
+                            session($2, $3)
+                            for (r in rivals) if ((r, $3) in rwant) rs[r, $2]++ }
+                        for (r in rivals) if ((r, $3) in rmine && !((r, $2, $3) in rn)) { rn[r, $2, $3] = 1; rg[r, $2]++ }
+                        for (i = 1; i <= nh; i++) { h = hats[i]
                             # Between siblings only: a header workspace cmux
                             # kept for one of the hat'\''s groups, as after a
                             # restart. Alone, a title is too weak to claim a
                             # window with, so a hat with no sibling ignores it.
                             if (nh > 1 && (h, $3) in mine) named[h, $2, $3] = 1 }
                         next }
-        $1 == "group" { for (i = 1; i <= nh; i++) { h = hats[i]
+        $1 == "group" { for (r in rivals) if ((r, $3) in rmine && !((r, $2, $3) in rn)) { rn[r, $2, $3] = 1; rg[r, $2]++ }
+                        for (i = 1; i <= nh; i++) { h = hats[i]
                             if ((h, $3) in mine) { score[h, $2] += 1; named[h, $2, $3] = 2 } }
                         next }
         END { # Each of a hat'\''s groups counts once per window, as a group or
@@ -2278,6 +2394,16 @@ find_hat_window() {
               for (k in named) { split(k, p, SUBSEP)
                   groups[p[1], p[2]]++
                   if (named[k] == 1) score[p[1], p[2]] += 1 }
+              # A window of a hat on another server, where a hat here has
+              # nothing but names of groups, is no window of the hat here.
+              for (r in rivals) {
+                  w = ""; ms = 0
+                  for (i = 1; i <= n; i++) if (rs[r, order[i]] + 0 > ms) { ms = rs[r, order[i]]; w = order[i] }
+                  if (w == "") continue
+                  for (j = 1; j <= nh; j++) { h = hats[j]
+                      g = 0; for (k in named) { split(k, p, SUBSEP); if (p[1] == h && p[2] == w) g++ }
+                      if (!((h, w) in sess) && rg[r, w] + 0 >= g) { score[h, w] = 0; groups[h, w] = 0 } }
+              }
               # A hat with no sibling: the window it scores highest in.
               best = ""; bs = 0
               if (nh == 1) {
@@ -2740,17 +2866,17 @@ hide_snooze_box() {
 }
 
 wait_for_workspace() {
-    # wait_for_workspace <title> <window> [tries] -> prints ref
-    local title="$1" win="$2" tries="${3:-40}" ref="" i
+    # wait_for_workspace <title> <window> [tries] [host] -> prints ref
+    local title="$1" win="$2" tries="${3:-40}" host="${4:-}" ref="" i
     for ((i = 0; i < tries; i++)); do
-        ref=$(workspace_ref_by_title "$title" "$win")
+        ref=$(workspace_ref_by_title "$title" "$win" "$host")
         [[ -n "$ref" ]] && break
         # the mirror may have landed in another window; pull it over
-        ref=$(workspace_ref_by_title "$title")
+        ref=$(workspace_ref_by_title "$title" "" "$host")
         if [[ -n "$ref" ]]; then
             cmux_change move-workspace-to-window --workspace "$ref" --window "$win" >/dev/null 2>&1 || true
             sleep 0.3
-            ref=$(workspace_ref_by_title "$title" "$win")
+            ref=$(workspace_ref_by_title "$title" "$win" "$host")
             [[ -n "$ref" ]] && break
         fi
         sleep 0.25
@@ -7296,7 +7422,7 @@ cmd_new() {
     gref=$(ensure_cmux_group "$group" "$win")
     mirror_hat "$hat" "$win" "$session"
 
-    wref=$(wait_for_workspace "$session" "$win")
+    wref=$(wait_for_workspace "$session" "$win" "" "$host")
     if [[ -z "$wref" ]]; then
         warn "tmux session '$session' is running on $host, but cmux has not mirrored it"
         warn "the session and the config entry are both fine - retry with: hatter new $session"
@@ -7855,7 +7981,7 @@ cmd_wake() {
     have_cmux || return 0
     # A workspace made again is not in cmux yet: new mirrors and records it.
     win=$(find_hat_window "$hat")
-    if [[ "$made" == 1 || -z "$win" || -z "$(workspace_ref_by_title "$session" "$win")" ]]; then
+    if [[ "$made" == 1 || -z "$win" || -z "$(workspace_ref_by_title "$session" "$win" "$(hat_ssh "$hat")")" ]]; then
         from_tty "$0" new "$session" --hat "$hat" || warn "could not bring '$session' into cmux: hatter new $session --focus"
     fi
     return 0
@@ -8881,7 +9007,7 @@ remirror_session() {
     local hat="$1" host="$2" session="$3" win="" ws="" w
     # Where it is now: its window, its group, and its neighbour in that group.
     for w in ${4:-$(window_ids)}; do
-        ws=$(workspace_ref_by_title "$session" "$w")
+        ws=$(workspace_ref_by_title "$session" "$w" "$host")
         if [[ -n "$ws" ]]; then win="$w"; break; fi
     done
     [[ -n "$ws" ]] || die "'$session' is not open in cmux. 'hatter restore $hat' opens it."
@@ -8914,10 +9040,10 @@ remirror_session() {
     # for the re-mirrored one.
     local i
     for ((i = 0; i < 20; i++)); do
-        [[ -z "$(workspace_ref_by_title "$session" "$win")" ]] && break
+        [[ -z "$(workspace_ref_by_title "$session" "$win" "$host")" ]] && break
         sleep 0.25
     done
-    [[ -z "$(workspace_ref_by_title "$session" "$win")" ]] \
+    [[ -z "$(workspace_ref_by_title "$session" "$win" "$host")" ]] \
         || die "cmux still shows '$session' after closing it - nothing was re-mirrored"
 
     # From here the workspace is closed, so every way out says how to get it back.
@@ -8925,7 +9051,7 @@ remirror_session() {
     cmux ssh-tmux $host"
     mirror_hat "$hat" "$win" "$session" || die "re-mirroring failed. $back"
     local new
-    new=$(wait_for_workspace "$session" "$win")
+    new=$(wait_for_workspace "$session" "$win" "" "$host")
     [[ -n "$new" ]] || die "'$session' did not come back into cmux. $back"
     hide_snooze_box >/dev/null
 
@@ -9510,7 +9636,7 @@ find_focus() {
     cmux_alive || return 1
     win=$(find_hat_window "$hat")
     [[ -n "$win" ]] || return 1
-    wref=$(workspace_ref_by_title "$session" "$win")
+    wref=$(workspace_ref_by_title "$session" "$win" "$dest")
     [[ -n "$wref" ]] || return 1
     surface=$(cmux_pane_map "$dest" "$session" | jq -r --arg w "$wid" \
         '.panes[]? | select(.window_id == $w) | .surface_id' 2>/dev/null | head -n 1) || surface=""
@@ -9626,7 +9752,7 @@ find_show_tab() {
     fi
     # A workspace cmux does not show yet is mirrored, and recorded, by new.
     win=$(find_hat_window "$hat")
-    if [[ -z "$win" || -z "$(workspace_ref_by_title "$session" "$win")" ]]; then
+    if [[ -z "$win" || -z "$(workspace_ref_by_title "$session" "$win" "$(hat_ssh "$hat")")" ]]; then
         from_tty "$0" new "$session" --hat "$hat" || warn "could not bring '$session' into cmux: hatter new $session --focus"
     fi
     # The new tab takes a moment to show up in the mirror: wait for cmux to map
@@ -12725,8 +12851,8 @@ cmd_rename() {
     local wref="" win
     win=$(find_hat_window "$hat" 2>/dev/null || true)
     if [[ -n "$win" ]]; then
-        wref=$(workspace_ref_by_title "$new" "$win")
-        [[ -z "$wref" ]] && wref=$(workspace_ref_by_title "$old" "$win")
+        wref=$(workspace_ref_by_title "$new" "$win" "$(hat_ssh "$hat")")
+        [[ -z "$wref" ]] && wref=$(workspace_ref_by_title "$old" "$win" "$(hat_ssh "$hat")")
     fi
     if [[ -n "$wref" ]]; then
         cmux_change rename-workspace --workspace "$wref" "$new" >/dev/null 2>&1 || true
@@ -13321,7 +13447,7 @@ cmd_group() {
             first=$(cfg --arg g "$name" '.groups[$g].sessions // {} | keys_unsorted[]')
             if [[ -n "$first" ]]; then
                 [[ "$first" == "$tname" || "$first" == "$hat-$tname" ]] || return 0
-                [[ -z "$(workspace_ref_by_title "$first" "$win")" ]] || return 0
+                [[ -z "$(workspace_ref_by_title "$first" "$win" "$(hat_ssh "$hat")")" ]] || return 0
             elif [[ "$tname" == -* ]]; then
                 warn "a workspace name cannot start with '-', so '$name' was left empty"
                 return 0
@@ -13427,6 +13553,7 @@ settle_siblings() {
 
     while IFS=$'\x1f' read -r id title to owner there; do
         [[ -n "$id" ]] || continue
+        ! workspace_foreign "$host" "$title" "$id" </dev/null || continue
         if cmux_change move-workspace-to-window --workspace "$id" --window "$to" >/dev/null 2>&1 </dev/null; then
             self_move_note "$id"
             echo "  $owner / $title: moved from $there's window to its own" >&2
@@ -13697,7 +13824,13 @@ settle_ungrouped() {
         | ($live | split("\n")) as $l
         | .workspaces[]?
         | select((.id as $i | $in | index($i) | not) and (.title as $t | $l | index($t)) and $rec[.title] != null)
-        | [.id, $rec[.title]] | join("\u001f")' <<<"$ws_json")
+        | [.id, $rec[.title], .title] | join("\u001f")' <<<"$ws_json")
+    # Not one another server's session of the same name put there (#454).
+    if [[ -n "$placed" ]]; then
+        placed=$(while IFS=$'\x1f' read -r ref g s; do
+                     workspace_foreign "$host" "$s" "$ref" </dev/null || printf '%s\037%s\n' "$ref" "$g"
+                 done <<<"$placed")
+    fi
     while IFS= read -r g; do
         [[ -z "$g" ]] && continue
         ids=$(AWK_G="$g" awk -F '\037' '($2 "") == (ENVIRON["AWK_G"] "") { print $1 }' <<<"$placed")
@@ -14491,7 +14624,10 @@ hat_missing() {
                     || printf '%s\037pinned tab %s closed\n' "$session" "$pin"
             done < <(cfg --arg g "$group" --arg s "$session" \
                         '.groups[$g].sessions[$s].windows[]? | select(.pinned and (.reopened | not)) | .name')
-            if [[ -n "$win" ]] && ! grep -qxF "$session" <<<"$titles"; then
+            # A name another server has too may be that server's workspace (#454).
+            if [[ -n "$win" ]] && { ! grep -qxF "$session" <<<"$titles" \
+                || { [[ -n "$(session_rivals "$host" "$session" </dev/null)" ]] \
+                     && [[ -z "$(workspace_ref_by_title "$session" "$win" "$host" </dev/null)" ]]; }; }; then
                 printf '%s\037not mirrored\n' "$session"
             fi
         done < <(cfg --arg g "$group" '.groups[$g].sessions | keys_unsorted[]?')
@@ -14743,7 +14879,7 @@ cmd_restore() {
                     echo "  skip $hat / $display / $session (also recorded in $(group_display "$home"), which restores it)"
                     continue
                 fi
-                wref=$(wait_for_workspace "$session" "$win" 20)
+                wref=$(wait_for_workspace "$session" "$win" 20 "$host")
                 if [[ -z "$wref" ]]; then
                     warn "no workspace appeared for '$session'"
                     continue
@@ -15723,10 +15859,17 @@ watch_adopt_run() {
         focus_restore
         return 0
     fi
-    # By title, but not the local one: it can carry the same name.
+    # By title, but not the local one: it can carry the same name. Nor another
+    # server's session of that name (#454).
+    local rivals
+    rivals=$(session_rivals "$(hat_ssh "$hat")" "$name" </dev/null) || rivals=""
     new=$(cmux_json workspace list --window "$win" 2>/dev/null </dev/null \
         | jq -r --arg t "$name" --arg id "$(upper "$id")" \
-            'first(.workspaces[]? | select(.title == $t and ((.id | ascii_upcase) != $id)) | .id) // empty' 2>/dev/null || true)
+            '.workspaces[]? | select(.title == $t and ((.id | ascii_upcase) != $id)) | .id' 2>/dev/null || true)
+    if [[ -n "$new" && -n "$rivals" ]]; then
+        new=$(workspace_pick "$(hat_ssh "$hat")" "$name" "$rivals" <<<"$new")
+    fi
+    new="${new%%$'\n'*}"
     # Only within the group it was in: anywhere else, a move could take the
     # new one out of the group `hatter new` put it in.
     if [[ -n "$new" && -n "$gkey" ]]; then
@@ -22548,6 +22691,10 @@ shows it keeps it (else the first hat by name); the config is backed up
 first. A session two real groups record is yours to settle: it is moved
 between no windows until it is in one group (`hatter new <session> --group
 <name>`), and sync says so once.
+
+Hats on different servers may each have a session of the same name. Such a
+workspace belongs to the hat whose server cmux mirrors it from, whatever window
+it is in, and its name alone never makes a window one hat's or the other's.
 
 Disabling a hat keeps its shape and ends what runs in it. It syncs first, so
 the config holds the hat's groups, workspaces and tabs as they are now; asks
