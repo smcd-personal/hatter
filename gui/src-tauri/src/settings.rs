@@ -25,11 +25,16 @@ pub const REFRESH_MAX: u64 = 600;
 /// rows. Each key works whichever app is in front.
 pub const KEY_ACTIONS: &[(&str, &[&str])] = &[("next", &["next"]), ("back", &["back"])];
 
-/// The keys at first: Control-Option-Command on macOS, where that is the
-/// usual home for keys of one's own, and Control-Alt-Shift elsewhere, since
-/// Windows keeps the Windows key's for itself.
+/// The keys at first: Option-Command on macOS, taking two of cmux's own keys
+/// on purpose (docs/gui.md says which), and Control-Alt-Shift elsewhere,
+/// since Windows keeps the Windows key's for itself.
 pub fn default_keys() -> Vec<(String, String)> {
-    let m = if cfg!(target_os = "macos") { "Ctrl+Alt+Cmd" } else { "Ctrl+Alt+Shift" };
+    default_keys_on(cfg!(target_os = "macos"))
+}
+
+/// The default keys on macOS or elsewhere, so a test on either sees both.
+fn default_keys_on(mac: bool) -> Vec<(String, String)> {
+    let m = if mac { "Alt+Cmd" } else { "Ctrl+Alt+Shift" };
     vec![("next".into(), format!("{m}+N")), ("back".into(), format!("{m}+B"))]
 }
 
@@ -41,7 +46,7 @@ pub fn parse_key(s: &str) -> Result<Option<Shortcut>, String> {
     }
     s.parse::<Shortcut>()
         .map(Some)
-        .map_err(|e| format!("{s:?} is not a key hatter can use ({e}); write it like Ctrl+Alt+Cmd+N"))
+        .map_err(|e| format!("{s:?} is not a key hatter can use ({e}); write it like {}", default_keys()[0].1))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -246,11 +251,22 @@ mod tests {
     }
 
     #[test]
-    fn the_default_keys_parse() {
-        for (a, k) in default_keys() {
-            assert!(parse_key(&k).unwrap().is_some(), "{a}: {k}");
+    fn the_default_keys_on_each_system() {
+        for (mac, next, back) in [(true, "Alt+Cmd+N", "Alt+Cmd+B"), (false, "Ctrl+Alt+Shift+N", "Ctrl+Alt+Shift+B")] {
+            let keys = default_keys_on(mac);
+            assert_eq!(keys, vec![("next".into(), next.into()), ("back".into(), back.into())], "mac: {mac}");
+            for (a, k) in &keys {
+                assert!(parse_key(k).unwrap().is_some(), "{a}: {k}");
+            }
+            assert_eq!(keys.len(), KEY_ACTIONS.len());
         }
-        assert_eq!(default_keys().len(), KEY_ACTIONS.len());
+        assert_eq!(default_keys(), default_keys_on(cfg!(target_os = "macos")));
+    }
+
+    #[test]
+    fn a_refused_key_shows_this_systems_default_as_the_example() {
+        let e = parse_key("Ctrl+Nonsense").unwrap_err();
+        assert!(e.ends_with(&format!("write it like {}", default_keys()[0].1)), "{e}");
     }
 
     #[test]

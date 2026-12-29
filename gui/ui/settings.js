@@ -130,7 +130,7 @@
       row("On close", tray, "Off: closing the window quits hatter."),
       el("h3", "settings-section", "Keys"),
       row("Anywhere", keys, "These work whichever app is in front. Write a key like " +
-          (mac ? "Ctrl+Alt+Cmd+N" : "Ctrl+Alt+Shift+N") + "; leave it empty to turn it off."),
+          (mac ? "Alt+Cmd+N" : "Ctrl+Alt+Shift+N") + "; leave it empty to turn it off."),
       msg);
   }
 
