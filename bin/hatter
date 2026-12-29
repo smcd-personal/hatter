@@ -18,7 +18,7 @@ set -euo pipefail
 
 # Every pull request that changes hatter raises this. Which part to raise:
 # CONTRIBUTING.md, "The version".
-HATTER_VERSION=0.67.1
+HATTER_VERSION=0.67.2
 
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/hatter"
 CONFIG="$CONFIG_DIR/config.json"
@@ -13963,11 +13963,13 @@ seen_record() {
 # end was a close, not a restart. With nothing to go on (an old tmux, a first
 # pass with no record yet) it proves nothing, and sync falls back to counting.
 seen_ended() {
-    local f
-    [[ -z "$2" ]] && return 0
-    f=$(seen_file "$1")
-    [[ -e "$f" ]] || return 0
-    grep -qxF -- "$2"$'\t'"$3" "$f" 2>/dev/null
+    [[ -n "$2" && -e "$(seen_file "$1")" ]] || return 0
+    seen_here "$@"
+}
+# seen_here <host> <instance> <session>: the same, but only on a record that
+# says so; nothing to go on is a no.
+seen_here() {
+    [[ -n "$2" ]] && grep -qxF -- "$2"$'\t'"$3" "$(seen_file "$1")" 2>/dev/null
 }
 # seen_now <host> <session>: record a session just made, so that one which
 # ends before the next sync is known to have run here. Best effort.
@@ -14248,7 +14250,7 @@ sync_once() {
     pids=()
 
     # Work out the new config, all in memory, saying what was found.
-    local patch='{}' adopt="" forget="" w host gname gkey order recorded owner wjson seen ukey shown_in="" stale="" read_hats=""
+    local patch='{}' adopt="" forget="" ended="" w host gname gkey order recorded owner wjson seen ukey shown_in="" stale="" read_hats=""
     local lives=() wjsons=() gjsons=() wsjsons=() insts=() inst
     for ((i = 0; i < n; i++)); do
         hat="${hats[$i]}" w="${wins[$i]}" host="${hosts[$i]}"
@@ -14387,8 +14389,15 @@ sync_once() {
         # The recorded sessions cmux did not show in any of this hat's groups.
         # Not being in cmux is not being gone: closing a mirrored workspace only
         # detaches it, and its session runs on. One still running keeps its
-        # entry; only one gone from the server as well is dropped. A group cmux
-        # does not show at all is not rewritten, so its entries stay as they were.
+        # entry; only one gone from the server as well is dropped.
+        #
+        # That goes for a group cmux does not show too: cmux removes a group
+        # with its last workspace, so an only session that ended would else stay
+        # recorded, and come back with each restore (#456). Such a group is not
+        # in the patch, so what it loses is listed in $ended. With no sign of
+        # the group in cmux either, "no record yet" is not enough there: the
+        # session must be on record as having run on this tmux server. And cmux
+        # must have been read, or every group would look like one it lacks.
         #
         # A server part-way through coming back from a reboot runs only some of
         # its sessions, and dropping the rest would forget them for good. So when
@@ -14405,7 +14414,7 @@ sync_once() {
                          collapsed: ($cur.collapsed // false), sessions: {}}' <<<"$patch")
         fi
 
-        local rg rs rn shown grouped place total=0 running=0 drops=0 hold=0 unseen=""
+        local rg rs rn shown grouped place total=0 running=0 drops=0 hold=0 unseen="" gone="" evidence
         shown=$(jq -r '.workspaces[]?.title // empty' <<<"$ws_json")
         grouped=$(jq -r --argjson ws "$ws_json" '
             ($ws.workspaces | map({key: .id, value: (.title // "")}) | from_entries) as $t
@@ -14418,9 +14427,15 @@ sync_once() {
             grep -qxF -- "$rs" <<<"$live" && running=$((running + 1))
             grep -qxF -- "$rs" <<<"$seen" && continue
             unseen+="$rg"$'\x1f'"$rs"$'\n'
-            if ! grep -qxF -- "$rs" <<<"$live" && jq -e --arg g "$rg" 'has($g)' <<<"$patch" >/dev/null \
-               && seen_ended "$host" "$inst" "$rs"; then
+            grep -qxF -- "$rs" <<<"$live" && continue
+            evidence=seen_ended
+            if ! jq -e --arg g "$rg" 'has($g)' <<<"$patch" >/dev/null; then
+                [[ "$cmux_read" == 1 ]] || continue
+                evidence=seen_here
+            fi
+            if "$evidence" "$host" "$inst" "$rs"; then
                 drops=$((drops + 1))
+                gone+="$rg"$'\x1f'"$rs"$'\n'
             fi
         done < <(cfg --arg l "$hat" '
             .groups | to_entries[] | select(.value.hat == $l)
@@ -14435,17 +14450,20 @@ sync_once() {
             [[ -z "$rs" ]] && continue
             place=$(session_place "$rs" "$live" "$shown" "$grouped")
             rn=$(group_display "$rg")
-            jq -e --arg g "$rg" 'has($g)' <<<"$patch" >/dev/null || {
-                [[ "$place" == "not running" ]] || echo "  $hat / $rn / $rs  kept ($place)"
-                continue
-            }
-            if [[ "$place" == "not running" ]] && ! seen_ended "$host" "$inst" "$rs"; then
-                place="not running, and never ran on this tmux server: restarted?"
-            elif [[ "$place" == "not running" && "$hold" == 0 ]]; then
-                echo "  $hat / $rn / $rs  dropped (not running)"
-                continue
+            if [[ "$place" == "not running" ]]; then
+                if grep -qxF -- "$rg"$'\x1f'"$rs" <<<"$gone"; then
+                    if [[ "$hold" == 0 ]]; then
+                        echo "  $hat / $rn / $rs  dropped (not running)"
+                        ended+="$rg"$'\x1f'"$rs"$'\n'
+                        continue
+                    fi
+                elif ! seen_ended "$host" "$inst" "$rs"; then
+                    place="not running, and never ran on this tmux server: restarted?"
+                fi
             fi
             echo "  $hat / $rn / $rs  kept ($place)"
+            # A group cmux does not show is not rewritten: it is as it was.
+            jq -e --arg g "$rg" 'has($g)' <<<"$patch" >/dev/null || continue
             # It goes back where the config had it among the sessions this
             # pass recorded, not at the end: put at the end, a workspace cmux
             # had let go of moved down its group once sync put it back (#341).
@@ -14470,17 +14488,21 @@ sync_once() {
         # group when its last workspace closes, and the session may run on.
         # Unassigned is left to PRUNE_UNASSIGNED. A window whose groups could
         # not be read says nothing about what is gone, and nor does one that
-        # shows no group at all: cmux just restarted, or the window is new.
-        if [[ "$gread" == 1 ]] && jq -e '(.groups // []) | length > 0' <<<"$groups_json" >/dev/null; then
+        # shows no group at all (cmux just restarted, or the window is new),
+        # unless the group's last session was dropped just above.
+        if [[ "$gread" == 1 ]]; then
             while IFS= read -r rg; do
                 [[ -z "$rg" ]] && continue
                 forget+="$rg"$'\n'
                 echo "  $hat / $(group_display "$rg")  forgotten (empty, and no longer in cmux)"
-            done < <(cfg --arg l "$hat" --argjson cm "$groups_json" --argjson p "$patch" '
+            done < <(cfg --arg l "$hat" --argjson cm "$groups_json" --argjson p "$patch" --arg ended "$ended" '
                 [$cm.groups[]?.name] as $shown
+                | ($ended | split("\n") | map(select(. != "") | split("\u001f"))) as $en
                 | .groups | to_entries[]
                 | select(.value.hat == $l and (.value.managed | not))
-                | select((.value.sessions // {}) | length == 0)
+                | .key as $k | [$en[] | select(.[0] == $k) | .[1]] as $gone
+                | select(((.value.sessions // {} | keys_unsorted) - $gone) == [])
+                | select(($shown | length) > 0 or ($gone | length) > 0)
                 | select((.value.name // .key) as $n | $shown | index($n) | not)
                 | select(.key as $k | $p | has($k) | not)
                 | .key')
@@ -14527,8 +14549,11 @@ sync_once() {
         [[ -n "$gname" ]] && register_group "$gname" "$hat"
     done <<<"$adopt"
     jq_write --argjson p "$patch" --argjson f "$(printf '%s' "$forget" | jq -R . | jq -sc .)" \
+        --arg ended "$ended" \
         --argjson st "$(printf '%s' "$stale" | jq -R 'select(length > 0) | split("\u001f") | {g: .[0], s: .[1]}' | jq -sc .)" '
-        reduce $f[] as $k (.; del(.groups[$k]))
+        reduce ($ended | split("\n")[] | select(. != "") | split("\u001f")) as $x (.;
+            del(.groups[$x[0]].sessions[$x[1]]))
+        | reduce $f[] as $k (.; del(.groups[$k]))
         | reduce ($p | to_entries[]) as $e (.;
             .groups[$e.key].color       = $e.value.color
             | .groups[$e.key].icon      = $e.value.icon
@@ -18005,7 +18030,7 @@ watch_queue() {
 }
 
 watch_act() {
-    local w sf mtime
+    local w sf mtime signin="$sync"
     watch_wake_tick
     watch_probe
     if [[ "$heal_all" == 1 ]]; then
@@ -18016,7 +18041,10 @@ watch_act() {
         done < <(printf '%s' "$heals" | sort -u)
     fi
     heals=""; heal_all=0
-    watch_signin
+    # It may restore a hat, and a restore makes again whatever the config
+    # records: with a sync owed, that comes first (below), or a session
+    # someone closed, and that ended, would come back (#456).
+    [[ "$sync" == 1 ]] || watch_signin
     watch_ready
     watch_working
     watch_adopt
@@ -18043,6 +18071,7 @@ watch_act() {
         watch_gap_check
     fi
     watch_sync
+    [[ "$signin" == 0 ]] || watch_signin
     sync=0
     return 0
 }
@@ -22892,14 +22921,15 @@ A group is forgotten once cmux no longer shows it and it records no session:
 "forgotten (empty, and no longer in cmux)". So deleting an empty group in cmux
 is enough, and restore does not make it again. A group cmux no longer shows
 that still records a session is kept, since cmux also drops a group when its
-last workspace closes.
+last workspace closes. Once that session has ended, its entry is dropped like
+any other, and the group with it.
 
 A session that is not running is dropped only if sync saw it running on the
 tmux server running now: then it ended, rather than being lost when the server
 restarted. One that ran only on an earlier server is kept, "never ran on this
 tmux server", until a restore brings it back or `hatter rm` forgets it. With a
 tmux too old to say which server it is, or no record yet, sync falls back to
-counting.
+counting, and keeps a session whose group cmux does not show.
 
 A server still coming back from a reboot may run only some of its sessions.
 So when none of a hat's recorded sessions is running, or more than half of

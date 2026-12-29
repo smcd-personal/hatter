@@ -294,7 +294,7 @@ hatter_in sync || true
 expect "sync: with no recorded session running, none is dropped" \
     "$(yes_if has_all G dev-a dev-c)"
 # Nothing recorded runs, though no more than half would go: G's two are down,
-# and H's three, which cmux does not show, are not counted as going.
+# and H's three, which cmux does not show and nothing saw run, are not counted.
 setup none-few
 jq '.groups.G.sessions = {"dev-a": {"windows": []}, "dev-b": {"windows": []}}
     | .groups.H.sessions = {"dev-h1": {}, "dev-h2": {}, "dev-h3": {}}' \
@@ -350,7 +350,7 @@ hatter_in sync || true
 grep -vx dev-d "$d/server" > "$d/s" && mv "$d/s" "$d/server"; touch "$d/bump"
 hatter_in sync || true
 expect "sync: a pass that starts again still drops the session that ended" \
-    "$(yes_if all_of hasnt G dev-d -- says "reading it again" -- lacks "never ran on this tmux server")"
+    "$(yes_if all_of hasnt G dev-d -- says "reading it again" -- lacks "dev-d  kept")"
 
 # Held back by the count, a session keeps its evidence for a later pass.
 setup held
@@ -381,6 +381,84 @@ expect "new: a session just made is recorded as having run here" \
     "$(yes_if grep -qx "$(printf '100.1\tdev-new')" "$d/state/hatter/seen.dev@example.com")"
 expect "...beside what ran there before" \
     "$(yes_if grep -qx "$(printf '100.1\tdev-c')" "$d/state/hatter/seen.dev@example.com")"
+
+# --- sync: an ended session whose group cmux no longer shows (#456) ------------
+# cmux removes a group with its last workspace, so H, whose only session is
+# dev-h, is not in the window. That says nothing about dev-h itself: it is
+# dropped, and H forgotten, on the same evidence as any other session.
+ALLH="${ALL7}dev-h\n"
+end_h() { grep -vx dev-h "$d/server" > "$d/s" && mv "$d/s" "$d/server"; }
+# seen_all <case>: a first pass with all seven running on tmux server 100.1.
+seen_all() {
+    setup "$1"
+    echo 100.1 > "$d/server-id"; printf "$ALLH" > "$d/server"
+    hatter_in sync || true
+}
+seen_all sole-ended
+expect "sync: the only session of a group cmux does not show is kept while it runs" \
+    "$(yes_if all_of has H dev-h -- says "dev / H / dev-h  kept (running, not in cmux)")"
+end_h; hatter_in sync || true
+expect "sync: ...and dropped once it has ended" \
+    "$(yes_if all_of says "dev / H / dev-h  dropped (not running)" -- lacks "none is dropped")"
+expect "sync: ...and its group is forgotten in the same pass" \
+    "$(yes_if all_of group_gone H -- says "dev / H  forgotten (empty, and no longer in cmux)")"
+expect "sync: ...so nothing records it for a restore, or for the server, to bring back" \
+    "$(yes_if bash -c '! grep -q dev-h "$1" && ! grep -qx dev-h "$2" && grep -qx dev-a "$2"' _ \
+                  "$d/home/.config/hatter/config.json" "$d/told")"
+expect "sync: ...and the rest is left alone" "$(yes_if has_all G dev-a dev-b dev-c dev-d dev-l "$Q")"
+
+# The same with no group left in the window at all.
+seen_all sole-ended-bare
+echo '{"groups": []}' > "$d/groups.json"
+end_h; hatter_in sync || true
+expect "sync: a group emptied by the drop is forgotten though the window shows no group" \
+    "$(yes_if all_of group_gone H -- has_all G dev-a dev-b dev-c dev-d dev-l "$Q")"
+
+# Another session of the group still runs: only the ended one goes.
+setup sole-ended-of-two
+jq '.groups.H.sessions["dev-h2"] = {"windows": []}' \
+    "$d/home/.config/hatter/config.json" > "$d/c" && mv "$d/c" "$d/home/.config/hatter/config.json"
+echo 100.1 > "$d/server-id"; printf "${ALLH}dev-h2\n" > "$d/server"
+hatter_in sync || true
+end_h; hatter_in sync || true
+expect "sync: a group cmux does not show keeps its session that runs, and loses the one that ended" \
+    "$(yes_if all_of hasnt H dev-h -- has H dev-h2 -- lacks forgotten)"
+
+# The guards. A restarted server: dev-h never ran on the one running now.
+seen_all sole-restarted
+echo 200.2 > "$d/server-id"; end_h
+hatter_in sync || true; hatter_in sync || true
+expect "sync: one lost to a server restart is kept, and sync says why" \
+    "$(yes_if all_of has H dev-h -- lacks forgotten \
+                  -- says "dev-h  kept (not running, and never ran on this tmux server: restarted?)")"
+# No record of it running here: with cmux not showing the group either,
+# nothing says it ended.
+setup sole-no-record
+echo 100.1 > "$d/server-id"; printf "$ALL7" > "$d/server"
+hatter_in sync || true
+expect "sync: one with no record of having run is kept" "$(yes_if all_of has H dev-h -- lacks forgotten)"
+# Too many at once: dev-h counts with the rest.
+seen_all sole-held
+printf "dev-a\ndev-b\ndev-c\n" > "$d/server"        # four of seven end
+hatter_in sync || true
+expect "sync: too many ending at once keeps it too" \
+    "$(yes_if all_of has H dev-h -- has G dev-d -- says "4 of its 7 recorded sessions are not running")"
+# Groups cmux could not read are not groups it does not show.
+seen_all sole-unread
+end_h; STUB_GROUPS_FAIL=1 hatter_in sync || true
+expect "sync: with cmux's groups unreadable, it is kept" "$(yes_if all_of has H dev-h -- lacks forgotten)"
+seen_all sole-down
+cp "$d/home/.config/hatter/config.json" "$d/before.json"
+touch "$d/down"; hatter_in sync || true
+expect "sync: with the server unreachable, it is kept" "$(yes_if unchanged)"
+# A hat on the same server with no window open is not this pass's to judge.
+seen_all sole-sibling
+jq '.hats.ops = {"ssh": "dev@example.com", "remote_dir": "$HOME"}
+    | .groups.O = {"hat": "ops", "sessions": {"dev-h": {"windows": []}}} | del(.groups.H)' \
+    "$d/home/.config/hatter/config.json" > "$d/c" && mv "$d/c" "$d/home/.config/hatter/config.json"
+end_h; hatter_in sync || true
+expect "sync: a group of another hat on the same server is left to that hat" \
+    "$(yes_if all_of has O dev-h -- says "ops: no window open" -- lacks forgotten)"
 
 # One of seven going is a close, not a reboot: dropped.
 setup one-gone

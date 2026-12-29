@@ -269,6 +269,25 @@ out=$( set -euo pipefail
        watch_act; echo "survived" )
 expect "watch_act runs the sign-in check" "$([[ "$out" == *"restore dev"* ]] && echo y || echo n)"
 expect "...under set -euo pipefail, and carries on" "$([[ "$out" == *survived* ]] && echo y || echo n)"
+# A restore makes again whatever the config records. So a layout change that
+# came in is synced first, or a session someone closed, and that ended, would
+# come back (#456). HATTER_WATCH_DRY prints "sync" where the sync would run.
+act_order() {  # act_order <sync> <closes>: what one round did, in order
+    ( set -euo pipefail
+      watch_closed() { echo closed; }
+      heals=""; heal_all=0; sync=$1; closes=$2; WATCH_SIGNIN_LAST=0; WATCH_SIGNIN_DONE=""
+      watch_act 2>&1 ) | grep -xE 'closed|sync|restore dev' | tr '\n' ' '
+}
+expect "a close that came in is looked at and synced before the restore" \
+    "$([[ "$(act_order 1 $'dev-old\tuser')" == "closed sync restore dev " ]] && echo y || echo n)"
+expect "...and so is any other layout change" \
+    "$([[ "$(act_order 1 "")" == "sync restore dev " ]] && echo y || echo n)"
+expect "...with nothing to sync, the restore runs at once" \
+    "$([[ "$(act_order 0 "")" == "restore dev " ]] && echo y || echo n)"
+mkdir "$LOCK_DIR"
+expect "...and while another hatter holds the config, neither runs" \
+    "$([[ -z "$(act_order 1 $'dev-old\tuser')" ]] && echo y || echo n)"
+rmdir "$LOCK_DIR"
 echo me@dev.example.com > "$work/down"
 out=$( set -euo pipefail
        heals=""; heal_all=0; sync=0; WATCH_SIGNIN_LAST=0
