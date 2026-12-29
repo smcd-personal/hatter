@@ -20137,6 +20137,42 @@ edit_readkey() {
     esac
 }
 
+# The key at a screen's menu, where nothing is under way, so the one place the
+# rack can be swapped for a newer one. Questions and "press any key" use
+# edit_readkey: reopening there would drop an action half answered.
+edit_menu_key() {
+    edit_readkey
+    case "$KEY" in q|Q|quit) return 0 ;; esac
+    if rack_updated; then rack_reopen; fi
+    return 0
+}
+
+# Installing hatter replaces the file, and a rack left open would go on syncing
+# and restoring with the old code (#458). As watch_updated is for the watcher,
+# but the rack has no launchd to start it again if the new file is no good: one
+# that is missing, may still be being written, or does not parse is left alone,
+# and looked at again on the next key.
+RACK_SELF=""
+RACK_SELF_MTIME=""
+RACK_REOPENED=""
+rack_updated() {
+    local m
+    [[ -n "$RACK_SELF" && -s "$RACK_SELF" ]] || return 1
+    m=$(lock_mtime "$RACK_SELF")
+    [[ "$m" != 0 && "$m" != "$RACK_SELF_MTIME" ]] || return 1
+    [[ $(( $(date +%s) - m )) -ge 2 ]] || return 1
+    "$BASH" -n "$RACK_SELF" >/dev/null 2>&1
+}
+
+# Become the new rack. exec skips the EXIT trap, so its cleanup is done here;
+# focus went back when the key was read, and the rack holds no lock. The pid
+# stays the same, so the focus record stays this rack's own.
+rack_reopen() {
+    edit_below
+    edit_cleanup
+    HATTER_RACK_REOPENED=1 exec "$BASH" "$RACK_SELF" rack
+}
+
 # One line of input from the terminal, into EDIT_REPLY. Esc cancels: it
 # returns 1 with EDIT_REPLY empty, so a caller drops the whole action with
 # `|| continue`. A blank answer is a normal reply and returns 0. A lone Esc is
@@ -20824,6 +20860,11 @@ edit_top() {
             "a hat is a login (user@host): one ssh connection," \
             "one tmux server, one cmux window." "" \
             "$(edit_detached_banner "$detached" "$cols")"
+        if [[ -n "$RACK_REOPENED" ]]; then
+            edit_warn_line "$(edit_trunc "! hatter is now $HATTER_VERSION: the rack reopened. Press the key again." $((cols - 4)))"
+            printf '\n'
+            RACK_REOPENED=""
+        fi
 
         i=0
         while [[ $i -lt $nh ]]; do
@@ -20864,7 +20905,7 @@ edit_top() {
             "$C_DIM" "$C_R"
         printf '  %sS sync / restore%s\n' "$C_DIM" "$C_R"
 
-        edit_readkey
+        edit_menu_key
 
         # Digits and letters are absolute jumps into their own list, so they are
         # read before edit_nav, whose digit handling counts from the top of the
@@ -21014,7 +21055,7 @@ edit_sync_restore() {
             "$C_B" "$C_R"
 
         edit_keys "s sync   r restore   f force   ! re-probe   q back"
-        edit_readkey
+        edit_menu_key
         edit_below
         case "$KEY" in
             q|Q|quit|left|esc|back|h) return 0 ;;
@@ -21105,7 +21146,7 @@ edit_credential() {
         printf '\n'
         edit_key_line "$G_UPDOWN move   1-9 jump" "$G_RIGHT enter push here   $G_LEFT esc back"
         printf '  %sA push to every hat   X clear this hat   q quit%s\n' "$C_DIM" "$C_R"
-        edit_readkey
+        edit_menu_key
         edit_nav "$KEY" "$n" && continue
         edit_below
         hat="${HATS[$((SEL-1))]:-}"
@@ -21202,7 +21243,7 @@ edit_groups() {
         fi
 
         edit_keys "a add   r rename   d forget   q quit"
-        edit_readkey
+        edit_menu_key
         edit_nav "$KEY" "$n" && continue
         edit_below
         g="${GRPS[$((SEL-1))]:-}"
@@ -21310,7 +21351,7 @@ edit_workspaces() {
         [[ $n -eq 0 ]] && printf '   %s(no workspaces in this group yet - press a)%s\n' "$C_DIM" "$C_R"
 
         edit_keys "a add   r rename   f fix blank   d delete   ! refresh   q quit"
-        edit_readkey
+        edit_menu_key
         edit_nav "$KEY" "$n" && continue
         edit_below
         ws="${WSS[$((SEL-1))]:-}"
@@ -21417,7 +21458,7 @@ edit_tabs() {
             printf '   %s!%s (workspace is not running - go back and use restore)\n' "$C_YL" "$C_R"
 
         edit_keys "a add   r rename   p pin/unpin   d close   ! refresh   q quit"
-        edit_readkey
+        edit_menu_key
         edit_nav "$KEY" "$n" && continue
         edit_below
         idx="${IDXS[$((SEL-1))]:-}"
@@ -21455,6 +21496,10 @@ edit_tabs() {
 
 cmd_rack() {
     [[ -t 0 && -t 1 ]] || die "the rack needs an interactive terminal"
+    RACK_SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+    RACK_SELF_MTIME=$(lock_mtime "$RACK_SELF")
+    RACK_REOPENED="${HATTER_RACK_REOPENED:-}"
+    unset HATTER_RACK_REOPENED
     colour_setup
     EDIT_CACHE=$(mktemp -d "${TMPDIR:-/tmp}/hatter-edit.XXXXXX")
     trap edit_cleanup INT TERM
@@ -22820,6 +22865,10 @@ status reads the same in any terminal theme and with NO_COLOR set.
 Keys are shown at the bottom of each screen. `!` re-probes the servers, `b`
 goes back a level, `q` quits from anywhere. Esc at a question cancels the whole
 action. Takes no options.
+
+A rack left open while hatter is updated reopens on the new version at the next
+key, on the hats screen, and says so. That key is not acted on, except `q`,
+which still quits.
 
 The selected row is shown three ways: a ▸ marker, reverse video, and the
 terminal's cursor, which sits on the marker and stays visible. A screen
