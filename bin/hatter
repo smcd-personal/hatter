@@ -18030,7 +18030,7 @@ watch_queue() {
 }
 
 watch_act() {
-    local w sf mtime
+    local w sf mtime signin="$sync"
     watch_wake_tick
     watch_probe
     if [[ "$heal_all" == 1 ]]; then
@@ -18041,7 +18041,10 @@ watch_act() {
         done < <(printf '%s' "$heals" | sort -u)
     fi
     heals=""; heal_all=0
-    watch_signin
+    # It may restore a hat, and a restore makes again whatever the config
+    # records: with a sync owed, that comes first (below), or a session
+    # someone closed, and that ended, would come back (#456).
+    [[ "$sync" == 1 ]] || watch_signin
     watch_ready
     watch_working
     watch_adopt
@@ -18068,6 +18071,7 @@ watch_act() {
         watch_gap_check
     fi
     watch_sync
+    [[ "$signin" == 0 ]] || watch_signin
     sync=0
     return 0
 }
