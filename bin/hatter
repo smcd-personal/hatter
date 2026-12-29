@@ -20166,10 +20166,13 @@ rack_updated() {
 
 # Become the new rack. exec skips the EXIT trap, so its cleanup is done here;
 # focus went back when the key was read, and the rack holds no lock. The pid
-# stays the same, so the focus record stays this rack's own.
+# stays the same, so the focus record stays this rack's own. The workspace it was
+# launched from goes back under cmux's name for it, where the new one looks: it
+# is how the rack opens on the hat it is in.
 rack_reopen() {
     edit_below
     edit_cleanup
+    [[ -z "$HATTER_LAUNCH_WORKSPACE" ]] || export CMUX_WORKSPACE_ID="$HATTER_LAUNCH_WORKSPACE"
     HATTER_RACK_REOPENED=1 exec "$BASH" "$RACK_SELF" rack
 }
 
@@ -20861,8 +20864,10 @@ edit_top() {
             "one tmux server, one cmux window." "" \
             "$(edit_detached_banner "$detached" "$cols")"
         if [[ -n "$RACK_REOPENED" ]]; then
-            edit_warn_line "$(edit_trunc "! hatter is now $HATTER_VERSION: the rack reopened. Press the key again." $((cols - 4)))"
+            edit_warn_line "$(edit_trunc "! hatter is now $HATTER_VERSION: the rack reopened, and your last key did nothing." $((cols - 4)))"
             printf '\n'
+            # What was typed while it reopened was meant for the old screen.
+            edit_read_pending 4096 >/dev/null
             RACK_REOPENED=""
         fi
 
@@ -21496,7 +21501,7 @@ edit_tabs() {
 
 cmd_rack() {
     [[ -t 0 && -t 1 ]] || die "the rack needs an interactive terminal"
-    RACK_SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+    RACK_SELF=$(update_self) || RACK_SELF=""
     RACK_SELF_MTIME=$(lock_mtime "$RACK_SELF")
     RACK_REOPENED="${HATTER_RACK_REOPENED:-}"
     unset HATTER_RACK_REOPENED

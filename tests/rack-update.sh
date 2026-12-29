@@ -30,9 +30,20 @@ mkdir -p "$work/cfg/hatter" "$work/bin" "$work/home" "$work/tmp"
 cat > "$work/cfg/hatter/config.json" <<'EOF'
 {"version":3,
  "hats":{"alpha":{"ssh":"u@alpha.example.com"},"beta":{"ssh":"u@beta.example.com"}},
- "groups":{"Atlas":{"hat":"alpha","sessions":{"one":{}}}}}
+ "groups":{"Atlas":{"hat":"beta","sessions":{"one":{}}}}}
 EOF
-printf '#!/bin/sh\nexit 1\n' > "$work/bin/cmux"
+# One window, beta's, which the rack is launched from: it opens on beta's row.
+cat > "$work/bin/cmux" <<'EOF'
+#!/bin/sh
+[ "$1" = --id-format ] && shift 2
+case "$1 $2" in
+    "list-windows "*) echo '[{"id":"W1"}]' ;;
+    "tree "*) echo '{"windows":[{"id":"W1","workspaces":[{"id":"LAUNCH","title":"one"}]}]}' ;;
+    "workspace list") echo '{"workspaces":[{"id":"LAUNCH","title":"one"}]}' ;;
+    "workspace-group list") echo '{"groups":[{"name":"Atlas"}]}' ;;
+    *) exit 1 ;;
+esac
+EOF
 printf '#!/bin/sh\necho "{\\"accounts\\": []}"\n' > "$work/bin/cswap"
 printf '#!/bin/sh\nexit 0\n' > "$work/bin/ssh"
 printf '#!/bin/sh\nexit 1\n' > "$work/bin/tmux"
@@ -51,10 +62,11 @@ put 0.0.1 202001010101
 
 loc=$(locale -a 2>/dev/null | grep -i -m1 -E '^(en_US|C)\.utf-?8$' || true)
 T() { tmux -L "$sock" "$@"; }
-T -f /dev/null new-session -d -x 100 -y 40 -s rack \
+# By its bare name, which bash finds on PATH: the rack still has to know its file.
+T -f /dev/null new-session -d -c "$work/home" -x 100 -y 40 -s rack \
     "env -i HOME='$work/home' PATH='$work/bin:/usr/bin:/bin' TERM=xterm-256color LANG='${loc:-C}' \
-     TMPDIR='$work/tmp' XDG_CONFIG_HOME='$work/cfg' HATTER_CSWAP='$work/bin/cswap' \
-     bash '$work/bin/hatter' rack; echo RACK ENDED \$?; sleep 60"
+     TMPDIR='$work/tmp' CMUX_WORKSPACE_ID=LAUNCH XDG_CONFIG_HOME='$work/cfg' HATTER_CSWAP='$work/bin/cswap' \
+     bash hatter rack; echo RACK ENDED \$?; sleep 60"
 sockpath=$(T display-message -p '#{socket_path}')
 
 screen() { T capture-pane -p -t rack; }
@@ -84,7 +96,10 @@ gone() {
 unseen() { [[ "$(screen)" != *"$2"* ]] || fail "$1: saw '$2'"; }
 caches() { find "$work/tmp" -maxdepth 1 -name 'hatter-edit.*' | wc -l | tr -d ' '; }
 
+on() { screen | grep -q "▸.*$2" || { fail "$1: not on $2's row"; screen >&2; }; }
+
 see "opens" "hatter rack 0.0.1" "S sync / restore"
+on "opens" beta
 
 # Not replaced: keys act as ever.
 send Enter; see "no update" "hatter rack 0.0.1" "GROUPS"
@@ -108,10 +123,12 @@ put 0.0.3 202001010303
 send Escape; gone "question cancelled" "new workspace name"
 see "question cancelled" "hatter rack 0.0.1" "WORKSPACES"
 
-# The next menu key reopens the rack, from any level, and is not acted on.
-send d
+# The next menu key reopens the rack, from any level, and is not acted on. Nor is
+# what was typed after it: the 1 would move to alpha.
+send d 1
 see "reopened" "hatter rack 0.0.3" "HATS" "hatter is now 0.0.3: the rack reopened"
 unseen "reopened" "remove one"
+sleep 0.5; on "reopened" beta
 [[ "$(caches)" == 1 ]] || fail "reopened: $(caches) cache directories, not 1"
 
 # Only once: the new rack takes keys, and the note goes.
