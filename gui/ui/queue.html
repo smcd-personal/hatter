@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>hatter: next sessions</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="warmth.js" defer></script>
+  <script src="queue.js" defer></script>
+</head>
+<body class="queue-window">
+  <header class="queue-head">
+    <h1>Next sessions</h1>
+    <span class="spacer"></span>
+    <button id="q-open" class="button" type="button">Open hatter</button>
+  </header>
+  <p id="q-live" class="visually-hidden" role="status" aria-live="polite"></p>
+  <main id="q-body" tabindex="-1" aria-label="The queue"><p class="note">Loading…</p></main>
+  <section id="q-confirm" class="queue-confirm" aria-label="Keep warm" hidden></section>
+  <p id="q-status" class="status" role="status" aria-live="polite"></p>
+  <footer class="queue-foot">
+    <button id="q-next" class="button primary" type="button">Next</button>
+    <button id="q-back" class="button" type="button">Back</button>
+  </footer>
+</body>
+</html>

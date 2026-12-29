@@ -11,7 +11,8 @@ is how CI runs it.
 
     tools/gui-live-shot --out DIR [--app PATH] [--scheme light|dark|both]
 
-Writes DIR/live-hats-<scheme>.png and prints each path. Build the bundle
+Writes DIR/live-hats-<scheme>.png, and DIR/tray-<step>-<scheme>.png of the
+menu bar item (#388), and prints each path. Build the bundle
 first: `cargo tauri build --bundles app` in gui/src-tauri.
 """
 import argparse
@@ -81,6 +82,28 @@ def shoot(app, fake, tmp, scheme, out):
     return png
 
 
+def shoot_tray(app, fake, tmp, out):
+    """The menu bar item at each step, drawn by the app off screen."""
+    made = os.path.join(tmp, "tray")
+    os.makedirs(made)
+    err = os.path.join(tmp, "tray.err")
+    env = {"HATTER_BIN": fake, "HATTER_GUI_TRAY_SHOT": made}
+    binary = os.path.join(app, "Contents", "MacOS", "hatter-gui") if app.endswith(".app") else app
+    with open(err, "w", encoding="utf-8") as f:
+        try:
+            r = subprocess.run([binary], timeout=TIMEOUT, env=dict(os.environ, **env), stdout=f, stderr=f)
+        except subprocess.TimeoutExpired:
+            sys.exit("gui-live-shot: the menu bar pictures took over %ds" % TIMEOUT)
+    names = sorted(os.listdir(made))
+    if r.returncode != 0 or not names:
+        with open(err, encoding="utf-8", errors="replace") as f:
+            sys.stderr.write(f.read()[-2000:])
+        sys.exit("gui-live-shot: the menu bar pictures failed")
+    for n in names:
+        shutil.copy(os.path.join(made, n), os.path.join(out, n))
+    return [os.path.join(out, n) for n in names]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--out", required=True, help="directory for the PNGs")
@@ -99,6 +122,7 @@ def main():
         fake, log = fake_hatter(tmp)
         for scheme in (["light", "dark"] if a.scheme == "both" else [a.scheme]):
             print(shoot(app, fake, tmp, scheme, out))
+        print("\n".join(shoot_tray(app, fake, tmp, out)))
         if os.path.exists(log):
             with open(log, encoding="utf-8") as f:
                 sys.exit("gui-live-shot: the app ran more than reads:\n" + f.read())

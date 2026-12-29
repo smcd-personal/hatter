@@ -21,8 +21,10 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 pub mod actions;
 pub mod armed;
 pub mod panels;
+pub mod queue;
 pub mod settings;
 pub mod shot;
+pub mod traybar;
 pub mod wake;
 use settings::Settings;
 
@@ -673,6 +675,11 @@ struct Prefs {
     problem: Mutex<Option<String>>,
 }
 
+/// The theme the settings ask for now, for a window about to be built.
+fn theme_now(app: &AppHandle) -> Option<Theme> {
+    theme_of(&app.state::<Prefs>().now.lock().expect("settings lock"))
+}
+
 fn theme_of(s: &Settings) -> Option<Theme> {
     match s.theme.as_str() {
         "light" => Some(Theme::Light),
@@ -900,16 +907,6 @@ fn show_main(app: &AppHandle) {
     }
 }
 
-fn toggle_main(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
-        if w.is_visible().unwrap_or(false) {
-            let _ = w.hide();
-        } else {
-            show_main(app);
-        }
-    }
-}
-
 /// The macOS menu bar: the app menu with About and Settings (Command-comma),
 /// Edit for the text fields, View with Refresh, and Window. Windows has no
 /// menu bar; Settings is in the tray menu and on the page.
@@ -969,6 +966,7 @@ pub fn run() {
                 .build(),
         )
         .manage(Keys::default())
+        .manage(queue::Queue::default())
         .invoke_handler(tauri::generate_handler![
             state,
             goto,
@@ -981,9 +979,24 @@ pub fn run() {
             panels,
             panels_ready,
             plan_action,
-            run_action
+            run_action,
+            queue::queue,
+            queue::queue_close,
+            queue::open_main
         ])
         .setup(|app| {
+            // Pictures of the menu bar's steps, with nothing on screen (#388).
+            #[cfg(target_os = "macos")]
+            if let Some(dir) = std::env::var_os("HATTER_GUI_TRAY_SHOT").filter(|d| !d.is_empty()) {
+                app.set_activation_policy(tauri::ActivationPolicy::Prohibited);
+                std::process::exit(match traybar::shots(Path::new(&dir)) {
+                    Ok(_) => 0,
+                    Err(e) => {
+                        eprintln!("hatter tray shot: {e}");
+                        1
+                    }
+                });
+            }
             let shot = shot::from_env().unwrap_or_else(|e| {
                 eprintln!("hatter shot: {e}");
                 std::process::exit(2);
@@ -1052,10 +1065,11 @@ pub fn run() {
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,
+                        rect,
                         ..
                     } = event
                     {
-                        toggle_main(tray.app_handle());
+                        queue::toggle(tray.app_handle(), rect);
                     }
                 });
             // macOS draws the menu bar mark as a template, tinted to the bar;
@@ -1066,6 +1080,7 @@ pub fn run() {
                 tray = tray.icon(icon.clone());
             }
             tray.build(app)?;
+            queue::watch(app.handle());
             // Only macOS draws the plain mark as a template, which the
             // coloured ones stand in for.
             if cfg!(target_os = "macos") {
@@ -1075,6 +1090,12 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == "queue" {
+                if let WindowEvent::Focused(false) = event {
+                    queue::blurred(window.app_handle());
+                }
+                return;
+            }
             // Closing the main window hides it, unless the settings say to
             // quit; the tray icon brings it back. Other windows just close.
             if let WindowEvent::CloseRequested { api, .. } = event {

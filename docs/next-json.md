@@ -8,6 +8,7 @@ cold or Claude Code compacts them, as one JSON document. People have
 hatter next --json                  # the queue, from the tab cmux has focused
 hatter next --json --here <id>      # as seen from that Claude session
 hatter next --json --refresh        # read the hats first, and wait for it
+hatter next --json --no-refresh     # go by the copy there is: never reaches a server
 ```
 
 It is built from the [cache fields](state-json.md#cache) of
@@ -29,11 +30,12 @@ or when a value changes meaning. Adding a field does not change it.
 | `age` | `now` less `fetched`: how far behind the queue may be |
 | `stale` | True when that read is over 3 minutes old, or there is none. A stale queue offers nothing: `queue`, `give_up`, `lost` and `short` are empty |
 | `visit` | Seconds one visit counts: 180 until 10 visits are measured, then their median (at least 30) |
+| `counts` | Every Claude session in the last read, whether or not it is queued: `{working, warm, cold}`, by status and by cache state. A working session is usually warm too. Null when stale |
 | `here` | Where the user is: `{session_id, hat, group, workspace}`, any of them null, or null when it is not known. The tab cmux has focused names the session by its tab name, else by its tmux window: cmux usually shows the title the agent set, not the window name |
 | `current` | The session the user is in, as an [entry](#entry), or null. It is never in `queue`. Its `step` comes from its time left, not slack, and is null unless its cache is warm |
 | `queue` | The sessions to attend to, in order. Each is an entry with `position`, from 1 |
 | `overload` | True when not every deadline can be met |
-| `give_up` | When overloaded: every session to give up so the rest can be reached |
+| `give_up` | When overloaded: every session to give up so the rest can be reached. Each has `under_visit`: true when it has less than one visit left itself, so it is here whatever else is queued. Going there now may still save it: show it as urgent, not as too late |
 | `lost` | Sessions whose deadline passed while they were waiting: one line each, kept 15 minutes |
 | `short` | Sessions on a 5 minute cache, shown with their time left but not queued (quiet mode, the default; `"prefs": {"short_cache_quiet": "off"}` queues them) |
 | `let_go` | Candidates let go with `hatter next --let-go`: not queued, not given up, never lost, until their next request (#389) |
@@ -98,8 +100,10 @@ anything else is 5).
 Reach is judged with the longer of `visit` and the upper quartile of
 measured visits, so a run of long visits flags overload before it happens.
 Value is `ctx` for context loss, weighed three times, and `recache_tokens`
-for money. A session with less than one visit left can never be reached and
-is always given up.
+for money. A session with less than one visit left does not
+fit a whole visit, so it is always given up, alone or not (`under_visit`),
+and `hatter next` passes it by; a prompt sent there before its deadline
+still saves it.
 
 **Let go.** `hatter next --let-go` marks a session as not worth keeping. The
 mark holds until the session makes a request after it was set, so answering
