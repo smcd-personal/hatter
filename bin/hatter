@@ -18,7 +18,7 @@ set -euo pipefail
 
 # Every pull request that changes hatter raises this. Which part to raise:
 # CONTRIBUTING.md, "The version".
-HATTER_VERSION=0.67.3
+HATTER_VERSION=0.67.4
 
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/hatter"
 CONFIG="$CONFIG_DIR/config.json"
@@ -2567,15 +2567,17 @@ ensure_cmux_group() {
 # alone: add, rename and the styling do; create, move and ungroup are not
 # on it, so they record focus first and the run puts it back.
 
-# cmux_group_create <window> <name> [workspace ids, comma-separated]
+# cmux_group_create <window> <name> [workspace ids, comma-separated] [key]
 # With workspaces, the group is made from them and cmux places it in their
-# window, so the window is not focused. Without, cmux makes an anchor-only
-# group in the focused window. The idempotency key makes two hatters creating
-# the same group at once - the rack holds no lock - get one group. It changes
-# every minute, so a group removed and needed again later is made anew.
+# window, so the window is not focused; the first of them becomes its header
+# until cmux_reanchor_groups gives it one of its own. Without, cmux makes an
+# anchor-only group in the focused window. The idempotency key makes two
+# hatters creating the same group at once - the rack holds no lock - get one
+# group. It changes every minute, so a group removed and needed again later is
+# made anew.
 cmux_group_create() {
-    local win="$1" name="$2" from="${3:-}" key
-    key="hatter:$win:$name:$(( $(date +%s) / 60 ))"
+    local win="$1" name="$2" from="${3:-}" key="${4:-}"
+    [[ -n "$key" ]] || key="hatter:$win:$name:$(( $(date +%s) / 60 ))"
     if [[ -n "$from" ]]; then
         cmux_change workspace-group create --name "$name" --from "$from" --idempotency-key "$key" >/dev/null
     else
@@ -2586,6 +2588,8 @@ cmux_group_create() {
 cmux_group_add()    { cmux_change workspace-group add --group "$1" --workspace "$2" >/dev/null 2>&1; }
 cmux_group_move()   { cmux_change workspace-group move "$1" --to-index "$2" >/dev/null 2>&1; }
 cmux_group_rename() { cmux_change workspace-group rename "$1" --name "$2" >/dev/null 2>&1; }
+# Sets everything in the group loose, and closes nothing: only to regroup it.
+cmux_group_dissolve() { cmux_change workspace-group ungroup "$1" >/dev/null 2>&1; }
 # cmux_group_style <ref> color|icon|pin|collapse [value]
 cmux_group_style() {
     case "$2" in
@@ -2703,7 +2707,7 @@ SIDEBAR_ROWS='(
 # A group with no saved neighbour in the window, or pinned, leaves them be:
 # nothing says where it was among them.
 cmux_loose_place() {
-    local ref="$1" win="$2" names="$3" me="$4" groups="$5" wsl="$6" plan id after cur
+    local ref="$1" win="$2" names="$3" me="$4" groups="$5" wsl="$6" plan
     plan=$(jq -rn --argjson g "$groups" --argjson w "$wsl" --argjson c "$names" \
                   --arg r "$ref" --arg me "$me" "$SIDEBAR_ROWS"'
         as $rows
@@ -2734,6 +2738,14 @@ cmux_loose_place() {
                | if .w then .w else $tail[.g] end end) as $prev
             | "\($id)\t\($prev)"
           end' 2>/dev/null) || return 0
+    cmux_loose_apply "$win" "$plan"
+}
+
+# cmux_loose_apply <window> <plan>: put each loose workspace right after the
+# workspace it should follow, one "<id>\t<after, empty for the top>" per line,
+# top-down. One already there, or gone, is passed over.
+cmux_loose_apply() {
+    local win="$1" plan="$2" id after cur
     [[ -n "$plan" ]] || return 0
     while IFS=$'\t' read -r id after; do
         cur=$(cmux_json workspace list --window "$win" 2>/dev/null </dev/null) || return 0
@@ -2793,6 +2805,170 @@ cmux_workspace_place() {
     cmux_change reorder-workspace --workspace "$ws" "${move%%$'\t'*}" "${move#*$'\t'}" --window "$win" >/dev/null 2>&1 \
         || warn "could not put a workspace in its saved place in group '$(group_display "$key")'"
     return 0
+}
+
+# --- a group whose header closed (#355). A group's header in cmux is a
+# workspace of its own, its anchor, which looks like an empty shell. When it
+# closes, cmux makes the group's first member the header, and that member's
+# tabs are no longer listed under the group: with one member the group looks
+# empty. A group made from workspaces (`create --from`) starts out that way.
+# So a group whose anchor cmux did not generate, and is one of hatter's
+# recorded sessions, is rebuilt around a new one. Any other anchor is left
+# alone: after a cmux restart a sound header can come back as "not generated"
+# too, and it may have the name of a session, so what counts is cmux's pane
+# map, not the title.
+REANCHOR_STALE=120     # seconds: a rebuild that was killed holds its lock no longer
+REANCHOR_RETRY=600     # seconds before a group cmux would not rebuild is tried again
+REANCHORED=0           # set to 1 by cmux_reanchor_groups when it changed the window
+
+reanchor_file() { printf '%s/hatter/reanchor.%s' "${XDG_STATE_HOME:-$HOME/.local/state}" "${1//[^A-Za-z0-9_-]/_}"; }
+
+# reanchor_busy <window>: another hatter is rebuilding a group there now
+reanchor_busy() {
+    local lock
+    lock="$(reanchor_file "$1").lock"
+    [[ -d "$lock" ]] && (( $(date +%s) - $(lock_mtime "$lock") <= REANCHOR_STALE ))
+}
+
+# cmux_reanchor_groups <hat> <window> [groups json] [workspaces json] [now]
+# Rebuild each group of the window whose header is one of the sessions recorded
+# on the hat's server. The JSON is what the caller has read, for the check that
+# nearly always ends it here; a group is read afresh before it is changed. One
+# that could not be rebuilt is left for REANCHOR_RETRY seconds, as each try
+# moves focus, unless "now". One hatter at a time does this in a window.
+cmux_reanchor_groups() {
+    local hat="$1" win="$2" groups="${3:-}" wsl="${4:-}" now="${5:-}" host recorded hits file gid anchor title name
+    REANCHORED=0
+    [[ -n "$groups" ]] || groups=$(cmux_json workspace-group list --window "$win" 2>/dev/null) || return 0
+    jq -e 'any(.groups[]?; .anchor_workspace_is_generated == false)' <<<"$groups" >/dev/null 2>&1 || return 0
+    [[ -n "$wsl" ]] || wsl=$(cmux_json workspace list --window "$win" 2>/dev/null) || return 0
+    host=$(hat_ssh "$hat")
+    [[ -n "$host" ]] || return 0
+    recorded=$(cfg -c --arg h "$host" '. as $c | [.groups[]? | select($c.hats[.hat // ""].ssh? == $h)
+        | .sessions // {} | keys_unsorted[]] | unique') || return 0
+    hits=$(jq -r --argjson w "$wsl" --argjson rec "$recorded" '
+        ([$w.workspaces[]? | {key: .id, value: (.title // "")}] | from_entries) as $t
+        | .groups[]? | select(.anchor_workspace_is_generated == false)
+        | .anchor_workspace_id as $a | ($t[$a // ""] // "") as $title
+        | select($title as $x | $rec | index([$x]))
+        | [.id, $a, $title, .name] | join("\u001f")' <<<"$groups" 2>/dev/null) || return 0
+    [[ -n "$hits" ]] || return 0
+
+    file=$(reanchor_file "$win")
+    if [[ -z "$now" && -f "$file.failed" ]] \
+       && (( $(date +%s) - $(lock_mtime "$file.failed") < REANCHOR_RETRY )); then
+        hits=$(awk -F '\037' 'NR == FNR { no[$1] = 1; next } !($1 in no)' "$file.failed" - <<<"$hits") || return 0
+        [[ -n "$hits" ]] || return 0
+    else rm -f "$file.failed"; fi
+    mkdir -p "${file%/*}" 2>/dev/null || return 0
+    reanchor_busy "$win" || rmdir "$file.lock" 2>/dev/null || true
+    mkdir "$file.lock" 2>/dev/null || return 0
+    while IFS=$'\x1f' read -r gid anchor title name; do
+        [[ -n "$gid" && -n "$anchor" ]] || continue
+        # Mirrored from the hat's server, or it is only something of that name.
+        grep -qxF -- "$win"$'\t'"$anchor" <<<"$(mirrored_ws "$host" "$title" "$(cmux_tree)")" || continue
+        info "Group '$name' in $hat's window has a session for its header; giving it a new one"
+        REANCHORED=1
+        if ! cmux_reanchor_one "$win" "$gid" </dev/null; then
+            warn "could not finish the new header of group '$name'; its workspaces are all still open"
+            printf '%s\n' "$gid" >> "$file.failed" 2>/dev/null || true
+        fi
+    done <<<"$hits"
+    rmdir "$file.lock" 2>/dev/null || true
+    return 0
+}
+
+# cmux_reanchor_one <window> <group id>: a new group of the same name, with a
+# header cmux generates, takes over the group's workspaces, look and place.
+# cmux will not move an anchor out of its group, so the old group is dissolved,
+# which closes nothing. The new one is made first: if cmux will not make it,
+# nothing has changed, and once it is there, anything that stops the rest
+# leaves loose workspaces, which the next settle_ungrouped puts in the group by
+# its name. Its key names the old group, so a second try, or a second hatter,
+# gets the group the first one made.
+cmux_reanchor_one() {
+    local win="$1" gid="$2" key="hatter:reanchor:$2" g0 w0 g1 w1 name color icon pinned collapsed members
+    local new="" head="" m prev at want plan i rc=0
+    g0=$(cmux_json workspace-group list --window "$win" 2>/dev/null) || return 1
+    w0=$(cmux_json workspace list --window "$win" 2>/dev/null) || return 1
+    IFS=$'\x1f' read -r name color icon pinned collapsed members < <(jq -r --arg g "$gid" '
+        first(.groups[]? | select(.id == $g and .anchor_workspace_is_generated == false))
+        | .anchor_workspace_id as $a
+        | [.name, .custom_color // "", .icon_symbol // "", (.is_pinned // false | tostring),
+           (.is_collapsed // false | tostring), ([$a] + [.member_workspace_ids[]? | select(. != $a)] | join(" "))]
+        | join("\u001f")' <<<"$g0" 2>/dev/null) || true
+    # Dissolved, or sound again, since the caller looked.
+    [[ -n "$name" && -n "$members" ]] || return 0
+
+    g1="$g0"
+    for ((i = 0; i < 10; i++)); do
+        IFS=$'\x1f' read -r new head < <(jq -r --arg k "$key" 'first(.groups[]?
+            | select(.idempotency_key == $k and .anchor_workspace_is_generated == true))
+            | "\(.id)\u001f\(.anchor_workspace_id)"' <<<"$g1" 2>/dev/null) || true
+        [[ -z "$new" ]] || break
+        if [[ "$i" == 0 ]]; then
+            cmux_group_create "$win" "$name" "" "$key" >/dev/null 2>&1 || return 1
+        else sleep 0.2; fi
+        g1=$(cmux_json workspace-group list --window "$win" 2>/dev/null) || g1='{}'
+    done
+    [[ -n "$new" ]] || return 1
+    [[ -z "$color" ]] || cmux_group_style "$new" color "$color" || true
+    [[ -z "$icon" ]] || cmux_group_style "$new" icon "$icon" || true
+
+    if ! cmux_group_dissolve "$gid"; then
+        g1=$(cmux_json workspace-group list --window "$win" 2>/dev/null) || return 1
+        if jq -e --arg g "$gid" 'any(.groups[]?; .id == $g)' <<<"$g1" >/dev/null 2>&1; then
+            # Still as it was, so the new one, empty, goes. "1": never by a
+            # plain ungroup, which would leave its shell loose.
+            cmux_group_remove "$new" 1 || true
+            return 1
+        fi
+    fi
+    for m in $members; do cmux_group_add "$new" "$m" || rc=1; done
+    [[ "$pinned" != true ]] || cmux_group_style "$new" pin || true
+
+    # The members' order. Where cmux puts a new member is not relied on (#193).
+    g1=$(cmux_json workspace-group list --window "$win" 2>/dev/null) || return 1
+    if [[ "$(jq -r --arg n "$new" 'first(.groups[]? | select(.id == $n)) | .member_workspace_ids // [] | join(" ")' \
+             <<<"$g1" 2>/dev/null)" != "$head $members" ]]; then
+        prev="$head"
+        for m in $members; do
+            cmux_change reorder-workspace --workspace "$m" --after "$prev" --window "$win" >/dev/null 2>&1 || rc=1
+            prev="$m"
+        done
+    fi
+
+    # Its place among the groups: the old one's, not the config's, which may
+    # be behind what the window shows.
+    IFS=' ' read -r at want < <(jq -r --argjson g0 "$g0" --arg x "$gid" --arg n "$new" '
+        [$g0.groups[]?.id | select(. != $n) | if . == $x then $n else . end] as $o
+        | [.groups[]?.id] as $h | ($h - [$n]) as $rest
+        | ($o | index([$n])) as $i | ($h | index([$n])) as $at
+        | def pos: . as $p | $rest | index([$p]) | select(. != null);
+          ([$o[:$i][] | pos] | last) as $before
+        | ([$o[$i + 1:][] | pos] | first) as $after
+        | "\($at) \(if $before != null then $before + 1 elif $after != null then $after else $at end)"' <<<"$g1" 2>/dev/null) || true
+    if [[ -n "$want" && "$want" != "$at" ]]; then cmux_group_move "$new" "$want" || rc=1; fi
+
+    # Workspaces in no group, back around it: the new group landed above them.
+    g1=$(cmux_json workspace-group list --window "$win" 2>/dev/null) || return 1
+    w1=$(cmux_json workspace list --window "$win" 2>/dev/null) || return 1
+    plan=$(jq -rn --argjson g0 "$g0" --argjson w0 "$w0" --argjson g1 "$g1" --argjson w1 "$w1" \
+                  --arg x "$gid" --arg n "$new" '
+        def rows($g; $w): '"$SIDEBAR_ROWS"';
+        rows($g1; $w1) as $have
+        | [rows($g0; $w0)[] | select(. != {g: $n}) | if . == {g: $x} then {g: $n} else . end
+           | select(. as $r | any($have[]; . == $r))] as $want
+        | if [$have[] | select(. as $r | any($want[]; . == $r))] == $want then empty else
+            range(0; $want | length) as $i | $want[$i] | select(.w) | .w as $id
+            | (if $i == 0 then "" else $want[$i - 1] | if .w then .w else .g as $gid
+                 | (first($g1.groups[] | select(.id == $gid)) | .member_workspace_ids // []) as $m
+                 | [$w1.workspaces[]?.id | select(. as $y | $m | index([$y]))] | last // "" end end) as $prev
+            | "\($id)\t\($prev)"
+          end' 2>/dev/null) || plan=""
+    cmux_loose_apply "$win" "$plan"
+    [[ "$collapsed" != true ]] || cmux_group_style "$new" collapse || true
+    return "$rc"
 }
 
 mirror_hat() {
@@ -9112,6 +9288,11 @@ cmd_repair() {
   Known hats: $(hat_names | tr '\n' ' ')"
     host=$(hat_ssh "$hat")
 
+    # A group with no header of its own looks as if its tabs were gone (#355).
+    local win
+    win=$(find_hat_window "$hat")
+    [[ -z "$win" ]] || cmux_reanchor_groups "$hat" "$win" "" "" now || true
+
     # A tab dragged here is blank because tmux never moved its window. Moving
     # the window fixes that, and nothing needs re-mirroring.
     heal_dragged_tabs "$hat" report
@@ -13814,6 +13995,9 @@ settle_ungrouped() {
     [[ -n "$groups_json" ]] || groups_json=$(window_groups_json "$win" 2>/dev/null) || return 0
     [[ -n "$ws_json" ]] || ws_json=$(window_ws_json "$win" 2>/dev/null) || return 0
 
+    # Workspaces another hatter is moving to a rebuilt group look loose (#355).
+    ! reanchor_busy "$win" || return 0
+
     # 2. cmux: each loose workspace of a running session goes into the group
     # the config records it in. "<workspace id>\x1f<group key>" per line.
     local placed g ids name ref changed=0 done_n
@@ -13870,6 +14054,11 @@ settle_ungrouped() {
     if [[ "$changed" == 1 ]]; then
         groups_json=$(cmux_json workspace-group list --window "$win" 2>/dev/null) || return 0
         ws_json=$(cmux_json workspace list --window "$win" 2>/dev/null) || return 0
+    fi
+    # A group with a session for a header, one made just above included (#355).
+    cmux_reanchor_groups "$hat" "$win" "$groups_json" "$ws_json" || true
+    if [[ "$REANCHORED" == 1 ]]; then
+        groups_json=$(cmux_json workspace-group list --window "$win" 2>/dev/null) || return 0
     fi
     ref=$(jq -r --arg n "$UNASSIGNED" 'first(.groups[]? | select(.name == $n) | .id) // empty' <<<"$groups_json")
     [[ -n "$ref" ]] || return 0
@@ -14832,10 +15021,13 @@ cmd_restore() {
         # restyle. A hat with even one gap gets the full pass below, because
         # bringing a recreated session back always needs the mirror anyway.
         if [[ "$only_missing" == 1 ]]; then
-            local gaps
+            local gaps gapwin
             gaps=$(hat_missing "$hat")
             if [[ -z "$gaps" ]]; then
                 echo "  $hat: nothing missing, leaving it alone"
+                # Its workspaces, that is; a group can still lack its header.
+                gapwin=$(find_hat_window "$hat")
+                [[ -z "$gapwin" ]] || cmux_reanchor_groups "$hat" "$gapwin" "" "" now || true
                 continue
             fi
             local line what why
@@ -14873,6 +15065,7 @@ cmd_restore() {
         local win
         win=$(ensure_hat_window "$hat")
         mirror_hat "$hat" "$win"
+        cmux_reanchor_groups "$hat" "$win" "" "" now || true
 
         # 3. put the workspaces back in their groups (#129). One already in its
         # group is left exactly as it is: re-adding or moving it would undo
@@ -22229,6 +22422,9 @@ puts the workspace back in its group, in its old place.
 Either way the tmux session, and everything running in it, keeps running.
 Finally repair syncs the config and refreshes the server's pane registry.
 
+Before any of that, repair gives a group in the hat's window that has lost its
+header a new one (see: hatter help group).
+
 In the rack, press f on a workspace.
 USAGE
     ;;
@@ -22835,6 +23031,18 @@ on that server has a workspace of that name, that one stays where it is and the
 new one is called <hat>-<name>. Adding a group that already has workspaces
 makes nothing and leaves cmux where it was. If making it failed part-way,
 adding the group again finishes it.
+
+A group's header in cmux is a small local workspace of its own, which looks
+like an empty shell. Closing it closes none of the group's workspaces, but
+cmux then makes the first of them the header, and its tabs no longer show
+under the group: a group of one looks empty. hatter gives such a group a new
+header, and keeps its workspaces, their order, its look and its place in the
+window. sync, restore and repair do it, and so does the watcher as soon as a
+header closes. Nothing is closed or mirrored again. Only a group whose header
+is a session hatter records is rebuilt, which takes in one you made in cmux
+from such workspaces. If cmux refuses, sync leaves that group for 10 minutes;
+restore and repair try again at once. With no other workspace in the group,
+cmux removes the group along with its header.
 
 An empty group deleted in cmux needs no `group rm`: the next sync forgets it
 (see: hatter help sync).
