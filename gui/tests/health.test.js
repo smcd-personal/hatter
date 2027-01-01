@@ -83,6 +83,17 @@ test("a stopped watcher and a stale timer are problems, each with the command th
   assert.strictEqual((s.match(/Fix: hatter autosave install/g) || []).length, 2, s);
 });
 
+test("a paste guard that was too late is marked for attention, one in time is not", async () => {
+  for (const [outcome, mark] of [["late", "!"], ["ok", "✓"]]) {
+    const t = await load();
+    t.H.show();
+    await t.answer("health", HEALTHY);
+    await t.answer("history", { schema: 1, generated: G, rows: [
+      { time: "x", ts: G - 60, source: "watch", kind: "paste", outcome, workspace: "webapp-api", reason: "paste guard" }] });
+    assert(t.text().includes(mark + outcome), t.text());
+  }
+});
+
 test("healthy: both running, and it says there are no problems", async () => {
   const t = await load();
   t.H.show();

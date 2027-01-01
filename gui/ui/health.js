@@ -176,7 +176,7 @@ window.HatterHealth = (function () {
   function outcome(r) {
     const o = r.outcome;
     if (!o) return el("span", "muted", "–");
-    const bad = ["failed", "gave_up", "running", "missing", "incomplete", "unchecked", "unknown", "gap"];
+    const bad = ["failed", "gave_up", "running", "missing", "incomplete", "unchecked", "unknown", "gap", "late"];
     const good = ["ok", "ready", "ended", "done", "kept"];
     return pill([bad.includes(o) ? "!" : good.includes(o) ? "✓" : "·", o.replace("_", " "),
       bad.includes(o) ? "attn" : good.includes(o) ? "work" : "quiet"]);

@@ -18,7 +18,7 @@ set -euo pipefail
 
 # Every pull request that changes hatter raises this. Which part to raise:
 # CONTRIBUTING.md, "The version".
-HATTER_VERSION=0.67.3
+HATTER_VERSION=0.67.4
 
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/hatter"
 CONFIG="$CONFIG_DIR/config.json"
@@ -17435,127 +17435,194 @@ watch_reattach() {
     return 0
 }
 
-# The paste guard (#409). cmux closes a whole mirrored workspace when text
-# with a carriage return is pasted into one of its tabs, and it has no hook
-# to rewrite a paste. So once a second the watcher looks: when cmux is the
-# app in front, the clipboard's text has a CR, and the focused tab is one
-# cmux mirrors from a hat's tmux, it rewrites the clipboard's text with each
-# CRLF and each lone CR made LF. The cheap checks come first, so with cmux in
-# the background a look is one lsappinfo call.
+# The paste guard (#409, #461). cmux closes a whole mirrored workspace when
+# text with a carriage return is pasted into one of its tabs, and it has no
+# hook to rewrite a paste. So while cmux is the app in front and the focused
+# tab is one cmux mirrors from a hat's tmux, a clipboard whose text has a CR is
+# rewritten, with each CRLF and each lone CR made LF.
 #
-# A clipboard a password manager marked concealed or transient is never
-# rewritten, and read only by the check for a CR. The clipboard's text is
-# never logged, kept or passed as an argument: pbpaste pipes it to grep for
-# the CR check, and the rewrite happens inside one osascript, which reads,
-# checks and sets it without it leaving the process. The log says only that
-# the guard acted, with the byte counts before and after.
+# People paste within a few hundred ms of switching to cmux, so nothing that
+# takes long may stand between the switch and the rewrite. A cmux call takes
+# about 160 ms and starting osascript about 90, and the watcher's own loop can
+# be busy for seconds. So the guard is a helper of its own, in two parts:
+#
+#   - paste_run, a subshell of the watcher. cmux pushes it an event when a
+#     window gains or loses the keyboard and when its workspace changes, each
+#     naming the workspace. Which workspaces are mirrored it asks ahead of time
+#     (paste_learn), so at the switch it knows already.
+#   - one osascript (PASTE_JS) that stays up for as long as it does. It waits
+#     at no cost until it is told "on", then looks at the clipboard at once,
+#     and again every PASTE_POLL ms in case of a copy made with cmux in front.
+#
+# The watcher starts the helper with each event stream and ends it with it
+# (watch_cleanup), so an update, a stop and a cmux restart all take it along.
+# A watcher that is killed outright takes it too: the helper looks for its
+# watcher every second, and the osascript ends when its stdin does. Two at
+# once (a watcher started by hand) are harmless: the second finds no CR.
+#
+# A clipboard a password manager marked concealed or transient is never read
+# or rewritten. The clipboard's text never leaves the osascript: it is not
+# logged, kept, or passed as an argument. The log says only that the guard
+# acted, with the byte counts before and after, and only once the workspace
+# has outlived the rewrite by PASTE_LATE seconds. One that closed at about
+# that moment was pasted into first, and the log says the guard was too late.
 #
 # HATTER_FRONT_APP stands in for the bundle id of the app in front, and
 # HATTER_PASTEBOARD names a private pasteboard to use instead of the
 # clipboard. The tests set them, so they never read the real clipboard or
 # depend on which app is in front.
-WATCH_PASTE_AT=""        # the second of the last look
-WATCH_PASTE_ASN=""       # the front app at the last look, and whether it was cmux
-WATCH_PASTE_CMUX=0
-WATCH_PASTE_MIRRORED=""  # "<surface> TAB <workspace title>" for tabs known to be mirrored
-WATCH_PASTE_LOCAL=""     # "<surface> TAB <until>" for tabs known not to be, until then
-WATCH_PASTE_LOCAL_FOR=60
-WATCH_PASTE_DONE=""      # the clipboard change count the guard is done with
-PASTE_CAP=5
-# One script, three modes, all on the clipboard (or $HATTER_PASTEBOARD):
-#   probe        "<change count> <secret|plain>"
-#   read         the plain text, as UTF-8, to stdout; nothing for a secret
-#                (only the tests, and the CR check on a private pasteboard)
-#   fix <count>  the rewrite, in this one process: unless the clipboard
-#                changed since <count>, is a secret, has no text or has no
-#                CR (answers changed, secret, empty, nocr), each CRLF and
-#                each lone CR in its plain text becomes LF, and it answers
-#                "ok <bytes before> <bytes after>". The change count is
-#                checked again just before the clear; a set that fails or
-#                throws puts the old text back and answers "refused".
-#                HATTER_PASTE_HOOK is the tests', heeded only with
-#                HATTER_PASTEBOARD: "fail-set" makes the set fail, "throw"
-#                makes it throw, and "late-copy" copies something new just
-#                before that last check.
-PASTE_JS='ObjC.import("AppKit"); ObjC.import("stdlib");
-function run(argv) {
+PASTE_PID=""             # the helper, its start, and when the watcher last saw to it
+PASTE_STARTED=0
+PASTE_AT=0
+PASTE_EVERY=10           # seconds between tries to start it
+PASTE_FAILS=0            # times in a row it stopped within a minute
+PASTE_LOCAL_FOR=60       # seconds "not mirrored" is believed: a mirror may be reconnecting
+PASTE_UNSURE_FOR=10      # seconds until cmux is asked again after it could not say
+PASTE_LATE=3             # a close this many seconds around a rewrite: too late
+PASTE_FRONT_TRIES=20     # looks, 50 ms apart, for cmux to be in front once it is keyed
+# The osascript. Lines on stdin, fields split by a tab:
+#   on           cmux shows a mirrored tab: look now, then keep looking
+#   off          it does not: do nothing, and do not read the clipboard
+#   again        look at the same copy once more in a moment
+#   fix <count>  the rewrite: unless the clipboard changed since <count>, is
+#                a secret, has no text or has no CR (answers changed, secret,
+#                empty, nocr), each CRLF and each lone CR in its plain text
+#                becomes LF. The change count is checked again just before the
+#                clear; a set that fails or throws puts the old text back and
+#                answers "refused".
+# and on stdout:
+#   cr <count>                       this copy has a CR, and is no secret
+#   res <answer>                     the fix's answer, or
+#   res ok <bytes before> <after>
+# A copy's change count rises before its text and its types are all there. So
+# one that turns up while it looks is left PASTE_POLL ms to settle, which keeps
+# a secret from being read before its marker is set, and one with no CR is
+# looked at again for a second.
+# HATTER_PASTE_HOOK is the tests', heeded only with HATTER_PASTEBOARD:
+# "fail-set" makes the set fail, "throw" makes it throw, and "late-copy"
+# copies something new just before the last check.
+PASTE_JS='ObjC.import("AppKit"); ObjC.import("unistd");
+ObjC.bindFunction("poll", ["int", ["void *", "unsigned int", "int"]]);
+ObjC.bindFunction("read", ["long", ["int", "void *", "unsigned long"]]);
+function run() {
+  var POLL = 50, AGAIN = 1000;
   var env = $.NSProcessInfo.processInfo.environment;
   var name = env.objectForKey("HATTER_PASTEBOARD");
   var pb = name.isNil() ? $.NSPasteboard.generalPasteboard : $.NSPasteboard.pasteboardWithName(name);
   var plain = "public.utf8-plain-text";
+  var out = $.NSFileHandle.fileHandleWithStandardOutput;
+  function say(s) { out.writeData($(s + "\n").dataUsingEncoding($.NSUTF8StringEncoding)); }
   function secret() {
     var t = ObjC.deepUnwrap(pb.types) || [];
     return t.indexOf("org.nspasteboard.ConcealedType") >= 0 || t.indexOf("org.nspasteboard.TransientType") >= 0;
   }
   function bytes(s) { return s.lengthOfBytesUsingEncoding($.NSUTF8StringEncoding); }
-  if (argv[0] === "probe") return pb.changeCount + " " + (secret() ? "secret" : "plain");
-  if (argv[0] === "read") {
-    if (secret()) $.exit(2);
+  // The bridge gives a 64-bit integer as a string.
+  function copy() { return Number(pb.changeCount); }
+  var on = false, last = null, told = null, done = null, since = 0, due = 0;
+  function look() {
+    var c = copy(), now = Date.now();
+    if (c !== last) { last = c; since = now; due = now + POLL; }
+    if (c === told || c === done || now < due || now - since > AGAIN || secret()) return;
     var s = pb.stringForType(plain);
-    if (!s.isNil()) $.NSFileHandle.fileHandleWithStandardOutput.writeData(s.dataUsingEncoding($.NSUTF8StringEncoding));
-    $.exit(0);
+    if (s.isNil() || s.js.indexOf("\r") < 0) return;
+    told = c;
+    say("cr\t" + c);
   }
-  if (argv[0] === "fix") {
-    if (pb.changeCount != Number(argv[1])) return "changed";
+  function fix(count) {
+    if (copy() !== count) return "changed";
     if (secret()) return "secret";
     var old = pb.stringForType(plain);
     if (old.isNil() || old.length == 0) return "empty";
     var text = old.js;
-    if (!/\r/.test(text)) return "nocr";
+    if (text.indexOf("\r") < 0) return "nocr";
     var fixed = $(text.replace(/\r\n?/g, "\n"));
-    var done = "ok " + bytes(old) + " " + bytes(fixed);
+    var ok = "ok\t" + bytes(old) + "\t" + bytes(fixed);
     var h = env.objectForKey("HATTER_PASTE_HOOK");
     var hook = (name.isNil() || h.isNil()) ? "" : h.js;
     if (hook === "late-copy") { pb.clearContents; pb.setStringForType($("late"), plain); }
     // A copy made while this ran is left alone.
-    if (pb.changeCount != Number(argv[1])) return "changed";
+    if (copy() !== count) return "changed";
     try {
       pb.clearContents;
       if (hook === "throw") throw new Error("forced");
-      if (hook !== "fail-set" && pb.setStringForType(fixed, plain)) return done;
+      if (hook !== "fail-set" && pb.setStringForType(fixed, plain)) { done = copy(); return ok; }
     } catch (e) {}
-    // Never leave the clipboard empty: put the old text back.
+    // Never leave the clipboard empty: put the old text back, and do not try
+    // that copy again.
     try { pb.clearContents; pb.setStringForType(old, plain); } catch (e) {}
+    done = copy();
     return "refused";
   }
-  return "unknown";
+  function command(line) {
+    var f = line.split("\t");
+    if (f[0] === "on") { on = true; told = null; last = copy(); since = Date.now(); due = 0; }
+    else if (f[0] === "off") on = false;
+    else if (f[0] === "again") { told = null; since = Date.now(); due = since + POLL; }
+    else if (f[0] === "fix") say("res\t" + fix(Number(f[1])));
+  }
+  // struct pollfd {fd 0, POLLIN, 0}
+  var ask = $.NSData.alloc.initWithBase64EncodedStringOptions("AAAAAAEAAAA=", 0);
+  var fds = $.NSMutableData.dataWithLength(8), buf = $.NSMutableData.dataWithLength(4096), rest = "";
+  for (;;) {
+    fds.setData(ask);
+    if ($.poll(fds.mutableBytes, 1, on ? POLL : -1) > 0) {
+      var n = $.read(0, buf.mutableBytes, 4096);
+      if (n <= 0) return;
+      var s = $.NSString.alloc.initWithDataEncoding(buf.subdataWithRange($.NSMakeRange(0, n)), $.NSUTF8StringEncoding);
+      var lines = (rest + s.js).split("\n");
+      rest = lines.pop();
+      for (var i = 0; i < lines.length; i++) { command(lines[i]); if (on) look(); }
+    } else if (on) look();
+  }
 }'
 
-paste_js() { wall_cap "$PASTE_CAP" osascript -l JavaScript -e "$PASTE_JS" "$@"; }
-paste_probe() { paste_js probe </dev/null 2>/dev/null; }
-paste_read() { paste_js read </dev/null 2>/dev/null; }
-paste_fix() { paste_js fix "$1" </dev/null 2>/dev/null; }
+paste_js() { exec osascript -l JavaScript -e "$PASTE_JS" 2>/dev/null; }
 
-# paste_has_cr: the clipboard's plain text has a CR. pbpaste is the cheap
-# read. It writes text in the locale's encoding, and with none (launchd
-# gives the watcher only PATH and HOME) it may write nothing at all for text
-# with characters outside ASCII, so it is given UTF-8.
-paste_has_cr() {
-    if [[ -n "${HATTER_PASTEBOARD:-}" ]]; then
-        LC_ALL=C grep -q $'\r' < <(paste_read)
-    else
-        LC_ALL=C grep -q $'\r' < <(LC_ALL=en_US.UTF-8 pbpaste 2>/dev/null)
-    fi
+# One cmux event in, at most one line out. An id that is missing is "-".
+#   start                 the stream is up
+#   key <window> <ws>     a window gained the keyboard, showing that workspace
+#   blur <window>         it lost it
+#   sel <ws> <previous>   a window shows another workspace
+#   tab <ws>              a tab of the workspace was focused
+#   new <ws>              it has a new tab
+#   gone <ws>             it closed
+PASTE_EVENTS_JQ='inputs | fromjson? | objects
+  | def id: if type == "string" and . != "" then gsub("[\t\n\r]"; "") else "-" end;
+  ((.workspace_id // .payload.workspace_id?) | id) as $ws
+  | ((.window_id // .payload.window_id?) | id) as $win
+  | if .type == "ack" then "start"
+    elif .type != "event" then empty
+    elif .name == "window.keyed" then "key\t\($win)\t\($ws)"
+    elif .name == "window.unkeyed" then "blur\t\($win)"
+    elif .name == "workspace.selected" then "sel\t\($ws)\t\(.payload.previous_workspace_id? | id)"
+    elif .name == "surface.focused" then "tab\t\($ws)"
+    elif .name == "surface.created" then "new\t\($ws)"
+    elif .name == "workspace.closed" then "gone\t\($ws)"
+    else empty end'
+
+paste_events() {
+    cmux events --name window.keyed --name window.unkeyed --name workspace.selected --name surface.focused \
+            --name surface.created --name workspace.closed --no-heartbeat 2>/dev/null </dev/null \
+        | jq -nR --unbuffered -r "$PASTE_EVENTS_JQ" 2>/dev/null
 }
 
 # paste_front_is_cmux: cmux is the app in front. The answer for an app is
-# kept by its ASN, which is new each time an app starts, so a look while the
-# same app stays in front is one lsappinfo call.
+# kept by its ASN, which is new each time an app starts, so a look at an app
+# seen before is one lsappinfo call, of about 6 ms.
+PASTE_ASN=""             # cmux's, once seen
 paste_front_is_cmux() {
     local asn info re='bundleID="([^"]*)"'
     if [[ -n "${HATTER_FRONT_APP:-}" ]]; then
         [[ "$HATTER_FRONT_APP" == "$CMUX_BUNDLE" ]]
         return
     fi
-    command -v lsappinfo >/dev/null 2>&1 || return 1
     asn=$(lsappinfo front 2>/dev/null) || return 1
     [[ -n "$asn" ]] || return 1
-    if [[ "$asn" != "$WATCH_PASTE_ASN" ]]; then
-        info=$(lsappinfo info -only bundleID "$asn" 2>/dev/null) || return 1
-        WATCH_PASTE_ASN=$asn; WATCH_PASTE_CMUX=0
-        [[ ! "$info" =~ $re || "${BASH_REMATCH[1]}" != "$CMUX_BUNDLE" ]] || WATCH_PASTE_CMUX=1
-    fi
-    [[ "$WATCH_PASTE_CMUX" == 1 ]]
+    [[ "$asn" != "$PASTE_ASN" ]] || return 0
+    info=$(lsappinfo info -only bundleID "$asn" 2>/dev/null) || return 1
+    [[ "$info" =~ $re && "${BASH_REMATCH[1]}" == "$CMUX_BUNDLE" ]] || return 1
+    PASTE_ASN=$asn
 }
 
 paste_guard_on() { [[ "$(cfg '.prefs.paste_guard // "on"' 2>/dev/null)" != off ]]; }
@@ -17571,99 +17638,371 @@ paste_hosts() {
         | reduce .[] as $x ([]; if index([$x]) then . else . + [$x] end) | .[]'
 }
 
-# paste_map_has <pane map> <surface>: cmux's pane map for a session says it is
-# mirrored and that surface is one of its tabs.
-paste_map_has() {
-    jq -e --arg sf "$(upper "$2")" \
-        '.mirrored == true and any(.panes[]?; (.surface_id // "" | ascii_upcase) == $sf)' <<<"$1" >/dev/null 2>&1
+# paste_learn [workspace]: is it mirrored? Without one, the same for the
+# workspace each window shows, which is where a switch to cmux can land. Runs
+# in the background, and answers with one line for each mirrored tab, then one
+# for the workspace:
+#   sf <tab>
+#   ws <workspace> <all|some|local|unsure> <title>
+# "all": every tab in it is mirrored, so whichever has focus is. "unsure":
+# cmux could not say. Every line is short enough (512 bytes) to reach the
+# helper whole.
+paste_learn() {
+    local want="${1:-}" tree rows ws sfs title hosts host map state found
+    tree=$(cmux_json tree --all 2>/dev/null </dev/null) || tree=""
+    rows=$(jq -r --arg w "$want" '.windows[]? | .selected_workspace_id as $s | .workspaces[]?
+        | select(.id == (if $w == "" then $s else $w end))
+        | "\(.id)\t\([.panes[]?.surface_ids[]? | ascii_upcase] | join(",") | if . == "" then "-" else . end)\t\((.title // "") | tostring | gsub("[\t\n\r]"; " "))"' \
+        <<<"$tree" 2>/dev/null) || rows=""
+    [[ -n "$rows" || -z "$want" ]] || printf 'ws\t%s\tunsure\n' "$want"
+    while IFS=$'\t' read -r ws sfs title; do
+        [[ -n "$ws" ]] || continue
+        state=local
+        if [[ -n "$title" ]]; then
+            # A config hatter cannot read is no answer.
+            hosts=$(paste_hosts "$title" 2>/dev/null) || { hosts=""; state=unsure; }
+            while IFS= read -r host; do
+                [[ -n "$host" ]] || continue
+                map=$(cmux_pane_map "$host" "$title" </dev/null) || map=""
+                [[ -n "$map" ]] || { state=unsure; continue; }
+                found=$(jq -r --arg t "$sfs" '($t | split(",")) as $tabs
+                    | (if .mirrored == true then [.panes[]?.surface_id // empty | ascii_upcase] else [] end) as $m
+                    | if $tabs - $m == $tabs then empty
+                      else (if $tabs - $m == [] then "all" else "some" end), $m[] end' <<<"$map" 2>/dev/null) || found=""
+                [[ -n "$found" ]] || continue
+                state=${found%%$'\n'*}
+                printf '%s\n' "${found#*$'\n'}" | sed $'s/^/sf\t/'
+                break
+            done <<<"$hosts"
+        fi
+        printf 'ws\t%s\t%s\t%s\n' "$ws" "$state" "${title:0:100}"
+    done <<<"$rows"
+    return 0
 }
 
-# paste_focus_mirrored <now>: the focused tab is one cmux mirrors from tmux;
-# sets PASTE_TITLE to its workspace's title. Not run in a subshell: the
-# answer is kept. A mirrored tab stays one for as long as the stream runs. A
-# tab found not to be is asked about again after WATCH_PASTE_LOCAL_FOR
-# seconds: a brand-new tab, or one whose mirror is reconnecting after a wake,
-# can be missing from cmux's map for a while. An answer cmux could not give
-# in full is not kept at all.
+# paste_seed <n>: what has the keyboard as the helper starts, or once an
+# event did not say: "seed <n> <window> <workspace>", with "-" for none.
+paste_seed() {
+    local at
+    at=$(cmux_json list-windows 2>/dev/null </dev/null \
+        | jq -r 'first(.[]? | select(.key == true) | "\(.id)\t\(.selected_workspace_id // "-")") // empty' 2>/dev/null) || at=""
+    [[ -n "$at" ]] || at=$'-\t-'
+    printf 'seed\t%s\t%s\n' "$1" "$at"
+}
+
+# The helper's state. Only paste_run's own shell changes it.
+PASTE_WIN=""             # the window with the keyboard, and the workspace it shows
+PASTE_WS=""
+PASTE_LEFT=""            # the workspace it showed before that, and when it left
+PASTE_LEFT_AT=0
+PASTE_MOVES=0            # focus events so far: a seed asked before the last is old
+PASTE_KNOWN=""           # "<workspace> TAB <state> TAB <believed until, 0 for good> TAB <title>"
+PASTE_TABS=" "           # the mirrored tabs, for a workspace that has other tabs too
+PASTE_ASKED=""           # "<workspace> TAB <since>" for those being learned
+PASTE_NEW=" "            # those that got a tab meanwhile, so the answer is old
+PASTE_ON=0
+PASTE_TRIES=0
+PASTE_FIXING=""          # "<workspace> TAB <title>" the rewrite under way is for
+PASTE_DONE=""            # "<workspace> TAB <title> TAB <before> TAB <after>": not yet logged
+PASTE_DONE_AT=0
+PASTE_GONE=""            # the title of one that closed while in use, and when
+PASTE_GONE_AT=-100
+PASTE_STATE=""           # paste_known's answer
 PASTE_TITLE=""
-paste_focus_mirrored() {
-    local now="$1" id ws sf title tree hosts host map line upto sure=1
-    PASTE_TITLE=""
-    id=$(cmux --id-format both identify --no-caller --json 2>/dev/null </dev/null \
-        | jq -r '.focused | select(.window_id != null and .is_browser_surface != true)
-                 | [(.workspace_id // ""), (.surface_id // "")] | @tsv' 2>/dev/null) || return 1
-    IFS=$'\t' read -r ws sf <<<"$id" || true
-    [[ -n "$ws" && -n "$sf" ]] || return 1
-    while IFS=$'\t' read -r line upto; do
-        [[ "$line" == "$sf" && "$upto" =~ ^[0-9]+$ ]] || continue
-        (( upto <= now )) || return 1
-    done <<<"$WATCH_PASTE_LOCAL"
-    while IFS=$'\t' read -r line title; do
-        [[ "$line" != "$sf" ]] || { PASTE_TITLE=$title; return 0; }
-    done <<<"$WATCH_PASTE_MIRRORED"
-    tree=$(cmux_json tree --all 2>/dev/null </dev/null) || return 1
-    title=$(jq -r --arg w "$ws" 'first(.windows[]?.workspaces[]? | select(.id == $w) | .title // empty) // empty' \
-        <<<"$tree" 2>/dev/null) || title=""
-    [[ -n "$title" ]] || return 1
-    # Kept to a bound: a watcher runs for weeks, and tabs come and go. Local
-    # answers that have run out, and any older one for this tab, go first.
-    WATCH_PASTE_LOCAL=$(AWK_N="$now" AWK_S="$sf" awk -F '\t' \
-        '($1 "") != (ENVIRON["AWK_S"] "") && $2 + 0 > ENVIRON["AWK_N"] + 0 { print }' <<<"$WATCH_PASTE_LOCAL")
-    [[ -z "$WATCH_PASTE_LOCAL" ]] || WATCH_PASTE_LOCAL+=$'\n'
-    [[ $(printf '%s' "$WATCH_PASTE_LOCAL$WATCH_PASTE_MIRRORED" | grep -c .) -lt 200 ]] \
-        || { WATCH_PASTE_LOCAL=""; WATCH_PASTE_MIRRORED=""; }
-    # A config hatter cannot read is no answer.
-    hosts=$(paste_hosts "$title" 2>/dev/null) || { hosts=""; sure=0; }
-    while IFS= read -r host; do
-        [[ -n "$host" ]] || continue
-        if ! map=$(cmux_pane_map "$host" "$title" </dev/null) || [[ -z "$map" ]]; then
-            sure=0; continue
-        fi
-        if paste_map_has "$map" "$sf"; then
-            WATCH_PASTE_MIRRORED+="$sf"$'\t'"$title"$'\n'
-            PASTE_TITLE=$title
-            return 0
-        fi
-    done <<<"$hosts"
-    [[ "$sure" == 0 ]] || WATCH_PASTE_LOCAL+="$sf"$'\t'"$((now + WATCH_PASTE_LOCAL_FOR))"$'\n'
+
+paste_tell() { printf "$1\n" >&6; }
+paste_known() {
+    local ws state upto title
+    PASTE_STATE=""; PASTE_TITLE=""
+    while IFS=$'\t' read -r ws state upto title; do
+        [[ "$ws" == "$1" ]] || continue
+        [[ "$upto" == 0 || "$upto" -gt "$SECONDS" ]] || return 1
+        PASTE_STATE=$state; PASTE_TITLE=$title
+        return 0
+    done <<<"$PASTE_KNOWN"
     return 1
 }
 
-# watch_paste_guard <now>: one look, at most once a second. Each check costs
-# more than the one before it, and the first that fails ends the look. Once
-# the guard has dealt with a clipboard (its change count), it leaves that
-# one alone: a rewrite that failed is not tried again every second, nor one
-# whose text turned out to have nothing to do. Under HATTER_WATCH_DRY it
-# looks but only prints what it would rewrite.
-watch_paste_guard() {
-    local now="$1" title probe count kind res word before after
-    [[ "$now" != "$WATCH_PASTE_AT" ]] || return 0
-    WATCH_PASTE_AT=$now
-    paste_front_is_cmux || return 0
-    paste_guard_on || return 0
-    paste_has_cr || return 0
-    paste_focus_mirrored "$now" || return 0
-    title=$PASTE_TITLE
-    probe=$(paste_probe) || return 0
-    read -r count kind <<<"$probe" || true
-    [[ "$count" =~ ^-?[0-9]+$ ]] || return 0
-    [[ "$count" != "$WATCH_PASTE_DONE" ]] || return 0
-    WATCH_PASTE_DONE=$count
-    [[ "$kind" == plain ]] || return 0
-    if [[ -n "${HATTER_WATCH_DRY:-}" ]]; then echo "paste guard $title"; return 0; fi
-    res=$(paste_fix "$count") || true
-    case "$res" in
-        "ok "*)
-            read -r word before after <<<"$res" || true
-            watch_rec paste ok "" "$title" "" \
-                "paste guard: made the clipboard's line endings LF for a paste into '$title' ($before bytes before, $after after)" ;;
+# paste_keep <workspace> [state until title]: what is known of it from now on;
+# nothing with no state. Kept to a bound: a watcher runs for weeks.
+paste_keep() {
+    local line kept="" n=0
+    while IFS= read -r line; do
+        [[ -n "$line" && "${line%%$'\t'*}" != "$1" ]] || continue
+        kept+="$line"$'\n'; n=$((n + 1))
+    done <<<"$PASTE_KNOWN"
+    [[ "$n" -lt 200 ]] || kept=""
+    # The newest tabs stay: they may be this workspace's, just learned.
+    [[ "${#PASTE_TABS}" -lt 20000 ]] || PASTE_TABS=" ${PASTE_TABS: -10000}"
+    [[ -z "${2:-}" ]] || kept+="$1"$'\t'"$2"$'\t'"$3"$'\t'"$4"$'\n'
+    PASTE_KNOWN=$kept
+}
+
+# paste_ask <workspace>: learn it, unless that is under way. An answer that
+# has not come in 15 seconds is not waited for.
+paste_ask() {
+    local ws since kept=""
+    while IFS=$'\t' read -r ws since; do
+        [[ -n "$ws" && $((SECONDS - since)) -lt 15 ]] || continue
+        [[ "$ws" != "$1" ]] || return 0
+        kept+="$ws"$'\t'"$since"$'\n'
+    done <<<"$PASTE_ASKED"
+    PASTE_ASKED="$kept$1"$'\t'"$SECONDS"$'\n'
+    ( exec 5<&- 6>&-; paste_learn "$1" ) >&7 2>/dev/null </dev/null &
+}
+
+# paste_moved <window> <workspace>: the keyboard is there now; "" is nowhere.
+paste_moved() {
+    PASTE_MOVES=$((PASTE_MOVES + 1))
+    if [[ -n "$PASTE_WS" && "$PASTE_WS" != "$2" ]]; then PASTE_LEFT=$PASTE_WS; PASTE_LEFT_AT=$SECONDS; fi
+    PASTE_WIN=$1; PASTE_WS=$2
+    paste_arm
+}
+# paste_where: ask cmux what has it. paste_lost: nobody can say until then.
+paste_where() { ( exec 5<&- 6>&-; paste_seed "$PASTE_MOVES" ) >&7 2>/dev/null </dev/null & }
+paste_lost() { paste_moved "" ""; paste_where; }
+
+# paste_arm: have the clipboard watched while a mirrored workspace has the
+# keyboard, and not otherwise. Returns 1 when the guard was turned off.
+paste_arm() {
+    PASTE_TRIES=0
+    if [[ -n "$PASTE_WS" ]]; then
+        paste_known "$PASTE_WS" || paste_ask "$PASTE_WS"
+        case "$PASTE_STATE" in all|some)
+            paste_guard_on || return 1
+            PASTE_ON=1; paste_tell on
+            return 0 ;;
+        esac
+    fi
+    [[ "$PASTE_ON" == 0 ]] || paste_tell off
+    PASTE_ON=0
+    return 0
+}
+
+# paste_tab_mirrored: the focused tab, in a workspace that has both kinds.
+paste_tab_mirrored() {
+    local sf
+    sf=$(cmux --id-format both identify --no-caller --json 2>/dev/null </dev/null \
+        | jq -r --arg w "$PASTE_WS" '.focused | select(.workspace_id == $w and .is_browser_surface != true)
+                 | .surface_id // "" | ascii_upcase' 2>/dev/null) || return 1
+    [[ -n "$sf" && "$PASTE_TABS" == *" $sf "* ]]
+}
+
+# paste_cr <count>: the clipboard has a CR. Everything the rewrite needs is
+# checked here, now. Returns 1 when the guard was turned off.
+paste_cr() {
+    [[ "$PASTE_ON" == 1 && "$1" =~ ^[0-9]+$ ]] || return 0
+    paste_known "$PASTE_WS" || return 0
+    case "$PASTE_STATE" in
+        all) ;;
+        some) paste_tab_mirrored || return 0 ;;
+        *) return 0 ;;
+    esac
+    paste_guard_on || return 1
+    if ! paste_front_is_cmux; then
+        # Keyed a moment before the system calls it the front app.
+        PASTE_TRIES=$((PASTE_TRIES + 1))
+        [[ "$PASTE_TRIES" -ge "$PASTE_FRONT_TRIES" ]] || paste_tell again
+        return 0
+    fi
+    if [[ -n "${HATTER_WATCH_DRY:-}" ]]; then echo "paste guard $PASTE_TITLE"; return 0; fi
+    PASTE_FIXING="$PASTE_WS"$'\t'"$PASTE_TITLE"
+    paste_tell "fix\t$1"
+}
+
+# paste_res <answer> [before after]: the rewrite's answer. Whether it was in
+# time shows only once the workspace has had the time to close.
+paste_res() {
+    case "$1" in
+        ok)
+            paste_say_done
+            PASTE_DONE="$PASTE_FIXING"$'\t'"$2"$'\t'"$3"; PASTE_DONE_AT=$SECONDS
+            # The one it was needed for may be gone already, and another in
+            # its place.
+            [[ $((SECONDS - PASTE_GONE_AT)) -gt "$PASTE_LATE" ]] || paste_say_late "$PASTE_GONE" ;;
         # It changed under us, or there was nothing to do after all: no
         # failure. A new copy is a new change count, and looked at afresh.
         changed|secret|empty|nocr) ;;
         *)
-            watch_rec paste failed "" "$title" "" \
-                "paste guard: the clipboard has carriage returns, but could not rewrite it (${res:-no answer})" ;;
+            watch_rec paste failed "" "${PASTE_FIXING#*$'\t'}" "" \
+                "paste guard: the clipboard has carriage returns, but could not rewrite it (${1:-no answer})" ;;
     esac
+    return 0
+}
+paste_say_done() {
+    local ws title before after
+    [[ -n "$PASTE_DONE" ]] || return 0
+    IFS=$'\t' read -r ws title before after <<<"$PASTE_DONE"
+    PASTE_DONE=""
+    watch_rec paste ok "" "$title" "" \
+        "paste guard: made the clipboard's line endings LF for a paste into '$title' ($before bytes before, $after after)"
+}
+paste_say_late() {
+    local ws title before after
+    IFS=$'\t' read -r ws title before after <<<"$PASTE_DONE"
+    PASTE_DONE=""; PASTE_GONE_AT=-100
+    watch_rec paste late "" "$1" "" \
+        "paste guard: too late for '$1': the workspace closed at about the moment the clipboard's line endings were made LF ($before bytes before, $after after)"
+}
+
+# paste_closed <workspace>
+paste_closed() {
+    local title
+    paste_known "$1" || true
+    title=$PASTE_TITLE
+    [[ "$PASTE_STATE" == all || "$PASTE_STATE" == some ]] || title=""
+    paste_keep "$1"
+    if [[ -n "$PASTE_DONE" && "${PASTE_DONE%%$'\t'*}" == "$1" ]]; then
+        paste_say_late "$title"
+    elif [[ -n "$title" ]] && { [[ "$1" == "$PASTE_WS" ]] \
+            || [[ "$1" == "$PASTE_LEFT" && $((SECONDS - PASTE_LEFT_AT)) -le "$PASTE_LATE" ]]; }; then
+        PASTE_GONE=$title; PASTE_GONE_AT=$SECONDS
+    fi
+    [[ "$1" != "$PASTE_WS" ]] || paste_lost
+}
+
+# paste_learned <workspace> <state> <title>: paste_learn's answer.
+paste_learned() {
+    local ws since kept="" state="$2" upto=0
+    while IFS=$'\t' read -r ws since; do
+        [[ -z "$ws" || "$ws" == "$1" ]] || kept+="$ws"$'\t'"$since"$'\n'
+    done <<<"$PASTE_ASKED"
+    PASTE_ASKED=$kept
+    case "$state" in
+        local) upto=$((SECONDS + PASTE_LOCAL_FOR)) ;;
+        unsure) upto=$((SECONDS + PASTE_UNSURE_FOR)) ;;
+    esac
+    if [[ "$PASTE_NEW" == *" $1 "* ]]; then
+        PASTE_NEW=${PASTE_NEW/ $1 / }
+        [[ "$state" != all ]] || state=some
+        paste_ask "$1"
+    fi
+    # No answer does not undo one cmux gave before.
+    if [[ "$state" == unsure ]] && paste_known "$1"; then return 0; fi
+    paste_keep "$1" "$state" "$upto" "${3:-}"
+    [[ "$1" != "$PASTE_WS" ]] || paste_arm
+}
+
+# paste_event <line>: one line from cmux's events, the osascript, or a look of
+# the helper's own. Returns 1 when the guard was turned off, 3 when the
+# osascript went and 4 when cmux's events did: the helper ends.
+paste_event() {
+    local what a b c
+    IFS=$'\t' read -r what a b c <<<"$1"
+    case "$what" in
+        key) if [[ "$b" == - ]]; then paste_lost; else paste_moved "$a" "$b"; fi ;;
+        # Another window may have the keyboard already.
+        blur) [[ "$a" != "$PASTE_WIN" ]] || paste_moved "" "" ;;
+        sel)
+            if [[ -n "$PASTE_WS" && "$b" == "$PASTE_WS" ]]; then
+                paste_moved "$PASTE_WIN" "$a"
+            else
+                # In another window, or from a workspace the helper did not
+                # know of. Learned now, for when it gets the keyboard.
+                paste_known "$a" || paste_ask "$a"
+                [[ -z "$PASTE_WS" ]] || paste_where
+            fi ;;
+        tab) [[ "$a" != "$PASTE_WS" ]] || paste_arm ;;
+        new)
+            # Being learned, or known: that answer may lack this tab. Until it
+            # is learned again, its tabs are told apart one by one.
+            if [[ $'\n'"$PASTE_ASKED" == *$'\n'"$a"$'\t'* ]]; then
+                [[ "$PASTE_NEW" == *" $a "* ]] || PASTE_NEW+="$a "
+            elif paste_known "$a"; then
+                [[ "$PASTE_STATE" != all ]] || paste_keep "$a" some 0 "$PASTE_TITLE"
+                paste_ask "$a"
+            fi ;;
+        gone) paste_closed "$a" ;;
+        seed) [[ "$a" != "$PASTE_MOVES" || "$c" == - ]] || paste_moved "$b" "$c" ;;
+        sf) [[ "$PASTE_TABS" == *" $a "* ]] || PASTE_TABS+="$a " ;;
+        ws) paste_learned "$a" "$b" "$c" ;;
+        cr) paste_cr "$a" ;;
+        res) paste_res "$a" "$b" "$c" ;;
+        eof) [[ "$a" != js ]] || return 3; return 4 ;;
+    esac
+}
+
+# paste_tick: what is owed with time, about once a second.
+paste_tick() {
+    # The watcher is gone without having stopped its helper.
+    kill -0 "$$" 2>/dev/null || return 1
+    [[ -z "$PASTE_DONE" || $((SECONDS - PASTE_DONE_AT)) -le "$PASTE_LATE" ]] || paste_say_done
+    # cmux could not say, or said no a while ago.
+    [[ -z "$PASTE_WS" || "$PASTE_ON" == 1 ]] || paste_known "$PASTE_WS" || paste_ask "$PASTE_WS"
+    return 0
+}
+
+# paste_open <pipe>: 6 is that pipe, a >( ) that bash names /dev/fd/<n>. bash
+# 3.2 leaves <n> open beside it, and every later child would hold it.
+paste_open() {
+    exec 6>"$1"
+    [[ ! "$1" =~ ^/dev/fd/([0-9]+)$ ]] || eval "exec ${BASH_REMATCH[1]}>&-"
+}
+
+# paste_run <dir>: the helper. Everything comes in on one fifo (5; 7 is its
+# write end, for what runs beside it), and the osascript is told on 6. That
+# one is a pipe: on macOS poll() does not see the last writer of a fifo go, and
+# the osascript would outlive a helper that was killed. Each child closes the
+# ends it must not hold, for the same reason.
+paste_run() {
+    local dir="$1" line rc=0 events
+    { exec 3<&-; } 2>/dev/null || true
+    mkfifo -m 600 "$dir/paste.in" || return 3
+    exec 5<>"$dir/paste.in" 7>"$dir/paste.in"
+    rm -f "$dir/paste.in"
+    HISTORY_SEQ=$((HISTORY_SEQ + 1000000))      # its record ids are its own
+    paste_open >(exec 5<&-; ( paste_js ) >&7 || true; printf 'eof\tjs\n' >&7)
+    ( exec 5<&- 6>&-; paste_events || true; printf 'eof\tevents\n' ) >&7 2>/dev/null </dev/null &
+    events=$!
+    paste_lost
+    ( exec 5<&- 6>&-; paste_learn ) >&7 2>/dev/null </dev/null &
+    while :; do
+        if IFS= read -r -t 1 line <&5; then
+            paste_event "$line" || { rc=$?; break; }
+        fi
+        paste_tick || break
+    done
+    # With 6 closed the osascript ends. cmux events would only at its next one.
+    exec 6>&-
+    kill_tree "$events"
+    [[ "$rc" != 1 ]] || rc=0
+    return "$rc"
+}
+
+# paste_can: there is a clipboard and a front app to look at. A test's stand-in
+# for the front app that is not cmux never will be.
+paste_can() {
+    [[ -z "${HATTER_FRONT_APP:-}" ]] || { [[ "$HATTER_FRONT_APP" == "$CMUX_BUNDLE" ]]; return; }
+    command -v osascript >/dev/null 2>&1 && command -v lsappinfo >/dev/null 2>&1
+}
+
+# watch_paste_guard <now>: see that the helper runs, from the watcher's loop.
+watch_paste_guard() {
+    local now="$1" rc=0
+    if [[ -n "$PASTE_PID" ]]; then
+        ! kill -0 "$PASTE_PID" 2>/dev/null || return 0
+        wait "$PASTE_PID" 2>/dev/null || rc=$?
+        PASTE_PID=""
+        # Once is no news: it ends with cmux's events, as the watcher's own
+        # stream does. Said once, when it stopped twice in a row.
+        (( now - PASTE_STARTED < 60 )) || PASTE_FAILS=0
+        [[ "$rc" == 0 ]] || PASTE_FAILS=$((PASTE_FAILS + 1))
+        [[ "$rc" == 0 || "$PASTE_FAILS" != 2 ]] || watch_rec paste failed "" "" "" \
+            "paste guard: its helper keeps stopping ($([[ "$rc" == 3 ]] && echo "no clipboard" || echo "no cmux events")), so a paste with carriage returns can close a mirrored workspace; still trying"
+    fi
+    (( now - PASTE_AT >= PASTE_EVERY )) || return 0
+    PASTE_AT=$now
+    paste_can && paste_guard_on && [[ -n "$WATCH_DIR" ]] || return 0
+    PASTE_STARTED=$now
+    ( paste_run "$WATCH_DIR" ) </dev/null &
+    PASTE_PID=$!
+    return 0
+}
+
+# It goes with the stream. Its children first: pkill -P would leave them.
+watch_paste_stop() {
+    [[ -z "$PASTE_PID" ]] || kill_tree "$PASTE_PID"
+    PASTE_PID=""; PASTE_AT=0
     return 0
 }
 
@@ -18093,8 +18432,6 @@ watch_stream() {
     WATCH_WORKING_LAST=0
     WATCH_WORKING_MISSES=""
     WATCH_WORKING_SEEN=""
-    # Nor which of its tabs are mirrored.
-    WATCH_PASTE_MIRRORED=""; WATCH_PASTE_LOCAL=""
     watch_journal_prune
     cmux events --category workspace --category surface --category window \
             --cursor-file "$AUTOSAVE_DIR/watch.seq" 2>"$dir/err" </dev/null \
@@ -18137,7 +18474,7 @@ watch_stream() {
                 eof) break ;;
             esac
             now=$(date +%s)
-            # The paste guard looks every second, events or not.
+            # Events or not, the paste guard's helper is kept running.
             watch_paste_guard "$now" 3<&-
             [[ "$since" != 0 ]] || since=$now
             # A steady trickle of events must not hold an action forever.
@@ -18187,9 +18524,10 @@ watch_cleanup() {
     # watcher, and the lock is let go on the way out.
     [[ -z "$WATCH_AWAKE_PID" ]] || kill_tree "$WATCH_AWAKE_PID"
     WATCH_AWAKE_PID=""
+    watch_paste_stop
     pkill -P $$ 2>/dev/null || true
     if [[ -n "$WATCH_DIR" ]]; then
-        rm -f "$WATCH_DIR/events" "$WATCH_DIR/err"
+        rm -f "$WATCH_DIR/events" "$WATCH_DIR/err" "$WATCH_DIR/paste.in"
         rmdir "$WATCH_DIR" 2>/dev/null || true
     fi
     WATCH_DIR=""
@@ -21824,17 +22162,23 @@ that two servers record, is left alone. Turn it off with "prefs":
 The watcher also guards pastes into mirrored tabs. cmux closes a whole
 mirrored workspace when text with a carriage return (CR, as copied from many
 web pages and Windows programs) is pasted into one of its tabs, and it has no
-hook to change a paste. So once a second, while cmux is the app in front and
-the focused tab is mirrored from tmux, a clipboard whose text has a CR is
-rewritten: each CRLF and each lone CR becomes LF, and the clipboard keeps
-only its plain text. A clipboard a password manager marks concealed or
-transient is left alone. The log says when it acted, with the size before
-and after, never the text. It looks only while cmux is in front, so the
-time that counts starts when you switch to cmux, or to the mirrored tab,
-not at the copy: a paste within about 1 to 1.5 seconds of that switch can
-beat it (a little longer the first time it sees a tab), as can one while
-the watcher is busy with a restore. Turn it off with "prefs":
-{"paste_guard": "off"}. The guard is there for a cmux bug, and can go once
+hook to change a paste. So while cmux is the app in front and the focused tab
+is mirrored from tmux, a clipboard whose text has a CR is rewritten: each CRLF
+and each lone CR becomes LF, and the clipboard keeps only its plain text. A
+clipboard a password manager marks concealed or transient is left alone, and
+so is every clipboard while cmux is in the background. A small helper that
+runs beside the watcher does this the moment you switch to cmux, in about a
+tenth of a second (a quarter, in a workspace that also has local tabs), so you
+can paste at once. What can still beat it:
+a paste sent by a program rather than typed (a clipboard manager that copies
+and pastes in one go), one within about half a second of opening a workspace
+the helper has not seen since the watcher started, and one in the first few
+seconds after the watcher or cmux starts. The log says when it acted, with the
+size before and after, never the text, and says so a few seconds later: if the
+workspace closed at about that moment, the line says the guard was too late
+instead (outcome "late" in `hatter history`). Turn it off with "prefs":
+{"paste_guard": "off"}; turned on again, it starts within ten seconds. The
+guard is there for a cmux bug, and can go once
 cmux fixes it: https://github.com/manaflow-ai/cmux/issues/82803
 
 The log also says when the event stream resumes, from which event, and
@@ -21871,7 +22215,8 @@ and filters it by hat, workspace, tab, time and kind. Each row has:
               for a journal event, cmux's own name (workspace.closed)
   outcome     how it ended, where that applies: ok, failed, skipped,
               running (a workspace closed while its tmux session still
-              runs), ended, unknown, gave_up and the like
+              runs), ended, unknown, gave_up, late (the paste guard, see
+              `hatter help autosave`) and the like
   hat, workspace, tab
               what it was about, where it was about one
   workspace_id, surface_id
